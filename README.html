@@ -1,0 +1,698 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Social Sentiment Dashboard — README</title>
+<style>
+  :root { --gold: #d4a843; --dark: #1a1a2e; --gray: #f5f5f5; --code-bg: #f0f0f0; --border: #e0e0e0; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #333; line-height: 1.65; max-width: 960px; margin: 0 auto; padding: 24px 32px 80px; }
+  h1 { color: var(--dark); border-bottom: 3px solid var(--gold); padding-bottom: 10px; margin: 32px 0 16px; font-size: 28px; }
+  h2 { color: var(--dark); border-bottom: 2px solid var(--gold); padding-bottom: 6px; margin: 28px 0 12px; font-size: 22px; }
+  h3 { color: var(--dark); margin: 20px 0 8px; font-size: 17px; }
+  p { margin: 8px 0; }
+  a { color: #2563eb; text-decoration: none; } a:hover { text-decoration: underline; }
+  code { background: var(--code-bg); padding: 2px 6px; border-radius: 3px; font-size: 14px; font-family: "Cascadia Code", Consolas, monospace; }
+  pre { background: #1e1e2e; color: #cdd6f4; padding: 16px 20px; border-radius: 8px; overflow-x: auto; font-size: 13px; line-height: 1.55; margin: 12px 0; font-family: "Cascadia Code", Consolas, monospace; }
+  pre .comment { color: #6c7086; } pre .flag { color: #89b4fa; } pre .val { color: #a6e3a1; } pre .cmd { color: #f9e2af; }
+  table { border-collapse: collapse; width: 100%; margin: 12px 0; } th, td { border: 1px solid var(--border); padding: 8px 12px; text-align: left; font-size: 14px; } th { background: var(--gold); color: #fff; }
+  ul, ol { margin: 8px 0 8px 24px; } li { margin: 4px 0; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 12px; font-weight: 600; color: #fff; }
+  .badge-gold { background: var(--gold); } .badge-green { background: #52c41a; } .badge-blue { background: #4a90d9; } .badge-red { background: #ff4d4f; }
+  .card { background: var(--gray); border: 1px solid var(--border); border-radius: 8px; padding: 16px 20px; margin: 12px 0; }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; } @media (max-width: 700px) { .cols { grid-template-columns: 1fr; } }
+  .warn { background: #fff7e6; border-left: 4px solid var(--gold); padding: 10px 16px; margin: 12px 0; border-radius: 0 4px 4px 0; }
+  .toc a { display: block; padding: 3px 0; font-size: 14px; }
+  hr { border: none; border-top: 1px solid var(--border); margin: 24px 0; }
+</style>
+</head>
+<body>
+
+<h1>&#x1F4CA; Social Sentiment Dashboard</h1>
+<p>An end-to-end tool for scraping social media, analyzing sentiment with LLMs, and visualizing results in an interactive dashboard.</p>
+
+<div class="card toc">
+  <strong>Table of Contents</strong>
+  <a href="#overview">1. Overview</a>
+  <a href="#architecture">2. Architecture</a>
+  <a href="#prerequisites">3. Prerequisites</a>
+  <a href="#quickstart">4. Quick Start</a>
+  <a href="#project-structure">5. Project Structure</a>
+  <a href="#configuration">6. Configuration</a>
+  <a href="#cli-reference">7. CLI Reference</a>
+  <a href="#api-reference">8. API Reference</a>
+  <a href="#dashboard-pages">9. Dashboard Pages</a>
+  <a href="#data-pipeline">10. Data Pipeline</a>
+  <a href="#external-data">11. External Data Import</a>
+  <a href="#deployment">12. Docker Deployment</a>
+  <a href="#troubleshooting">13. Troubleshooting</a>
+</div>
+
+<hr>
+
+<h2 id="overview">1. Overview</h2>
+<p>This tool provides a complete pipeline for competitive social media intelligence:</p>
+<ol>
+  <li><strong>Scrape</strong> — Discover threads from Reddit (extensible to other sources), filter for relevance with LLM, and fetch full content.</li>
+  <li><strong>Analyze</strong> — Sentiment/aspect analysis, topic discovery, TF-IDF keywords, and hierarchical summarization via Azure OpenAI.</li>
+  <li><strong>Visualize</strong> — React dashboard with charts, heatmaps, word clouds, post feeds, and executive summaries.</li>
+</ol>
+
+<div class="cols">
+  <div class="card">
+    <strong>Key Features</strong>
+    <ul>
+      <li>3-phase Reddit scraping (discover → filter → scrape)</li>
+      <li>GPT-powered sentiment, aspect, &amp; topic analysis</li>
+      <li>Rule-based + LLM-discovered topic taxonomy</li>
+      <li>TF-IDF co-mention extraction</li>
+      <li>Hierarchical summarization (thread → category → overall)</li>
+      <li>Cross-analysis heatmaps</li>
+      <li>CLI-first: every operation runs without the dashboard</li>
+      <li>Fault-tolerant staging with checkpoint/resume</li>
+    </ul>
+  </div>
+  <div class="card">
+    <strong>Tech Stack</strong>
+    <ul>
+      <li><span class="badge badge-gold">Frontend</span> React 19, Vite, Ant Design, Apache ECharts</li>
+      <li><span class="badge badge-blue">Backend</span> Python 3.13, FastAPI, SQLAlchemy, SQLite</li>
+      <li><span class="badge badge-green">LLM</span> Azure OpenAI (GPT-4.1, GPT-4.1-mini, GPT-4.1-nano)</li>
+      <li><span class="badge badge-red">Analysis</span> scikit-learn TF-IDF, Pydantic schemas</li>
+    </ul>
+  </div>
+</div>
+
+<hr>
+
+<h2 id="architecture">2. Architecture</h2>
+<pre>
+┌─────────────────────────────────────────────────────────────────┐
+│                        <span class="cmd">React Dashboard</span> (:5205)                  │
+│   Overview │ Trends │ Sentiment │ Co-Mention │ HeatMap │ Posts  │
+└──────────────────────────┬──────────────────────────────────────┘
+                           │ /api/*
+┌──────────────────────────▼──────────────────────────────────────┐
+│                     <span class="cmd">FastAPI Backend</span> (:8000)                     │
+│   /api/projects  /api/overview  /api/analysis  /api/posts      │
+│   /api/jobs      /api/health                                   │
+├─────────────────────────────────────────────────────────────────┤
+│  <span class="val">SQLite DB</span>  │  <span class="val">Filesystem Store</span>  │  <span class="val">Azure OpenAI</span>  │  <span class="val">Reddit API</span> │
+│  data/db.sqlite │  data/raw/         │  GPT-4.1*      │  JSON API   │
+│                 │  data/staging/     │  GPT-4.1-mini  │             │
+│                 │  data/summaries/   │  GPT-4.1-nano  │             │
+└─────────────────────────────────────────────────────────────────┘
+</pre>
+
+<hr>
+
+<h2 id="prerequisites">3. Prerequisites</h2>
+<table>
+  <tr><th>Requirement</th><th>Version</th><th>Notes</th></tr>
+  <tr><td>Python</td><td>3.11+</td><td>Tested with 3.13</td></tr>
+  <tr><td>Node.js</td><td>18+</td><td>Tested with 22</td></tr>
+  <tr><td>npm</td><td>9+</td><td>Comes with Node.js</td></tr>
+  <tr><td>Azure OpenAI access</td><td>—</td><td>API key in <code>src/llm/gpt_config.py</code></td></tr>
+</table>
+<p><em>Optional:</em> Docker &amp; Docker Compose for containerized deployment.</p>
+
+<hr>
+
+<h2 id="quickstart">4. Quick Start</h2>
+
+<h3>Option A: Double-click launcher (Windows)</h3>
+<pre>
+<span class="comment"># Just double-click:</span>
+<span class="cmd">run.bat</span>
+<span class="comment"># It will:
+#   1. Create .venv and install Python deps (if needed)
+#   2. Install frontend node_modules (if needed)
+#   3. Start API on :8000 and frontend on :5205
+#   4. Open the browser</span>
+</pre>
+
+<h3>Option B: Manual setup</h3>
+<pre>
+<span class="comment"># 1. Create Python virtual environment</span>
+<span class="cmd">python</span> -m venv .venv
+<span class="cmd">.venv\Scripts\activate</span>          <span class="comment"># Windows</span>
+<span class="comment"># source .venv/bin/activate       # Linux/Mac</span>
+
+<span class="comment"># 2. Install Python dependencies</span>
+<span class="cmd">pip install</span> -r requirements.txt
+
+<span class="comment"># 3. Configure LLM credentials</span>
+<span class="comment"># Edit src/llm/gpt_config.py with your Azure OpenAI keys</span>
+
+<span class="comment"># 4. Install frontend dependencies</span>
+<span class="cmd">cd</span> frontend
+<span class="cmd">npm install</span>
+<span class="cmd">cd</span> ..
+
+<span class="comment"># 5. Start the API server</span>
+<span class="cmd">python</span> -m uvicorn src.api.main:app --host 0.0.0.0 --port 8000
+
+<span class="comment"># 6. Start the frontend (in a separate terminal)</span>
+<span class="cmd">cd</span> frontend
+<span class="cmd">npm run dev</span>
+
+<span class="comment"># 7. Open http://localhost:5205</span>
+</pre>
+
+<h3>Option C: First-run quick pipeline (CLI only, no dashboard needed)</h3>
+<pre>
+<span class="comment"># Activate venv, then run the full pipeline:</span>
+
+<span class="comment"># 1. Initialize the database</span>
+<span class="cmd">python</span> -c "from src.db.models import init_db; init_db()"
+
+<span class="comment"># 2. Create a project</span>
+<span class="cmd">python</span> -c "
+from src.db.models import get_session, Project, init_db
+init_db()
+s = get_session()
+p = Project(name='My Analysis', target_company='Acme', aspect_categories='[\"product\",\"pricing\",\"customer_service\"]')
+s.add(p); s.commit(); print(f'Project ID: {p.id}'); s.close()
+"
+
+<span class="comment"># 3. Scrape Reddit (discover → filter → scrape in one command)</span>
+<span class="cmd">python</span> -m src.cli.scrape reddit run --subreddit personalfinance --pages 3 --project-id 1
+
+<span class="comment"># 4. Ingest into database</span>
+<span class="cmd">python</span> -m src.cli.scrape ingest --job-id &lt;job_id_from_step_3&gt;
+
+<span class="comment"># 5. Run all analysis</span>
+<span class="cmd">python</span> -m src.cli.analyze sentiment --project-id 1
+<span class="cmd">python</span> -m src.cli.analyze keywords
+<span class="cmd">python</span> -m src.cli.analyze topics discover --project-id 1
+<span class="cmd">python</span> -m src.cli.analyze topics classify --project-id 1
+<span class="cmd">python</span> -m src.cli.analyze summarize full --project-id 1
+</pre>
+
+<hr>
+
+<h2 id="project-structure">5. Project Structure</h2>
+<pre>
+social_sentiment_tool/
+├── <span class="cmd">run.bat</span>                  <span class="comment"># Windows launcher (double-click)</span>
+├── <span class="cmd">requirements.txt</span>          <span class="comment"># Python dependencies</span>
+├── <span class="cmd">Dockerfile</span>                <span class="comment"># Multi-stage Docker build</span>
+├── <span class="cmd">docker-compose.yml</span>        <span class="comment"># Production deployment</span>
+├── .gitignore
+├── .dockerignore
+│
+├── <span class="val">src/</span>
+│   ├── <span class="val">llm/</span>                  <span class="comment"># LLM client utilities</span>
+│   │   ├── gpt_config.py      <span class="comment"># Azure OpenAI credentials (GITIGNORED)</span>
+│   │   ├── gpt_tools.py       <span class="comment"># run_gpt(), parallel_run_gpt(), fix_json()</span>
+│   │   └── ada_embeddings.py  <span class="comment"># Text embedding utilities</span>
+│   │
+│   ├── <span class="val">scraping/</span>             <span class="comment"># Data collection</span>
+│   │   ├── base.py            <span class="comment"># BaseScraper ABC (rate limiting, retries)</span>
+│   │   ├── reddit.py          <span class="comment"># RedditScraper (3-phase pipeline)</span>
+│   │   └── schemas.py         <span class="comment"># ScrapedPost, ScrapedComment (canonical)</span>
+│   │
+│   ├── <span class="val">analysis/</span>             <span class="comment"># Intelligence engine</span>
+│   │   ├── sentiment.py       <span class="comment"># GPT sentiment + aspect analysis</span>
+│   │   ├── topics.py          <span class="comment"># Rule-based + LLM topic system</span>
+│   │   ├── comention.py       <span class="comment"># TF-IDF keyword/phrase extraction</span>
+│   │   ├── summarization.py   <span class="comment"># 3-level hierarchical summarization</span>
+│   │   └── schemas.py         <span class="comment"># Pydantic models for analysis outputs</span>
+│   │
+│   ├── <span class="val">db/</span>                   <span class="comment"># Database layer</span>
+│   │   ├── models.py          <span class="comment"># SQLAlchemy models (8 tables)</span>
+│   │   └── store.py           <span class="comment"># Filesystem JSONL manager</span>
+│   │
+│   ├── <span class="val">api/</span>                  <span class="comment"># FastAPI REST API</span>
+│   │   ├── main.py            <span class="comment"># App entry + SPA serving</span>
+│   │   └── routes/
+│   │       ├── projects.py    <span class="comment"># Project CRUD</span>
+│   │       ├── overview.py    <span class="comment"># Mentions, sources, words, topics</span>
+│   │       ├── analysis.py    <span class="comment"># Sentiment, trends, heatmap, summaries</span>
+│   │       ├── posts.py       <span class="comment"># Post listing + detail</span>
+│   │       └── jobs.py        <span class="comment"># Scrape job CRUD + pipeline triggers</span>
+│   │
+│   └── <span class="val">cli/</span>                  <span class="comment"># CLI entry points</span>
+│       ├── scrape.py          <span class="comment"># Scraping commands</span>
+│       └── analyze.py         <span class="comment"># Analysis commands</span>
+│
+├── <span class="val">frontend/</span>                 <span class="comment"># React dashboard</span>
+│   ├── vite.config.js         <span class="comment"># Dev server on :5205, proxy → :8000</span>
+│   ├── package.json
+│   └── src/
+│       ├── App.jsx            <span class="comment"># React Router setup</span>
+│       ├── api/client.js      <span class="comment"># Axios client (/api baseURL)</span>
+│       ├── components/
+│       │   └── AppLayout.jsx  <span class="comment"># Header, sidebar, filters</span>
+│       └── pages/
+│           ├── Overview.jsx   <span class="comment"># Mentions chart, donut, word cloud, topics, summary</span>
+│           ├── Trends.jsx     <span class="comment"># Mentions + sentiment + topic trends over time</span>
+│           ├── Sentiment.jsx  <span class="comment"># Distribution pie, trend, aspect bars</span>
+│           ├── CoMention.jsx  <span class="comment"># 3-column words/phrases/topics bars + tables</span>
+│           ├── HeatMap.jsx    <span class="comment"># Configurable cross-analysis heatmap</span>
+│           ├── Posts.jsx      <span class="comment"># Paginated table with sentiment badges + modal</span>
+│           └── Config.jsx     <span class="comment"># Project CRUD, scrape jobs, analysis triggers</span>
+│
+├── <span class="val">data/</span>                     <span class="comment"># All persistent data (GITIGNORED)</span>
+│   ├── db.sqlite              <span class="comment"># SQLite database</span>
+│   ├── raw/                   <span class="comment"># Raw scraped data by source location</span>
+│   │   └── reddit/thread/{id}/
+│   ├── staging/               <span class="comment"># In-progress scrape jobs</span>
+│   │   └── {job_id}/
+│   └── summaries/             <span class="comment"># Generated summaries</span>
+│       └── {project_id}/
+│
+└── <span class="val">old tools/</span>               <span class="comment"># Reference implementations (not used at runtime)</span>
+</pre>
+
+<hr>
+
+<h2 id="configuration">6. Configuration</h2>
+
+<h3>6.1 LLM Credentials</h3>
+<p>Edit <code>src/llm/gpt_config.py</code> with your Azure OpenAI endpoint and key. This file is gitignored for security.</p>
+<div class="card">
+  <strong>Required deployments:</strong>
+  <table>
+    <tr><th>Config Variable</th><th>Model</th><th>Used For</th></tr>
+    <tr><td><code>azure_api</code></td><td>GPT-4.1</td><td>Topic discovery, category synthesis, overall summary</td></tr>
+    <tr><td><code>azure_api_mini</code></td><td>GPT-4.1-mini</td><td>Sentiment analysis, topic classification, thread summaries</td></tr>
+    <tr><td><code>azure_api_nano</code></td><td>GPT-4.1-nano</td><td>Relevance filtering (cheapest, used in bulk)</td></tr>
+  </table>
+</div>
+
+<div class="warn">
+  <strong>⚠ gpt_config.py template:</strong> If you're setting up fresh, create <code>src/llm/gpt_config.py</code> with dicts named <code>azure_api</code>, <code>azure_api_mini</code>, and <code>azure_api_nano</code>. Each dict needs: <code>api_base</code>, <code>api_key</code>, <code>api_version</code>, <code>deployment</code>.
+</div>
+
+<h3>6.2 Project Configuration</h3>
+<p>Projects are configured via the dashboard (<code>/config</code>) or CLI. Each project defines:</p>
+<ul>
+  <li><strong>Target Company</strong> — the brand being analyzed</li>
+  <li><strong>Competitors</strong> — competitor names for comparative analysis</li>
+  <li><strong>Aspect Categories</strong> — custom aspect list for sentiment analysis (e.g., <code>customer_service, product, pricing, brand</code>)</li>
+</ul>
+
+<hr>
+
+<h2 id="cli-reference">7. CLI Reference</h2>
+<p>All CLI commands are standalone and do not require the dashboard to be running.</p>
+
+<h3>7.1 Scraping Commands</h3>
+<table>
+  <tr><th>Command</th><th>Description</th></tr>
+  <tr>
+    <td><code>python -m src.cli.scrape reddit discover</code></td>
+    <td>Discover thread URLs from a subreddit<br>
+      <code>--subreddit NAME --pages N [--sort new|hot|top|rising]</code>
+    </td>
+  </tr>
+  <tr>
+    <td><code>python -m src.cli.scrape reddit filter</code></td>
+    <td>LLM relevance filter on discovered links<br>
+      <code>--job-id ID [--project-id N]</code>
+    </td>
+  </tr>
+  <tr>
+    <td><code>python -m src.cli.scrape reddit scrape</code></td>
+    <td>Full scrape of filtered threads + comment trees<br>
+      <code>--job-id ID</code>
+    </td>
+  </tr>
+  <tr>
+    <td><code>python -m src.cli.scrape reddit run</code></td>
+    <td>All 3 phases in sequence<br>
+      <code>--subreddit NAME --pages N --project-id N</code>
+    </td>
+  </tr>
+  <tr>
+    <td><code>python -m src.cli.scrape reddit import</code></td>
+    <td>Import JSONL from external tools<br>
+      <code>--file PATH</code>
+    </td>
+  </tr>
+  <tr>
+    <td><code>python -m src.cli.scrape ingest</code></td>
+    <td>Register scraped files into the SQLite database<br>
+      <code>--job-id ID</code>
+    </td>
+  </tr>
+</table>
+
+<h3>7.2 Analysis Commands</h3>
+<table>
+  <tr><th>Command</th><th>Description</th></tr>
+  <tr>
+    <td><code>python -m src.cli.analyze sentiment</code></td>
+    <td>Run GPT sentiment + aspect analysis on posts<br>
+      <code>--project-id N [--max-posts N] [--batch-size 20]</code>
+    </td>
+  </tr>
+  <tr>
+    <td><code>python -m src.cli.analyze keywords</code></td>
+    <td>Extract TF-IDF keywords and phrases from all posts</td>
+  </tr>
+  <tr>
+    <td><code>python -m src.cli.analyze topics discover</code></td>
+    <td>Auto-discover topic taxonomy from post titles<br>
+      <code>--project-id N [--sample-size 200]</code>
+    </td>
+  </tr>
+  <tr>
+    <td><code>python -m src.cli.analyze topics classify</code></td>
+    <td>Classify posts into discovered topics<br>
+      <code>--project-id N [--batch-size 20]</code>
+    </td>
+  </tr>
+  <tr>
+    <td><code>python -m src.cli.analyze topics tag-rules</code></td>
+    <td>Apply rule-based topic tags (AND/OR/NEAR operators)<br>
+      <code>--project-id N</code>
+    </td>
+  </tr>
+  <tr>
+    <td><code>python -m src.cli.analyze summarize threads</code></td>
+    <td>Summarize individual threads<br>
+      <code>--project-id N [--max-threads N]</code>
+    </td>
+  </tr>
+  <tr>
+    <td><code>python -m src.cli.analyze summarize categories</code></td>
+    <td>Synthesize category-level summaries<br>
+      <code>--project-id N</code>
+    </td>
+  </tr>
+  <tr>
+    <td><code>python -m src.cli.analyze summarize overall</code></td>
+    <td>Produce executive overall summary<br>
+      <code>--project-id N</code>
+    </td>
+  </tr>
+  <tr>
+    <td><code>python -m src.cli.analyze summarize full</code></td>
+    <td>Run all 3 summarization levels in sequence<br>
+      <code>--project-id N [--max-threads N]</code>
+    </td>
+  </tr>
+</table>
+
+<hr>
+
+<h2 id="api-reference">8. API Reference</h2>
+<p>Full interactive docs available at <a href="http://localhost:8000/docs">http://localhost:8000/docs</a> (Swagger UI).</p>
+
+<h3>Core Endpoints</h3>
+<table>
+  <tr><th>Method</th><th>Path</th><th>Description</th></tr>
+  <tr><td>GET</td><td><code>/api/health</code></td><td>Health check</td></tr>
+  <tr><td>GET</td><td><code>/api/projects/</code></td><td>List all projects</td></tr>
+  <tr><td>POST</td><td><code>/api/projects/</code></td><td>Create a project</td></tr>
+</table>
+
+<h3>Overview Endpoints</h3>
+<table>
+  <tr><th>Method</th><th>Path</th><th>Query Params</th></tr>
+  <tr><td>GET</td><td><code>/api/overview/mentions</code></td><td><code>keyword, source, subreddit, date_from, date_to</code></td></tr>
+  <tr><td>GET</td><td><code>/api/overview/volume-by-source</code></td><td><code>keyword, subreddit, date_from, date_to</code></td></tr>
+  <tr><td>GET</td><td><code>/api/overview/top-words</code></td><td><code>limit, keyword, subreddit, date_from, date_to</code></td></tr>
+  <tr><td>GET</td><td><code>/api/overview/top-phrases</code></td><td><code>limit, keyword, subreddit, date_from, date_to</code></td></tr>
+  <tr><td>GET</td><td><code>/api/overview/top-topics</code></td><td><code>project_id (required), limit, keyword, date_from, date_to</code></td></tr>
+</table>
+
+<h3>Analysis Endpoints</h3>
+<table>
+  <tr><th>Method</th><th>Path</th><th>Key Params</th></tr>
+  <tr><td>GET</td><td><code>/api/analysis/sentiment-distribution</code></td><td><code>project_id (required)</code></td></tr>
+  <tr><td>GET</td><td><code>/api/analysis/sentiment-trend</code></td><td><code>project_id (required)</code></td></tr>
+  <tr><td>GET</td><td><code>/api/analysis/topic-trends</code></td><td><code>project_id (required)</code></td></tr>
+  <tr><td>GET</td><td><code>/api/analysis/top-aspects</code></td><td><code>project_id (required), stance=negative|positive, limit</code></td></tr>
+  <tr><td>GET</td><td><code>/api/analysis/heatmap</code></td><td><code>project_id, x_axis=words|phrases|topics, y_axis=topics|sentiment|subreddit</code></td></tr>
+  <tr><td>GET</td><td><code>/api/analysis/summaries</code></td><td><code>project_id (required)</code></td></tr>
+</table>
+
+<h3>Posts &amp; Jobs Endpoints</h3>
+<table>
+  <tr><th>Method</th><th>Path</th><th>Description</th></tr>
+  <tr><td>GET</td><td><code>/api/posts/</code></td><td>Paginated post listing with filters</td></tr>
+  <tr><td>GET</td><td><code>/api/posts/{id}</code></td><td>Full post detail + analysis</td></tr>
+  <tr><td>GET</td><td><code>/api/jobs/</code></td><td>List scrape jobs</td></tr>
+  <tr><td>POST</td><td><code>/api/jobs/</code></td><td>Create scrape job (starts discovery)</td></tr>
+  <tr><td>POST</td><td><code>/api/jobs/{id}/filter</code></td><td>Trigger LLM filter phase</td></tr>
+  <tr><td>POST</td><td><code>/api/jobs/{id}/scrape</code></td><td>Trigger full scrape phase</td></tr>
+  <tr><td>POST</td><td><code>/api/jobs/{id}/run-all</code></td><td>Run filter → scrape in sequence</td></tr>
+  <tr><td>POST</td><td><code>/api/jobs/{id}/reset</code></td><td>Reset a failed job</td></tr>
+  <tr><td>POST</td><td><code>/api/jobs/analyze</code></td><td>Trigger analysis pipeline (body: <code>project_id</code>, <code>steps[]</code>)</td></tr>
+</table>
+
+<hr>
+
+<h2 id="dashboard-pages">9. Dashboard Pages</h2>
+
+<div class="cols">
+  <div class="card">
+    <h3>Data Overview</h3>
+    <p><code>/overview</code></p>
+    <ul>
+      <li>Total mentions + daily timeline chart</li>
+      <li>Volume by source (donut chart)</li>
+      <li>Word cloud (top TF-IDF words)</li>
+      <li>Topic distribution (horizontal bar %)</li>
+      <li>Executive summary with key themes</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3>Trends</h3>
+    <p><code>/analysis/trends</code></p>
+    <ul>
+      <li>Mentions over time (bar chart)</li>
+      <li>Sentiment trend (line + bar dual axis)</li>
+      <li>Topic trends (stacked area % of daily mentions)</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3>Sentiment &amp; Rating</h3>
+    <p><code>/analysis/sentiment</code></p>
+    <ul>
+      <li>Stat cards: total, net sentiment, positive/negative counts</li>
+      <li>Distribution pie chart</li>
+      <li>Sentiment trend over time</li>
+      <li>Top aspects bar chart (toggle positive/negative)</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3>Co-Mention</h3>
+    <p><code>/analysis/comention</code></p>
+    <ul>
+      <li>3-column horizontal bar charts: Words, Phrases, Topics</li>
+      <li>Detail tables with TF-IDF scores + counts</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3>Heat Map</h3>
+    <p><code>/analysis/heatmap</code></p>
+    <ul>
+      <li>Configurable X-axis: Words / Phrases / Topics</li>
+      <li>Configurable Y-axis: Topics / Sentiment / Subreddit</li>
+      <li>Color-coded cell grid with counts</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3>Posts</h3>
+    <p><code>/posts</code></p>
+    <ul>
+      <li>Paginated table with source icon, sentiment badge</li>
+      <li>Click-to-expand detail modal with full content</li>
+      <li>Filter by sentiment, subreddit, keyword</li>
+    </ul>
+  </div>
+  <div class="card" style="grid-column: 1 / -1;">
+    <h3>Configuration</h3>
+    <p><code>/config</code></p>
+    <ul>
+      <li>Create/manage projects (target company, competitors, aspects)</li>
+      <li>Create scrape jobs from the UI (subreddit, sort, pages)</li>
+      <li>Job status table with action buttons (Filter+Scrape, Reset)</li>
+      <li>Auto-polling for in-progress jobs</li>
+      <li>Trigger analysis pipeline with step checkboxes (sentiment, keywords, topics, summarization)</li>
+    </ul>
+  </div>
+</div>
+
+<hr>
+
+<h2 id="data-pipeline">10. Data Pipeline</h2>
+
+<h3>10.1 Reddit 3-Phase Scraping</h3>
+<pre>
+<span class="comment">Phase A: DISCOVER</span>
+  Reddit JSON API → list thread URLs + titles + snippets
+  Output: data/staging/{job_id}/discovered.jsonl
+  Checkpointed per page (resume on failure)
+
+<span class="comment">Phase B: FILTER</span>
+  Send titles+snippets to <span class="val">GPT-4.1-nano</span> (cheapest model)
+  Each thread scored for relevance (parallel, ~8 workers)
+  Output: data/staging/{job_id}/filtered.jsonl
+
+<span class="comment">Phase C: FULL SCRAPE</span>
+  Fetch full post body + recursive comment tree via .json endpoint
+  Save to data/raw/reddit/thread/{thread_id}/data.jsonl
+  Register in SQLite database
+</pre>
+
+<h3>10.2 Analysis Pipeline</h3>
+<pre>
+<span class="comment">Step 1: SENTIMENT &amp; ASPECTS</span>
+  <span class="val">GPT-4.1-mini</span> per post → label, score, emotions, aspects
+  Parallel batches (max_workers=8), SHA256 caching
+  Impact score: (upvotes + 0.5 * comments) * (1 + 2 * neg_intensity)
+
+<span class="comment">Step 2: TF-IDF KEYWORDS</span>
+  scikit-learn TfidfVectorizer → top words + 2-3gram phrases
+  Stored in keywords table for aggregation queries
+
+<span class="comment">Step 3: TOPIC SYSTEM (dual mode)</span>
+  Mode A: <span class="val">GPT-4.1</span> discovers ≤10 categories from sampled titles
+  Mode B: Rule-based CSV with AND/OR/NEAR proximity operators
+  <span class="val">GPT-4.1-mini</span> classifies each post into exactly one category
+
+<span class="comment">Step 4: HIERARCHICAL SUMMARIZATION</span>
+  Level 1: Thread summaries (<span class="val">GPT-4.1-mini</span>) → takeaways, debated points, quotes
+  Level 2: Category synthesis (<span class="val">GPT-4.1</span>) → themes, consensus, insights per topic
+  Level 3: Overall executive summary (<span class="val">GPT-4.1</span>) → weighted by thread count
+</pre>
+
+<h3>10.3 Staging &amp; Fault Tolerance</h3>
+<ul>
+  <li>Each scrape job has a staging folder: <code>data/staging/{job_id}/</code></li>
+  <li>Contains <code>manifest.json</code> with job config, current phase, and last checkpoint</li>
+  <li>If halted mid-run, re-running picks up from the last checkpoint</li>
+  <li>Reset: delete the staging folder or call <code>POST /api/jobs/{id}/reset</code></li>
+</ul>
+
+<hr>
+
+<h2 id="external-data">11. External Data Import</h2>
+<p>Any tool (Claude, manual scripts, other scrapers) can produce data for the pipeline. The only requirement is matching the <strong>canonical JSONL schema</strong>:</p>
+
+<pre>
+<span class="comment">// One JSON object per line in a .jsonl file</span>
+{
+  "<span class="flag">source_type</span>": "<span class="val">reddit</span>",           <span class="comment">// reddit | twitter | news | csv</span>
+  "<span class="flag">source_url</span>": "<span class="val">https://...</span>",        <span class="comment">// unique identifier</span>
+  "<span class="flag">source_id</span>": "<span class="val">abc123</span>",              <span class="comment">// platform-specific ID</span>
+  "<span class="flag">scrape_status</span>": "<span class="val">full</span>",            <span class="comment">// partial | full</span>
+  "<span class="flag">title</span>": "<span class="val">Post title here</span>",
+  "<span class="flag">body</span>": "<span class="val">Full text content...</span>",
+  "<span class="flag">snippet</span>": "<span class="val">Short preview...</span>",
+  "<span class="flag">author</span>": "<span class="val">username</span>",
+  "<span class="flag">source_created_date</span>": "<span class="val">2026-04-05T12:00:00</span>",
+  "<span class="flag">score</span>": <span class="val">42</span>,
+  "<span class="flag">num_comments</span>": <span class="val">15</span>,
+  "<span class="flag">subreddit</span>": "<span class="val">personalfinance</span>",
+  "<span class="flag">market</span>": "<span class="val">US</span>",
+  "<span class="flag">comments</span>": [
+    {
+      "<span class="flag">comment_id</span>": "<span class="val">c1</span>",
+      "<span class="flag">parent_id</span>": "<span class="val">abc123</span>",
+      "<span class="flag">author</span>": "<span class="val">user2</span>",
+      "<span class="flag">body</span>": "<span class="val">Comment text...</span>",
+      "<span class="flag">score</span>": <span class="val">5</span>,
+      "<span class="flag">depth</span>": <span class="val">0</span>
+    }
+  ],
+  "<span class="flag">metadata</span>": {}
+}
+</pre>
+
+<p><strong>Import command:</strong></p>
+<pre>
+<span class="cmd">python</span> -m src.cli.scrape reddit import --file my_data.jsonl
+</pre>
+
+<hr>
+
+<h2 id="deployment">12. Docker Deployment</h2>
+
+<h3>Build &amp; Run</h3>
+<pre>
+<span class="comment"># Build the multi-stage image (Node frontend + Python backend)</span>
+<span class="cmd">docker compose build</span>
+
+<span class="comment"># Start the service</span>
+<span class="cmd">docker compose up -d</span>
+
+<span class="comment"># Access at http://your-server:8000</span>
+</pre>
+
+<h3>docker-compose.yml overview</h3>
+<ul>
+  <li>Single service <code>app</code> on port <strong>8000</strong></li>
+  <li>Mounts <code>./data</code> as a volume (persists SQLite DB, raw data, summaries)</li>
+  <li>Mounts <code>src/llm/gpt_config.py</code> read-only (credentials stay on host)</li>
+  <li>In production, FastAPI serves the built React SPA directly (no separate Node server)</li>
+</ul>
+
+<h3>Azure VM Setup</h3>
+<pre>
+<span class="comment"># On a fresh Ubuntu VM:</span>
+<span class="cmd">sudo apt update</span> && sudo apt install -y docker.io docker-compose-plugin
+<span class="cmd">git clone</span> &lt;your-repo-url&gt; social_sentiment_tool
+<span class="cmd">cd</span> social_sentiment_tool
+
+<span class="comment"># Create gpt_config.py with your credentials</span>
+<span class="cmd">nano</span> src/llm/gpt_config.py
+
+<span class="comment"># Build and run</span>
+<span class="cmd">docker compose up -d --build</span>
+
+<span class="comment"># Open port 8000 in Azure NSG if needed</span>
+</pre>
+
+<hr>
+
+<h2 id="troubleshooting">13. Troubleshooting</h2>
+
+<table>
+  <tr><th>Problem</th><th>Solution</th></tr>
+  <tr>
+    <td>SSL errors during scraping</td>
+    <td>Corporate proxy may block HTTPS. The scraper has <code>verify=False</code> enabled. If needed, also set <code>REQUESTS_CA_BUNDLE=""</code>.</td>
+  </tr>
+  <tr>
+    <td>Reddit returns 403</td>
+    <td>The tool uses Reddit's JSON API (<code>www.reddit.com/r/{sub}/{sort}.json</code>) with a custom User-Agent. Reddit may rate-limit; the scraper auto-retries with backoff.</td>
+  </tr>
+  <tr>
+    <td>Azure OpenAI "must contain 'json'" error</td>
+    <td>When using <code>response_format=json_object</code>, the system prompt must contain the word "json". All prompts in this tool include it.</td>
+  </tr>
+  <tr>
+    <td>SQLite "fromisoformat" error</td>
+    <td>Ensure dates are stored as ISO strings. The ingest command uses <code>datetime.fromisoformat()</code> for parsing.</td>
+  </tr>
+  <tr>
+    <td>Port 5205 already in use</td>
+    <td>Edit <code>frontend/vite.config.js</code> → change <code>port: 5205</code> to another port. Also update CORS in <code>src/api/main.py</code>.</td>
+  </tr>
+  <tr>
+    <td>Frontend shows "No data"</td>
+    <td>Make sure you've: created a project, run scraping, run <code>ingest</code>, then run analysis. Check <code>/api/health</code> is responding.</td>
+  </tr>
+  <tr>
+    <td>Analysis takes too long</td>
+    <td>Use <code>--max-posts N</code> to limit batch size. GPT-4.1-nano is used for filtering (cheapest). Sentiment uses GPT-4.1-mini. Full summarization uses GPT-4.1 (most expensive).</td>
+  </tr>
+</table>
+
+<hr>
+
+<div class="card" style="text-align: center; border-color: var(--gold);">
+  <p><strong>Dashboard URL:</strong> <a href="http://localhost:5205">http://localhost:5205</a></p>
+  <p><strong>API Docs:</strong> <a href="http://localhost:8000/docs">http://localhost:8000/docs</a> (Swagger UI)</p>
+  <p><strong>API Health:</strong> <a href="http://localhost:8000/api/health">http://localhost:8000/api/health</a></p>
+</div>
+
+</body>
+</html>

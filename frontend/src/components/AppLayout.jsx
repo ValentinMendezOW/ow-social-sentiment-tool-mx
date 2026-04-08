@@ -1,0 +1,147 @@
+import { useState, useEffect, useCallback } from 'react'
+import { Layout, Menu, Input, Select, DatePicker } from 'antd'
+import {
+  DashboardOutlined, LineChartOutlined, MessageOutlined,
+  SettingOutlined, SmileOutlined, HeatMapOutlined, BranchesOutlined,
+  ApartmentOutlined, TeamOutlined, BulbOutlined, SwapOutlined
+} from '@ant-design/icons'
+import { Outlet, useNavigate, useLocation } from 'react-router-dom'
+import TopicFilterSidebar from './TopicFilterSidebar'
+import api from '../api/client'
+
+const { Header, Sider, Content } = Layout
+const { RangePicker } = DatePicker
+
+const menuItems = [
+  { key: '/overview', icon: <DashboardOutlined />, label: 'Data Overview' },
+  { key: '/analysis/trends', icon: <LineChartOutlined />, label: 'Trends' },
+  { key: '/analysis/sentiment', icon: <SmileOutlined />, label: 'Sentiment & Rating' },
+  { key: '/analysis/comention', icon: <BranchesOutlined />, label: 'Co-Mention' },
+  { key: '/analysis/drilldown', icon: <ApartmentOutlined />, label: 'Drill Down' },
+  { key: '/analysis/heatmap', icon: <HeatMapOutlined />, label: 'Heat Map' },
+  { key: '/analysis/entities', icon: <TeamOutlined />, label: 'Entities' },
+  { key: '/analysis/insights', icon: <BulbOutlined />, label: 'Insights' },
+  { key: '/analysis/comparison', icon: <SwapOutlined />, label: 'Period Comparison' },
+  { key: '/posts', icon: <MessageOutlined />, label: 'Posts' },
+  { key: '/config', icon: <SettingOutlined />, label: 'Configuration' },
+]
+
+export default function AppLayout() {
+  const navigate = useNavigate()
+  const location = useLocation()
+  const [filters, setFilters] = useState({ keyword: '', source: '', dateRange: null })
+  const [selectedTopics, setSelectedTopics] = useState([])
+  const [projectId, setProjectId] = useState(null)
+  const [projects, setProjects] = useState([])
+  const [runId, setRunId] = useState(null)  // null = latest run
+  const [runs, setRuns] = useState([])
+
+  useEffect(() => {
+    api.get('/projects').then(r => {
+      const list = Array.isArray(r.data) ? r.data : []
+      setProjects(list)
+      if (!projectId && list.length > 0) setProjectId(list[0].id)
+    }).catch(() => {})
+  }, [])
+
+  const refreshRuns = useCallback(() => {
+    if (!projectId) return
+    api.get('/jobs/analysis-runs', { params: { project_id: projectId } })
+      .then(r => {
+        const data = Array.isArray(r.data) ? r.data : []
+        setRuns(data)
+        // Default to latest completed run
+        const done = data.filter(run => run.status === 'done')
+        const latest = done.length > 0 ? done[done.length - 1] : null
+        setRunId(latest?.id || null)
+      })
+      .catch(() => { setRuns([]); setRunId(null) })
+  }, [projectId])
+
+  // Fetch runs when project changes
+  useEffect(() => { refreshRuns() }, [refreshRuns])
+
+  // Show topic sidebar on analysis pages
+  const isAnalysisPage = location.pathname.startsWith('/analysis/')
+
+  return (
+    <Layout style={{ minHeight: '100vh' }}>
+      <Header style={{
+        background: '#fff', borderBottom: '3px solid #d4a843',
+        display: 'flex', alignItems: 'center', padding: '0 24px', gap: 16
+      }}>
+        <h1 style={{ fontSize: 18, fontWeight: 700, margin: 0, whiteSpace: 'nowrap' }}>
+          SOCIAL SENTIMENT DASHBOARD
+        </h1>
+        <Select
+          value={projectId || undefined}
+          onChange={v => { setProjectId(v); setRunId(null) }}
+          style={{ width: 180 }}
+          placeholder="Project"
+          options={projects.map(p => ({ value: p.id, label: p.name }))}
+        />
+        <Select
+          value={runId || undefined}
+          onChange={setRunId}
+          style={{ width: 200 }}
+          placeholder="Analysis Run"
+          allowClear
+          disabled={!projectId}
+          options={runs.filter(r => r.status === 'done').map(r => ({
+            value: r.id, label: r.name,
+          }))}
+        />
+        <div style={{ flex: 1 }} />
+        <Input.Search
+          placeholder="Search any keywords"
+          style={{ maxWidth: 260 }}
+          value={filters.keyword}
+          onChange={e => setFilters(f => ({ ...f, keyword: e.target.value }))}
+          allowClear
+        />
+        <Select
+          placeholder="Source"
+          style={{ width: 130 }}
+          allowClear
+          options={[
+            { value: 'reddit', label: 'Reddit' },
+            { value: 'twitter', label: 'Twitter' },
+            { value: 'news', label: 'News' },
+          ]}
+          value={filters.source || undefined}
+          onChange={v => setFilters(f => ({ ...f, source: v || '' }))}
+        />
+        <RangePicker
+          style={{ width: 250 }}
+          onChange={dates => setFilters(f => ({ ...f, dateRange: dates }))}
+        />
+      </Header>
+      <Layout>
+        <Sider width={220} style={{ background: '#fff' }}>
+          <Menu
+            mode="inline"
+            selectedKeys={[location.pathname]}
+            items={menuItems}
+            onClick={({ key }) => navigate(key)}
+            style={{ borderRight: 0, paddingTop: 8 }}
+          />
+        </Sider>
+        <Content style={{ padding: 24, background: '#f5f5f5', minHeight: 280, display: 'flex', gap: 16 }}>
+          {isAnalysisPage && (
+            <div style={{ width: 240, flexShrink: 0 }}>
+              <TopicFilterSidebar
+                projectId={projectId}
+                runId={runId}
+                selectedTopics={selectedTopics}
+                onSelectedTopicsChange={setSelectedTopics}
+              />
+            </div>
+          )}
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <Outlet context={{ filters, setFilters, selectedTopics, projectId, setProjectId, runId, refreshRuns }} />
+          </div>
+        </Content>
+      </Layout>
+    </Layout>
+  )
+}

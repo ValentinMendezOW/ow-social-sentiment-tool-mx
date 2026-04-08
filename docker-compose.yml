@@ -1,0 +1,11 @@
+services:
+  app:
+    build: .
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/app/data
+      - ./src/llm/gpt_config.py:/app/src/llm/gpt_config.py:ro
+    environment:
+      - PYTHONUNBUFFERED=1
+    restart: unless-stopped

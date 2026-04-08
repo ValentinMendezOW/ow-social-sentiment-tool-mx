@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+data/
+*.egg-info/
+dist/
+build/
+.env
+node_modules/
+src/llm/gpt_config.py
+frontend/build/
+frontend/dist/
+*.sqlite
+*.db
+old/
