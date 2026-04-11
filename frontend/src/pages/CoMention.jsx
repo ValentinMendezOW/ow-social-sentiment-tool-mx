@@ -1,30 +1,49 @@
 import { useEffect, useState, useCallback, useMemo } from 'react'
-import { Row, Col, Card, Spin, Table, Tag, Button, Select, Radio, Empty, Space, Statistic } from 'antd'
-import { DownloadOutlined, ArrowRightOutlined } from '@ant-design/icons'
+import { Row, Col, Card, Spin, Table, Tag, Button, Select, Radio, Empty, Space, Statistic, Drawer, Typography, Divider } from 'antd'
+import { DownloadOutlined, ArrowRightOutlined, HeatMapOutlined } from '@ant-design/icons'
 import ReactECharts from 'echarts-for-react'
 import { useOutletContext } from 'react-router-dom'
 import api from '../api/client'
 import PostsDrawer from '../components/PostsDrawer'
 import { downloadCSV } from '../utils/csvExport'
 import { filtersToParams } from '../utils/filterParams'
-import dayjs from 'dayjs'
+
+const { Text, Paragraph } = Typography
+
+// Color scale for heatmap: white (0) → light red → deep red
+function heatColor(val, max) {
+  if (!val || !max) return '#fff'
+  const t = Math.min(val / max, 1)
+  if (t < 0.15) return '#fff5f5'
+  if (t < 0.3) return '#fde8e8'
+  if (t < 0.5) return '#f5b7b7'
+  if (t < 0.7) return '#e88080'
+  return '#d43d3d'
+}
+
+function heatLabel(val, max) {
+  if (!val) return 'L'
+  const t = val / max
+  if (t < 0.25) return 'L'
+  if (t < 0.6) return 'M'
+  return 'H'
+}
 
 export default function CoMention() {
-  const { filters, selectedTopics, projectId, runId } = useOutletContext()
+  const { filters, selectedTopics, projectId, runId, runs, project } = useOutletContext()
   const [loading, setLoading] = useState(false)
-  const [words, setWords] = useState([])
-  const [phrases, setPhrases] = useState([])
 
-  // Local slicers
-  const [subreddits, setSubreddits] = useState([])
-  const [localSubreddit, setLocalSubreddit] = useState(null)
-  const [timeRange, setTimeRange] = useState('all')
+  // Heatmap state
+  const [level, setLevel] = useState('post')
+  const [matrixData, setMatrixData] = useState(null)
 
-  // Selection state
-  const [selectedTerm, setSelectedTerm] = useState(null)  // { term, type: 'word'|'phrase' }
-  const [coData, setCoData] = useState(null)
-  const [coLoading, setCoLoading] = useState(false)
+  // Detail drawer
+  const [detailOpen, setDetailOpen] = useState(false)
+  const [detailLoading, setDetailLoading] = useState(false)
+  const [detailData, setDetailData] = useState(null)
+  const [detailPair, setDetailPair] = useState(null)
 
+  // Posts drawer (for drilling into individual threads)
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [drawerTitle, setDrawerTitle] = useState('')
   const [drawerFilters, setDrawerFilters] = useState({})
@@ -32,289 +51,230 @@ export default function CoMention() {
     setDrawerTitle(title); setDrawerFilters(fp); setDrawerOpen(true)
   }, [])
 
-  // Compute date_from from time range preset
-  const localFilters = useMemo(() => {
-    const p = { ...filtersToParams(filters), project_id: projectId }
-    if (runId) p.run_id = runId
-    if (localSubreddit) p.subreddit = localSubreddit
-    if (timeRange !== 'all') {
-      const days = { '7d': 7, '30d': 30, '90d': 90 }[timeRange] || 0
-      if (days) p.date_from = dayjs().subtract(days, 'day').format('YYYY-MM-DD')
-    }
-    return p
-  }, [filters, projectId, runId, localSubreddit, timeRange])
+  // Run detection
+  const selectedRun = runs?.find(r => r.id === runId)
+  const hasPipeline = selectedRun?.steps?.includes('pipeline') || false
 
-  // Fetch subreddits for the slicer
+  // Fetch matrix
   useEffect(() => {
-    if (!projectId) return
-    api.get('/overview/subreddits', { params: { project_id: projectId } })
-      .then(r => setSubreddits(Array.isArray(r.data) ? r.data : []))
-      .catch(() => setSubreddits([]))
-  }, [projectId])
-
-  // Fetch top words + phrases
-  useEffect(() => {
-    if (!projectId) return
+    if (!runId || !hasPipeline) { setMatrixData(null); return }
     setLoading(true)
-    setSelectedTerm(null)
-    setCoData(null)
+    api.get('/analysis/pipeline-comention-matrix', { params: { run_id: runId, level } })
+      .then(r => setMatrixData(r.data))
+      .catch(() => setMatrixData(null))
+      .finally(() => setLoading(false))
+  }, [runId, level, hasPipeline])
 
-    Promise.all([
-      api.get('/overview/top-words', { params: { ...localFilters, limit: 40 } }).catch(() => ({ data: [] })),
-      api.get('/overview/top-phrases', { params: { ...localFilters, limit: 30 } }).catch(() => ({ data: [] })),
-    ]).then(([wR, pR]) => {
-      setWords(Array.isArray(wR.data) ? wR.data : [])
-      setPhrases(Array.isArray(pR.data) ? pR.data : [])
-      setLoading(false)
-    })
-  }, [localFilters])
+  const entities = matrixData?.entities || []
+  const matrix = matrixData?.matrix || []
+  const maxOffDiag = useMemo(() => {
+    let mx = 1
+    for (let i = 0; i < matrix.length; i++)
+      for (let j = 0; j < matrix.length; j++)
+        if (i !== j && matrix[i][j] > mx) mx = matrix[i][j]
+    return mx
+  }, [matrix])
 
-  // Fetch co-mentions when a term is selected
-  useEffect(() => {
-    if (!selectedTerm || !projectId) { setCoData(null); return }
-    setCoLoading(true)
-    api.get('/overview/co-mentions', {
-      params: { ...localFilters, term: selectedTerm.term, term_type: selectedTerm.type, limit: 25 }
-    }).then(r => setCoData(r.data))
-      .catch(() => setCoData(null))
-      .finally(() => setCoLoading(false))
-  }, [selectedTerm, localFilters])
+  // Handle cell click
+  const handleCellClick = useCallback((entityA, entityB) => {
+    if (entityA === entityB) return
+    setDetailPair({ a: entityA, b: entityB })
+    setDetailOpen(true)
+    setDetailLoading(true)
+    setDetailData(null)
+    api.get('/analysis/pipeline-comention-detail', {
+      params: { run_id: runId, entity_a: entityA, entity_b: entityB, level }
+    }).then(r => setDetailData(r.data))
+      .catch(() => setDetailData(null))
+      .finally(() => setDetailLoading(false))
+  }, [runId, level])
 
-  const handleSelectTerm = (term, type) => {
-    if (selectedTerm?.term === term && selectedTerm?.type === type) {
-      setSelectedTerm(null)  // deselect
-    } else {
-      setSelectedTerm({ term, type })
-    }
+  // Target entity highlight
+  const targetCompany = project?.target_company || ''
+
+  if (!hasPipeline) {
+    return (
+      <Card>
+        <Empty description="Co-mention heatmap requires a pipeline analysis run with Entity Sentiment enabled. Select a pipeline run from the header." />
+      </Card>
+    )
   }
-
-  const barOpt = (data, nameKey, countKey, color, onClick) => ({
-    tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
-    grid: { left: 130, right: 50, top: 10, bottom: 20 },
-    xAxis: { type: 'value' },
-    yAxis: {
-      type: 'category',
-      data: data.slice(0, 20).map(d => d[nameKey]).reverse(),
-      axisLabel: { width: 115, overflow: 'truncate', fontSize: 11 },
-    },
-    series: [{
-      type: 'bar', data: data.slice(0, 20).map(d => d[countKey]).reverse(), color,
-      label: { show: true, position: 'right', formatter: '{c}', fontSize: 11 },
-      emphasis: { itemStyle: { shadowBlur: 4, shadowColor: 'rgba(0,0,0,0.3)' } },
-    }],
-  })
-
-  const isSelected = (term, type) => selectedTerm?.term === term && selectedTerm?.type === type
-
-  const wordColumns = [
-    {
-      title: 'Word', dataIndex: 'word', key: 'word',
-      render: (t) => <Tag color={isSelected(t, 'word') ? 'orange' : 'gold'} style={{ cursor: 'pointer', fontWeight: isSelected(t, 'word') ? 700 : 400 }}>{t}</Tag>,
-    },
-    { title: 'Posts', dataIndex: 'count', key: 'count', width: 70, sorter: (a, b) => a.count - b.count },
-    { title: 'TF-IDF', dataIndex: 'score', key: 'score', width: 80, render: v => v?.toFixed(2) },
-  ]
-
-  const phraseColumns = [
-    {
-      title: 'Phrase', dataIndex: 'phrase', key: 'phrase',
-      render: (t) => <Tag color={isSelected(t, 'phrase') ? 'geekblue' : 'blue'} style={{ cursor: 'pointer', fontWeight: isSelected(t, 'phrase') ? 700 : 400 }}>{t}</Tag>,
-    },
-    { title: 'Posts', dataIndex: 'count', key: 'count', width: 70, sorter: (a, b) => a.count - b.count },
-    { title: 'TF-IDF', dataIndex: 'score', key: 'score', width: 80, render: v => v?.toFixed(2) },
-  ]
 
   return (
     <Spin spinning={loading}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
-        <span style={{ fontWeight: 600, fontSize: 16 }}>Co-Mention Analysis</span>
+      {/* Header */}
+      <div style={{ marginBottom: 12, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <span style={{ fontWeight: 600, fontSize: 16 }}>
+          <HeatMapOutlined style={{ marginRight: 8 }} />
+          Entity Co-Mention Analysis
+        </span>
         <Space>
-          <Select
-            placeholder="All subreddits"
-            allowClear
-            style={{ width: 180 }}
-            value={localSubreddit || undefined}
-            onChange={v => setLocalSubreddit(v || null)}
-            options={subreddits.map(s => ({ value: s.subreddit, label: `r/${s.subreddit} (${s.count})` }))}
-          />
-          <Radio.Group value={timeRange} onChange={e => setTimeRange(e.target.value)} size="small">
-            <Radio.Button value="7d">7 days</Radio.Button>
-            <Radio.Button value="30d">30 days</Radio.Button>
-            <Radio.Button value="90d">90 days</Radio.Button>
-            <Radio.Button value="all">All time</Radio.Button>
+          <Text type="secondary" style={{ fontSize: 11 }}>Co-mention level:</Text>
+          <Radio.Group size="small" value={level} onChange={e => setLevel(e.target.value)}
+            buttonStyle="solid">
+            <Radio.Button value="thread">Thread</Radio.Button>
+            <Radio.Button value="post">Post</Radio.Button>
+            <Radio.Button value="comment">Comment</Radio.Button>
           </Radio.Group>
         </Space>
       </div>
 
-      <Row gutter={[16, 16]}>
-        {/* Left: Top words & phrases (select from here) */}
-        <Col span={selectedTerm ? 12 : 24}>
-          <Row gutter={[16, 16]}>
-            <Col span={selectedTerm ? 24 : 12}>
-              <Card title="Top Words" size="small"
-                extra={
-                  <Space>
-                    <Tag color="gold">{words.length} words</Tag>
-                    <Button icon={<DownloadOutlined />} size="small" type="text"
-                      onClick={() => downloadCSV('top_words.csv', ['Word', 'Count', 'TF-IDF'], words.map(w => [w.word, w.count, w.score]))} />
-                  </Space>
-                }>
-                {words.length > 0 ? (
-                  <>
-                    <ReactECharts
-                      option={barOpt(words, 'word', 'count', '#d4a843')}
-                      style={{ height: 400 }}
-                      onEvents={{
-                        click: p => handleSelectTerm(p.name, 'word'),
-                      }}
-                    />
-                    <Table dataSource={words} columns={wordColumns} rowKey="word"
-                      size="small" pagination={{ pageSize: 8, size: 'small' }}
-                      rowClassName={r => isSelected(r.word, 'word') ? 'ant-table-row-selected' : ''}
-                      onRow={r => ({
-                        onClick: () => handleSelectTerm(r.word, 'word'),
-                        style: { cursor: 'pointer' },
-                      })} />
-                  </>
-                ) : <Empty description="No word data — run 'keywords' analysis step first" />}
-              </Card>
-            </Col>
-            <Col span={selectedTerm ? 24 : 12}>
-              <Card title="Top Phrases" size="small"
-                extra={
-                  <Space>
-                    <Tag color="blue">{phrases.length} phrases</Tag>
-                    <Button icon={<DownloadOutlined />} size="small" type="text"
-                      onClick={() => downloadCSV('top_phrases.csv', ['Phrase', 'Count', 'TF-IDF'], phrases.map(p => [p.phrase, p.count, p.score]))} />
-                  </Space>
-                }>
-                {phrases.length > 0 ? (
-                  <>
-                    <ReactECharts
-                      option={barOpt(phrases, 'phrase', 'count', '#5b8c5a')}
-                      style={{ height: 400 }}
-                      onEvents={{
-                        click: p => handleSelectTerm(p.name, 'phrase'),
-                      }}
-                    />
-                    <Table dataSource={phrases} columns={phraseColumns} rowKey="phrase"
-                      size="small" pagination={{ pageSize: 8, size: 'small' }}
-                      rowClassName={r => isSelected(r.phrase, 'phrase') ? 'ant-table-row-selected' : ''}
-                      onRow={r => ({
-                        onClick: () => handleSelectTerm(r.phrase, 'phrase'),
-                        style: { cursor: 'pointer' },
-                      })} />
-                  </>
-                ) : <Empty description="No phrase data — run 'keywords' analysis step first" />}
-              </Card>
-            </Col>
-          </Row>
-        </Col>
-
-        {/* Right: Co-mentions panel (appears on selection) */}
-        {selectedTerm && (
-          <Col span={12}>
-            <Card
-              title={
-                <span>
-                  Co-mentions with{' '}
-                  <Tag color={selectedTerm.type === 'word' ? 'orange' : 'geekblue'} style={{ fontSize: 14 }}>
-                    {selectedTerm.term}
-                  </Tag>
-                </span>
-              }
-              size="small"
+      {entities.length > 0 ? (
+        <Row gutter={16}>
+          {/* Heatmap Table */}
+          <Col flex="1">
+            <Card size="small" title="Co-Mentioned Entities"
               extra={
-                <Button size="small" onClick={() => setSelectedTerm(null)}>Clear</Button>
-              }
-            >
-              <Spin spinning={coLoading}>
-                {coData ? (
-                  <>
-                    <Statistic
-                      title="Posts containing this term"
-                      value={coData.total_posts}
-                      style={{ marginBottom: 16 }}
-                    />
-
-                    {coData.co_words?.length > 0 && (
-                      <Card type="inner" title="Co-occurring Words" size="small" style={{ marginBottom: 12 }}>
-                        <ReactECharts
-                          option={barOpt(coData.co_words, 'word', 'co_count', '#d4a843')}
-                          style={{ height: Math.max(200, Math.min(coData.co_words.length * 24, 500)) }}
-                          onEvents={{
-                            click: p => openDrawer(
-                              `"${selectedTerm.term}" + "${p.name}"`,
-                              { keyword: `${selectedTerm.term} ${p.name}` }
-                            ),
-                          }}
-                        />
-                        <Table
-                          dataSource={coData.co_words}
-                          rowKey="word"
-                          size="small"
-                          pagination={{ pageSize: 8, size: 'small' }}
-                          onRow={r => ({
-                            onClick: () => openDrawer(
-                              `"${selectedTerm.term}" + "${r.word}"`,
-                              { keyword: `${selectedTerm.term} ${r.word}` }
-                            ),
-                            style: { cursor: 'pointer' },
-                          })}
-                          columns={[
-                            { title: 'Word', dataIndex: 'word', render: t => <Tag color="gold">{t}</Tag> },
-                            { title: 'Co-occurs in', dataIndex: 'co_count', width: 90, render: v => `${v} posts`, sorter: (a, b) => a.co_count - b.co_count },
-                            { title: 'TF-IDF', dataIndex: 'score', width: 70, render: v => v?.toFixed(2) },
-                          ]}
-                        />
-                      </Card>
-                    )}
-
-                    {coData.co_phrases?.length > 0 && (
-                      <Card type="inner" title="Co-occurring Phrases" size="small">
-                        <ReactECharts
-                          option={barOpt(coData.co_phrases, 'phrase', 'co_count', '#5b8c5a')}
-                          style={{ height: Math.max(200, Math.min(coData.co_phrases.length * 24, 400)) }}
-                          onEvents={{
-                            click: p => openDrawer(
-                              `"${selectedTerm.term}" + "${p.name}"`,
-                              { keyword: `${selectedTerm.term}` }
-                            ),
-                          }}
-                        />
-                        <Table
-                          dataSource={coData.co_phrases}
-                          rowKey="phrase"
-                          size="small"
-                          pagination={{ pageSize: 8, size: 'small' }}
-                          onRow={r => ({
-                            onClick: () => openDrawer(
-                              `"${selectedTerm.term}" + "${r.phrase}"`,
-                              { keyword: `${selectedTerm.term}` }
-                            ),
-                            style: { cursor: 'pointer' },
-                          })}
-                          columns={[
-                            { title: 'Phrase', dataIndex: 'phrase', render: t => <Tag color="blue">{t}</Tag> },
-                            { title: 'Co-occurs in', dataIndex: 'co_count', width: 90, render: v => `${v} posts`, sorter: (a, b) => a.co_count - b.co_count },
-                            { title: 'TF-IDF', dataIndex: 'score', width: 70, render: v => v?.toFixed(2) },
-                          ]}
-                        />
-                      </Card>
-                    )}
-
-                    {(!coData.co_words?.length && !coData.co_phrases?.length) && (
-                      <Empty description="No co-mentions found" />
-                    )}
-                  </>
-                ) : (
-                  <Empty description="Select a word or phrase to see co-mentions" />
-                )}
-              </Spin>
+                <Space>
+                  <Tag>{entities.length} entities</Tag>
+                  <Tag>H = High &nbsp; M = Medium &nbsp; L = Low</Tag>
+                  <Button icon={<DownloadOutlined />} size="small" onClick={() => {
+                    const headers = ['Entity', ...entities]
+                    const rows = entities.map((e, i) => [e, ...matrix[i]])
+                    downloadCSV('comention_matrix.csv', headers, rows)
+                  }} />
+                </Space>
+              }>
+              <div style={{ overflowX: 'auto' }}>
+                <table style={{ borderCollapse: 'collapse', width: '100%', fontSize: 12 }}>
+                  <thead>
+                    <tr>
+                      <th style={{ padding: '6px 10px', textAlign: 'left', borderBottom: '2px solid #d4a843', minWidth: 120 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                          <span>Main Discussion Banks ↓</span>
+                        </div>
+                      </th>
+                      {entities.map(e => (
+                        <th key={e} style={{
+                          padding: '6px 8px', textAlign: 'center', borderBottom: '2px solid #d4a843',
+                          minWidth: 60, maxWidth: 90, fontSize: 11, fontWeight: 600,
+                          writingMode: entities.length > 8 ? 'vertical-lr' : 'horizontal-tb',
+                          color: e === targetCompany ? '#d43d3d' : '#333',
+                        }}>
+                          {e}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {entities.map((rowEntity, i) => (
+                      <tr key={rowEntity}>
+                        <td style={{
+                          padding: '6px 10px', fontWeight: 600, borderBottom: '1px solid #f0f0f0',
+                          color: rowEntity === targetCompany ? '#d43d3d' : '#333',
+                          whiteSpace: 'nowrap',
+                        }}>
+                          {rowEntity}
+                        </td>
+                        {entities.map((colEntity, j) => {
+                          const val = matrix[i]?.[j] || 0
+                          const isDiag = i === j
+                          return (
+                            <td key={colEntity} style={{
+                              padding: '4px 6px', textAlign: 'center',
+                              borderBottom: '1px solid #f0f0f0',
+                              background: isDiag ? '#f5f5f5' : heatColor(val, maxOffDiag),
+                              cursor: isDiag ? 'default' : 'pointer',
+                              fontWeight: 600, fontSize: 12,
+                              color: isDiag ? '#999' : (val / maxOffDiag > 0.5 ? '#fff' : '#333'),
+                              transition: 'box-shadow 0.15s',
+                            }}
+                            onClick={() => !isDiag && val > 0 && handleCellClick(rowEntity, colEntity)}
+                            onMouseEnter={e => { if (!isDiag && val > 0) e.currentTarget.style.boxShadow = 'inset 0 0 0 2px #d4a843' }}
+                            onMouseLeave={e => { e.currentTarget.style.boxShadow = 'none' }}
+                            title={isDiag
+                              ? `${rowEntity}: mentioned in ${val} ${level}s`
+                              : `${rowEntity} + ${colEntity}: co-mentioned in ${val} ${level}s`}>
+                              {isDiag ? val : (val > 0 ? heatLabel(val, maxOffDiag) : '')}
+                            </td>
+                          )
+                        })}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </Card>
           </Col>
-        )}
-      </Row>
+        </Row>
+      ) : (
+        <Card>
+          <Empty description="No entity sentiment data — ensure Entity Sentiment is enabled in the pipeline configuration" />
+        </Card>
+      )}
+
+      {/* Detail Drawer */}
+      <Drawer
+        title={detailPair ? `${detailPair.a} × ${detailPair.b}` : 'Co-Mention Detail'}
+        open={detailOpen}
+        onClose={() => setDetailOpen(false)}
+        width={560}
+        destroyOnClose
+      >
+        <Spin spinning={detailLoading}>
+          {detailData ? (
+            <div>
+              {/* Header stats */}
+              <Row gutter={16} style={{ marginBottom: 16 }}>
+                <Col span={8}>
+                  <Statistic title={`Co-mentioned ${level}s`} value={detailData.co_mention_count} />
+                </Col>
+                {detailData.sentiment && Object.entries(detailData.sentiment).map(([entity, data]) => (
+                  <Col span={8} key={entity}>
+                    <Statistic
+                      title={entity}
+                      value={data.avg_score}
+                      precision={2}
+                      valueStyle={{ color: data.avg_score >= 0.1 ? '#52c41a' : data.avg_score <= -0.1 ? '#ff4d4f' : '#666' }}
+                      suffix={<Text type="secondary" style={{ fontSize: 11 }}>({data.count})</Text>}
+                    />
+                  </Col>
+                ))}
+              </Row>
+
+              {/* Top topics */}
+              {detailData.top_topics?.length > 0 && (
+                <>
+                  <Divider style={{ margin: '12px 0' }} />
+                  <Text strong style={{ marginBottom: 8, display: 'block' }}>Top Topics Discussed Together</Text>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 16 }}>
+                    {detailData.top_topics.map(t => (
+                      <Tag key={t.topic} color="blue">{t.topic} ({t.count})</Tag>
+                    ))}
+                  </div>
+                </>
+              )}
+
+              {/* Thread list */}
+              <Divider style={{ margin: '12px 0' }} />
+              <Text strong style={{ marginBottom: 8, display: 'block' }}>
+                {level === 'comment' ? 'Comments' : 'Threads'} ({detailData.threads?.length || 0})
+              </Text>
+              <div style={{ maxHeight: 400, overflow: 'auto' }}>
+                {(detailData.threads || []).map((t, i) => (
+                  <div key={i} style={{
+                    padding: '6px 8px', marginBottom: 4, background: '#fafafa',
+                    borderRadius: 4, cursor: 'pointer', fontSize: 12,
+                    display: 'flex', justifyContent: 'space-between', alignItems: 'center',
+                  }}
+                  onClick={() => openDrawer(
+                    `${detailPair.a} + ${detailPair.b}`,
+                    { source_url: t.source_url }
+                  )}>
+                    <Text style={{ fontSize: 11 }} ellipsis={{ tooltip: t.source_url }}>
+                      {t.source_url?.replace(/https?:\/\/(old\.)?reddit\.com\/r\//, 'r/')?.slice(0, 80)}
+                    </Text>
+                    {t.comment_id && <Tag style={{ fontSize: 10 }}>{t.comment_id}</Tag>}
+                    <ArrowRightOutlined style={{ color: '#999', fontSize: 10 }} />
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <Empty description="Click a cell in the heatmap to see details" />
+          )}
+        </Spin>
+      </Drawer>
 
       <PostsDrawer open={drawerOpen} onClose={() => setDrawerOpen(false)}
         title={drawerTitle} filterParams={drawerFilters} projectId={projectId} globalFilters={filters} runId={runId} />

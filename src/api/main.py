@@ -25,8 +25,26 @@ async def lifespan(app: FastAPI):
     # Startup
     init_db()
     ensure_dirs()
+    _recover_stuck_jobs()
     yield
     # Shutdown — nothing to clean up
+
+
+def _recover_stuck_jobs():
+    """Mark any jobs left in active states as failed on server restart."""
+    from ..db.models import get_session, ScrapeJob
+    active_statuses = ("pending", "discovering", "previewing", "filtering", "scraping", "running")
+    session = get_session()
+    try:
+        stuck = session.query(ScrapeJob).filter(ScrapeJob.status.in_(active_statuses)).all()
+        for job in stuck:
+            job.status = "failed"
+            job.error_message = f"Server restarted while {job.status} — use Resume to continue"
+        if stuck:
+            session.commit()
+            print(f"[startup] Recovered {len(stuck)} stuck job(s) → failed")
+    finally:
+        session.close()
 
 
 app = FastAPI(
@@ -50,6 +68,9 @@ app.include_router(posts.router, prefix="/api/posts", tags=["posts"])
 app.include_router(jobs.router, prefix="/api/jobs", tags=["jobs"])
 app.include_router(topics.router, prefix="/api/topics", tags=["topics"])
 app.include_router(upload.router, prefix="/api/upload", tags=["upload"])
+
+from .routes import tags as tags_routes
+app.include_router(tags_routes.router, prefix="/api/tags", tags=["tags"])
 
 
 @app.get("/api/health")

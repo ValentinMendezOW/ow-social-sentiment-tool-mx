@@ -2,11 +2,13 @@
 Analysis routes — Trends, Sentiment, Co-Mention, Heatmap, Entities, Intents, Narratives.
 """
 import json as json_module
+from collections import defaultdict
 from typing import Optional
 from fastapi import APIRouter, Query
 from sqlalchemy import func
 from ...db.models import (
-    get_session, RawPost, PostAnalysis, PostTopic, Topic, Keyword, PostEntity, AnalysisRun
+    get_session, RawPost, PostAnalysis, PostTopic, Topic, Keyword, PostEntity, AnalysisRun,
+    ThreadAnalysisResult,
 )
 
 router = APIRouter()
@@ -973,5 +975,618 @@ def period_comparison(
         return {"period_a": f"{period_a_from} to {period_a_to}",
                 "period_b": f"{period_b_from} to {period_b_to}",
                 "dimension": dimension, "items": results[:limit]}
+    finally:
+        session.close()
+
+
+# =====================================================
+# Pipeline-aware endpoints (ThreadAnalysisResult data)
+# =====================================================
+
+import re
+from pathlib import Path
+
+DATA_DIR = Path(__file__).resolve().parent.parent.parent.parent / "data"
+
+
+def _normalize_reddit_url(url: str) -> str:
+    """Normalize Reddit URLs for matching: strip scheme differences, old/www/new, trailing slashes."""
+    if not url:
+        return ""
+    url = re.sub(r'^https?://(old|www|new)\.reddit\.com', '', url)
+    url = url.rstrip('/')
+    return url.lower()
+
+
+def _date_to_bucket(date_str: str, bucket: str = "daily") -> str:
+    """Convert a date string to a time bucket key.
+    bucket: 'daily' | 'weekly' | 'monthly'
+    """
+    if not date_str or date_str == "aggregate":
+        return "aggregate"
+    day = str(date_str)[:10]  # YYYY-MM-DD
+    if bucket == "monthly":
+        return day[:7]  # YYYY-MM
+    elif bucket == "weekly":
+        # ISO week start (Monday)
+        from datetime import date as _date_cls
+        try:
+            parts = day.split("-")
+            d = _date_cls(int(parts[0]), int(parts[1]), int(parts[2]))
+            monday = d - __import__('datetime').timedelta(days=d.weekday())
+            return monday.isoformat()
+        except (ValueError, IndexError):
+            return day
+    return day
+
+
+def _build_date_index_for_run(session, run_id: int) -> dict:
+    """Build a normalized-URL → date mapping for a pipeline run.
+    
+    Priority order:
+    1. ThreadAnalysisResult.source_created_date column (best — always available for new runs)
+    2. thread_dates.json persisted during pipeline execution
+    3. RawPost.source_created_date (for DB-mode runs with raw_post_id > 0)
+    4. Staging discovered.jsonl fallback (legacy preview runs)
+    """
+    from ...db.models import AnalysisRun, ScrapeJob
+    import json as _json
+
+    date_index = {}  # normalized_url -> datetime string
+
+    # --- Source 1: Direct column on ThreadAnalysisResult ---
+    rows = (
+        session.query(ThreadAnalysisResult.source_url, ThreadAnalysisResult.source_created_date)
+        .filter(ThreadAnalysisResult.analysis_run_id == run_id)
+        .distinct()
+        .all()
+    )
+    for url, dt_str in rows:
+        if url and dt_str:
+            date_index[_normalize_reddit_url(url)] = str(dt_str)
+
+    if date_index:
+        return date_index
+
+    # --- Source 2: thread_dates.json from pipeline run logs ---
+    dates_file = DATA_DIR / "logs" / "pipeline_runs" / str(run_id) / "thread_dates.json"
+    if dates_file.exists():
+        try:
+            raw = _json.loads(dates_file.read_text(encoding="utf-8"))
+            for url, dt_str in raw.items():
+                if url and dt_str:
+                    date_index[_normalize_reddit_url(url)] = str(dt_str)
+        except Exception:
+            pass
+    if date_index:
+        return date_index
+
+    # --- Source 3: RawPost join (DB-mode runs) ---
+    db_rows = (
+        session.query(ThreadAnalysisResult.source_url, RawPost.source_created_date)
+        .join(RawPost, ThreadAnalysisResult.raw_post_id == RawPost.id)
+        .filter(
+            ThreadAnalysisResult.analysis_run_id == run_id,
+            ThreadAnalysisResult.raw_post_id > 0,
+        )
+        .distinct()
+        .all()
+    )
+    for url, dt in db_rows:
+        if url and dt:
+            date_index[_normalize_reddit_url(url)] = str(dt)
+    if date_index:
+        return date_index
+
+    # --- Source 4: Staging discovered.jsonl fallback ---
+    run = session.query(AnalysisRun).get(run_id)
+    if not run:
+        return date_index
+    jobs = session.query(ScrapeJob).filter_by(project_id=run.project_id).all()
+
+    def _scan_disc(disc_file):
+        """Read a discovered.jsonl and add dates to date_index."""
+        if not disc_file.exists():
+            return
+        try:
+            with open(disc_file, encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    item = _json.loads(line)
+                    url = item.get("url", "")
+                    date_str = item.get("source_created_date")
+                    if not date_str and item.get("source_created_utc"):
+                        try:
+                            from datetime import datetime as _dt, timezone as _tz
+                            date_str = _dt.fromtimestamp(item["source_created_utc"], tz=_tz.utc).isoformat()
+                        except (ValueError, TypeError, OSError):
+                            pass
+                    if url and date_str:
+                        date_index[_normalize_reddit_url(url)] = str(date_str)
+        except Exception:
+            pass
+
+    # Check project-scoped staging first (data/projects/{pid}/staging/{job_id}/)
+    projects_base = DATA_DIR / "projects" / str(run.project_id) / "staging"
+    if projects_base.exists():
+        for job in jobs:
+            _scan_disc(projects_base / str(job.id) / "discovered.jsonl")
+
+    # Also check global staging (data/staging/*/)
+    staging_base = DATA_DIR / "staging"
+    if staging_base.exists():
+        for subdir in staging_base.iterdir():
+            if not subdir.is_dir() or subdir.name == "analysis-runs":
+                continue
+            _scan_disc(subdir / "discovered.jsonl")
+
+    return date_index
+
+
+def _pipeline_rows_with_dates(session, run_id: int, analysis_type: str):
+    """Return list of (ThreadAnalysisResult, date_string) tuples."""
+    date_index = _build_date_index_for_run(session, run_id)
+
+    rows = (
+        session.query(ThreadAnalysisResult)
+        .filter(
+            ThreadAnalysisResult.analysis_run_id == run_id,
+            ThreadAnalysisResult.analysis_type == analysis_type,
+            (ThreadAnalysisResult.error.is_(None)) | (ThreadAnalysisResult.error == ""),
+        )
+        .all()
+    )
+
+    result = []
+    for r in rows:
+        norm_url = _normalize_reddit_url(r.source_url or "")
+        date_str = date_index.get(norm_url)
+        result.append((r, date_str))
+    return result
+
+
+# -------------------------------------------------------
+#  Entity Co-Mention Heatmap
+# -------------------------------------------------------
+
+@router.get("/pipeline-comention-matrix")
+def pipeline_comention_matrix(
+    run_id: int = Query(...),
+    level: str = Query("post", description="thread|post|comment — co-mention granularity"),
+):
+    """Build an entity co-mention frequency matrix from entity_sentiment results.
+
+    'level' controls how co-occurrence is defined:
+      - thread: two entities anywhere in the same thread (any source_type)
+      - post:   two entities both with source_type='thread' (the main post)
+      - comment: two entities sharing the same comment_id
+    Returns {entities: [str], matrix: [[int]], total_threads: int}
+    """
+    session = get_session()
+    try:
+        rows = session.query(ThreadAnalysisResult).filter_by(
+            analysis_run_id=run_id, analysis_type="entity_sentiment"
+        ).filter(
+            (ThreadAnalysisResult.error.is_(None)) | (ThreadAnalysisResult.error == "")
+        ).all()
+
+        from collections import defaultdict
+        from itertools import combinations
+
+        pair_counts = defaultdict(int)
+        entity_counts = defaultdict(int)
+        total_threads = len(rows)
+
+        for row in rows:
+            try:
+                result = json_module.loads(row.result_json) if row.result_json else {}
+            except Exception:
+                continue
+            items = result.get("items", [])
+
+            if level == "thread":
+                # All entities in the thread co-occur
+                entities = list({it.get("entity", "") for it in items if it.get("entity")})
+                for e in entities:
+                    entity_counts[e] += 1
+                for a, b in combinations(sorted(entities), 2):
+                    pair_counts[(a, b)] += 1
+
+            elif level == "post":
+                # Only items with source_type='thread' (the main post body)
+                entities = list({it.get("entity", "") for it in items
+                                 if it.get("entity") and it.get("source_type") == "thread"})
+                for e in entities:
+                    entity_counts[e] += 1
+                for a, b in combinations(sorted(entities), 2):
+                    pair_counts[(a, b)] += 1
+
+            elif level == "comment":
+                # Group by comment_id, co-mention within same comment
+                by_comment = defaultdict(set)
+                for it in items:
+                    cid = it.get("comment_id", "")
+                    entity = it.get("entity", "")
+                    st = it.get("source_type", "")
+                    if entity:
+                        key = cid if cid else ("__thread__" if st == "thread" else "__other__")
+                        by_comment[key].add(entity)
+                for cid, entities in by_comment.items():
+                    for e in entities:
+                        entity_counts[e] += 1
+                    for a, b in combinations(sorted(entities), 2):
+                        pair_counts[(a, b)] += 1
+
+        # Build sorted entity list (by total count desc)
+        all_entities = sorted(entity_counts.keys(), key=lambda e: -entity_counts[e])
+        n = len(all_entities)
+        idx = {e: i for i, e in enumerate(all_entities)}
+
+        # Build symmetric matrix
+        matrix = [[0] * n for _ in range(n)]
+        for (a, b), cnt in pair_counts.items():
+            i, j = idx[a], idx[b]
+            matrix[i][j] = cnt
+            matrix[j][i] = cnt
+        # Diagonal = self-mention count
+        for e, cnt in entity_counts.items():
+            matrix[idx[e]][idx[e]] = cnt
+
+        return {
+            "entities": all_entities,
+            "matrix": matrix,
+            "entity_counts": {e: c for e, c in entity_counts.items()},
+            "total_threads": total_threads,
+        }
+    finally:
+        session.close()
+
+
+@router.get("/pipeline-comention-detail")
+def pipeline_comention_detail(
+    run_id: int = Query(...),
+    entity_a: str = Query(...),
+    entity_b: str = Query(...),
+    level: str = Query("post", description="thread|post|comment"),
+):
+    """Return details for a specific entity pair co-mention cell:
+    - threads/posts/comments where both entities appear
+    - topic distribution across those co-mentions
+    - sentiment summary per entity within the co-mentioned items
+    """
+    session = get_session()
+    try:
+        rows = session.query(ThreadAnalysisResult).filter_by(
+            analysis_run_id=run_id, analysis_type="entity_sentiment"
+        ).filter(
+            (ThreadAnalysisResult.error.is_(None)) | (ThreadAnalysisResult.error == "")
+        ).all()
+
+        co_threads = []  # [{source_url, title, entities: {a: {sentiment, score}, b: ...}, items: [...]}]
+        entity_a_sent = []
+        entity_b_sent = []
+
+        for row in rows:
+            try:
+                result = json_module.loads(row.result_json) if row.result_json else {}
+            except Exception:
+                continue
+            items = result.get("items", [])
+
+            if level == "thread":
+                entities_in = {it.get("entity", "") for it in items if it.get("entity")}
+                if entity_a in entities_in and entity_b in entities_in:
+                    a_items = [it for it in items if it.get("entity") == entity_a]
+                    b_items = [it for it in items if it.get("entity") == entity_b]
+                    co_threads.append({
+                        "source_url": row.source_url,
+                        "a_items": a_items, "b_items": b_items,
+                    })
+                    entity_a_sent.extend(it.get("score", 0) for it in a_items if it.get("score") is not None)
+                    entity_b_sent.extend(it.get("score", 0) for it in b_items if it.get("score") is not None)
+
+            elif level == "post":
+                post_items = [it for it in items if it.get("source_type") == "thread"]
+                entities_in = {it.get("entity", "") for it in post_items if it.get("entity")}
+                if entity_a in entities_in and entity_b in entities_in:
+                    a_items = [it for it in post_items if it.get("entity") == entity_a]
+                    b_items = [it for it in post_items if it.get("entity") == entity_b]
+                    co_threads.append({
+                        "source_url": row.source_url,
+                        "a_items": a_items, "b_items": b_items,
+                    })
+                    entity_a_sent.extend(it.get("score", 0) for it in a_items if it.get("score") is not None)
+                    entity_b_sent.extend(it.get("score", 0) for it in b_items if it.get("score") is not None)
+
+            elif level == "comment":
+                from collections import defaultdict as _dd
+                by_comment = _dd(lambda: {"a": [], "b": []})
+                for it in items:
+                    cid = it.get("comment_id", "")
+                    entity = it.get("entity", "")
+                    st = it.get("source_type", "")
+                    key = cid if cid else ("__thread__" if st == "thread" else "__other__")
+                    if entity == entity_a:
+                        by_comment[key]["a"].append(it)
+                    elif entity == entity_b:
+                        by_comment[key]["b"].append(it)
+                for cid, groups in by_comment.items():
+                    if groups["a"] and groups["b"]:
+                        co_threads.append({
+                            "source_url": row.source_url,
+                            "comment_id": cid,
+                            "a_items": groups["a"], "b_items": groups["b"],
+                        })
+                        entity_a_sent.extend(it.get("score", 0) for it in groups["a"])
+                        entity_b_sent.extend(it.get("score", 0) for it in groups["b"])
+
+        # Collect topics from co-mentioned threads
+        co_urls = {t["source_url"] for t in co_threads}
+        topic_counts = {}
+        if co_urls:
+            topic_rows = session.query(ThreadAnalysisResult).filter_by(
+                analysis_run_id=run_id, analysis_type="topic_tagging"
+            ).filter(ThreadAnalysisResult.source_url.in_(co_urls)).all()
+            for tr in topic_rows:
+                try:
+                    res = json_module.loads(tr.result_json) if tr.result_json else {}
+                except Exception:
+                    continue
+                for it in res.get("items", []):
+                    tag = it.get("consolidated_tag") or it.get("tag", "")
+                    if tag:
+                        topic_counts[tag] = topic_counts.get(tag, 0) + 1
+
+        top_topics = sorted(topic_counts.items(), key=lambda x: -x[1])[:20]
+        avg_a = round(sum(entity_a_sent) / len(entity_a_sent), 3) if entity_a_sent else 0
+        avg_b = round(sum(entity_b_sent) / len(entity_b_sent), 3) if entity_b_sent else 0
+
+        return {
+            "entity_a": entity_a,
+            "entity_b": entity_b,
+            "level": level,
+            "co_mention_count": len(co_threads),
+            "threads": [{"source_url": t["source_url"], "comment_id": t.get("comment_id", "")} for t in co_threads[:50]],
+            "sentiment": {
+                entity_a: {"avg_score": avg_a, "count": len(entity_a_sent)},
+                entity_b: {"avg_score": avg_b, "count": len(entity_b_sent)},
+            },
+            "top_topics": [{"topic": t, "count": c} for t, c in top_topics],
+        }
+    finally:
+        session.close()
+
+
+@router.get("/pipeline-sentiment-trend")
+def pipeline_sentiment_trend(
+    run_id: int = Query(...),
+    source_level: str = Query("thread", description="thread|poster|comment|all"),
+    bucket: str = Query("weekly", description="daily|weekly|monthly"),
+    tags: str = Query("", description="Comma-separated topic tags to filter by (only threads with these tags)"),
+):
+    """Sentiment trend from pipeline ThreadAnalysisResult data. Returns avg score + counts per bucket.
+    When dates are unavailable, returns a single aggregate entry with date='aggregate'.
+    If tags are provided, only include threads that have at least one matching topic tag."""
+    session = get_session()
+    try:
+        # If tags filter is active, find the set of matching source_urls from topic_tagging results
+        allowed_urls = None
+        if tags.strip():
+            tag_list = [t.strip() for t in tags.split(",") if t.strip()]
+            if tag_list:
+                allowed_urls = set()
+                topic_rows = session.query(ThreadAnalysisResult).filter_by(
+                    analysis_run_id=run_id, analysis_type="topic_tagging"
+                ).all()
+                for tr in topic_rows:
+                    try:
+                        res = json_module.loads(tr.result_json) if tr.result_json else {}
+                    except Exception:
+                        continue
+                    for it in res.get("items", []):
+                        # Check both original and consolidated tag
+                        if it.get("tag") in tag_list or it.get("consolidated_tag") in tag_list:
+                            allowed_urls.add(tr.source_url)
+                            break
+                    else:
+                        # Also check flagged_comments
+                        for fc in res.get("flagged_comments", []):
+                            all_topics = fc.get("topics", []) + fc.get("consolidated_topics", [])
+                            if any(t in tag_list for t in all_topics):
+                                allowed_urls.add(tr.source_url)
+                                break
+
+        rows = _pipeline_rows_with_dates(session, run_id, "sentiment")
+        daily = defaultdict(lambda: {"scores": [], "counts": defaultdict(int)})
+        has_dates = False
+        for tar, created_date in rows:
+            if allowed_urls is not None and tar.source_url not in allowed_urls:
+                continue
+            if created_date:
+                has_dates = True
+                day = _date_to_bucket(str(created_date.date()) if hasattr(created_date, "date") else str(created_date)[:10], bucket)
+            else:
+                day = "aggregate"
+            try:
+                result = json_module.loads(tar.result_json) if tar.result_json else {}
+            except Exception:
+                continue
+            for it in result.get("items", []):
+                st = it.get("source_type", "")
+                if source_level != "all" and st != source_level:
+                    continue
+                score = it.get("score")
+                label = it.get("label", "neutral")
+                if score is not None:
+                    daily[day]["scores"].append(score)
+                daily[day]["counts"][label] += 1
+
+        out = []
+        for day in sorted(daily.keys()):
+            d = daily[day]
+            avg = sum(d["scores"]) / len(d["scores"]) if d["scores"] else 0
+            total = sum(d["counts"].values())
+            out.append({"date": day, "avg_score": round(avg, 3), "count": total, **d["counts"]})
+        return {"has_dates": has_dates, "data": out}
+    finally:
+        session.close()
+
+
+@router.get("/pipeline-topic-trends")
+def pipeline_topic_trends(
+    run_id: int = Query(...),
+    source_level: str = Query("all", description="thread|poster|all"),
+    bucket: str = Query("weekly", description="daily|weekly|monthly"),
+    use_consolidated: bool = Query(False, description="Use consolidated_tag instead of tag when available"),
+):
+    """Topic tag trends from pipeline topic_tagging results.
+    When dates are unavailable, returns a single aggregate entry.
+    If use_consolidated=true, prefers consolidated_tag over original tag."""
+    session = get_session()
+    try:
+        rows = _pipeline_rows_with_dates(session, run_id, "topic_tagging")
+        daily = defaultdict(lambda: defaultdict(int))
+        has_dates = False
+        for tar, created_date in rows:
+            if created_date:
+                has_dates = True
+                day = _date_to_bucket(str(created_date.date()) if hasattr(created_date, "date") else str(created_date)[:10], bucket)
+            else:
+                day = "aggregate"
+            try:
+                result = json_module.loads(tar.result_json) if tar.result_json else {}
+            except Exception:
+                continue
+            for it in result.get("items", []):
+                st = it.get("source_type", "")
+                if source_level != "all" and st != source_level:
+                    continue
+                tag = (it.get("consolidated_tag") if use_consolidated else None) or it.get("tag")
+                if tag:
+                    daily[day][tag] += 1
+            # Also count flagged comment topics
+            for fc in result.get("flagged_comments", []):
+                topics = (fc.get("consolidated_topics") if use_consolidated else None) or fc.get("topics", [])
+                for t in topics:
+                    daily[day][t] += 1
+
+        out = []
+        for day in sorted(daily.keys()):
+            topics = daily[day]
+            total = sum(topics.values())
+            entry = {"date": day}
+            for tag, cnt in topics.items():
+                entry[tag] = round(cnt / total * 100, 1) if total else 0
+            out.append(entry)
+        return {"has_dates": has_dates, "data": out}
+    finally:
+        session.close()
+
+
+@router.get("/pipeline-mentions-trend")
+def pipeline_mentions_trend(
+    run_id: int = Query(...),
+    bucket: str = Query("weekly", description="daily|weekly|monthly"),
+):
+    """Entity mentions over time from pipeline identification results.
+    When dates are unavailable, returns a single aggregate entry."""
+    session = get_session()
+    try:
+        rows = _pipeline_rows_with_dates(session, run_id, "identification")
+        daily = defaultdict(lambda: defaultdict(int))
+        has_dates = False
+        for tar, created_date in rows:
+            if created_date:
+                has_dates = True
+                day = _date_to_bucket(str(created_date.date()) if hasattr(created_date, "date") else str(created_date)[:10], bucket)
+            else:
+                day = "aggregate"
+            try:
+                result = json_module.loads(tar.result_json) if tar.result_json else {}
+            except Exception:
+                continue
+            for it in result.get("items", []):
+                if it.get("source_type") != "thread":
+                    continue
+                for e in it.get("entities", []):
+                    name = e.get("name", "")
+                    mentions = e.get("mentions", 1)
+                    daily[day][name] += mentions
+
+        # Also count total threads per bucket using the same date index
+        date_index = _build_date_index_for_run(session, run_id)
+        all_urls = (
+            session.query(ThreadAnalysisResult.source_url)
+            .filter_by(analysis_run_id=run_id)
+            .distinct()
+            .all()
+        )
+        thread_counts = defaultdict(int)
+        for (url,) in all_urls:
+            norm = _normalize_reddit_url(url or "")
+            ds = date_index.get(norm)
+            if ds:
+                thread_counts[_date_to_bucket(str(ds)[:10], bucket)] += 1
+            else:
+                thread_counts["aggregate"] += 1
+
+        out = []
+        all_days = sorted(set(list(daily.keys()) + list(thread_counts.keys())))
+        for day in all_days:
+            entry = {"date": day, "_threads": thread_counts.get(day, 0)}
+            entry.update(daily.get(day, {}))
+            out.append(entry)
+        return {"has_dates": has_dates, "data": out}
+    finally:
+        session.close()
+
+
+@router.get("/pipeline-entity-sentiment-trend")
+def pipeline_entity_sentiment_trend(
+    run_id: int = Query(...),
+    source_level: str = Query("thread", description="thread|poster|comment|all"),
+    bucket: str = Query("weekly", description="daily|weekly|monthly"),
+):
+    """Entity-level sentiment over time from pipeline entity_sentiment results.
+    When dates are unavailable, returns a single aggregate entry."""
+    session = get_session()
+    try:
+        rows = _pipeline_rows_with_dates(session, run_id, "entity_sentiment")
+        daily = defaultdict(lambda: defaultdict(lambda: {"scores": [], "counts": defaultdict(int)}))
+        has_dates = False
+        for tar, created_date in rows:
+            if created_date:
+                has_dates = True
+                day = _date_to_bucket(str(created_date.date()) if hasattr(created_date, "date") else str(created_date)[:10], bucket)
+            else:
+                day = "aggregate"
+            try:
+                result = json_module.loads(tar.result_json) if tar.result_json else {}
+            except Exception:
+                continue
+            for it in result.get("items", []):
+                st = it.get("source_type", "")
+                if source_level != "all" and st != source_level:
+                    continue
+                entity = it.get("entity", "")
+                if not entity:
+                    continue
+                score = it.get("score")
+                label = it.get("sentiment", "neutral")
+                if score is not None:
+                    daily[day][entity]["scores"].append(score)
+                daily[day][entity]["counts"][label] += 1
+
+        out = []
+        for day in sorted(daily.keys()):
+            entry = {"date": day, "entities": {}}
+            for entity, data in daily[day].items():
+                avg = sum(data["scores"]) / len(data["scores"]) if data["scores"] else 0
+                total = sum(data["counts"].values())
+                entry["entities"][entity] = {"avg_score": round(avg, 3), "count": total, **data["counts"]}
+            out.append(entry)
+        return {"has_dates": has_dates, "data": out}
     finally:
         session.close()

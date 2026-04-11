@@ -11,24 +11,42 @@ from pathlib import Path
 DATA_DIR = Path(__file__).parent.parent.parent / "data"
 RAW_DIR = DATA_DIR / "raw"
 STAGING_DIR = DATA_DIR / "staging"
+PROJECTS_DIR = DATA_DIR / "projects"
 
 
 def ensure_dirs():
     """Create data directory structure if missing."""
     RAW_DIR.mkdir(parents=True, exist_ok=True)
     STAGING_DIR.mkdir(parents=True, exist_ok=True)
+    PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def raw_path(source_type: str, source_subtype: str, identifier: str) -> Path:
-    """Get the directory for a specific source location."""
-    p = RAW_DIR / source_type / source_subtype / _safe_filename(identifier)
+def project_dir(project_id: int) -> Path:
+    """Get the root directory for a project's isolated data."""
+    p = PROJECTS_DIR / str(project_id)
     p.mkdir(parents=True, exist_ok=True)
     return p
 
 
-def staging_path(job_id: str) -> Path:
-    """Get the staging directory for a scrape job."""
-    p = STAGING_DIR / job_id
+def raw_path(source_type: str, source_subtype: str, identifier: str,
+             project_id: int = None) -> Path:
+    """Get the directory for a specific source location.
+    When project_id is provided, data goes into the project's isolated directory."""
+    if project_id:
+        p = project_dir(project_id) / "raw" / source_type / source_subtype / _safe_filename(identifier)
+    else:
+        p = RAW_DIR / source_type / source_subtype / _safe_filename(identifier)
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def staging_path(job_id: str, project_id: int = None) -> Path:
+    """Get the staging directory for a scrape job.
+    When project_id is provided, stages into the project's isolated directory."""
+    if project_id:
+        p = project_dir(project_id) / "staging" / job_id
+    else:
+        p = STAGING_DIR / job_id
     p.mkdir(parents=True, exist_ok=True)
     return p
 
@@ -73,26 +91,35 @@ def text_hash(text: str) -> str:
 
 # --- Manifest (staging job state) ---
 
-def read_manifest(job_id: str) -> dict:
+def read_manifest(job_id: str, project_id: int = None) -> dict:
     """Read the manifest for a staging job."""
-    manifest_path = staging_path(job_id) / "manifest.json"
+    manifest_path = staging_path(job_id, project_id) / "manifest.json"
     if manifest_path.exists():
         with open(manifest_path, "r", encoding="utf-8") as f:
             return json.load(f)
+    # Fallback: try the legacy (non-project) path if project_id was given
+    if project_id:
+        legacy_path = STAGING_DIR / job_id / "manifest.json"
+        if legacy_path.exists():
+            with open(legacy_path, "r", encoding="utf-8") as f:
+                return json.load(f)
     return {}
 
 
-def write_manifest(job_id: str, manifest: dict):
+def write_manifest(job_id: str, manifest: dict, project_id: int = None):
     """Write/update the manifest for a staging job."""
-    manifest_path = staging_path(job_id) / "manifest.json"
+    manifest_path = staging_path(job_id, project_id) / "manifest.json"
     manifest["updated_at"] = datetime.now(timezone.utc).isoformat()
     with open(manifest_path, "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2, ensure_ascii=False, default=str)
 
 
-def reset_staging(job_id: str):
+def reset_staging(job_id: str, project_id: int = None):
     """Reset a staging job by clearing its directory."""
     import shutil
-    p = STAGING_DIR / job_id
+    if project_id:
+        p = project_dir(project_id) / "staging" / job_id
+    else:
+        p = STAGING_DIR / job_id
     if p.exists():
         shutil.rmtree(p)

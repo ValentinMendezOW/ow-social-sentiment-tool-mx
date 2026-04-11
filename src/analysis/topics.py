@@ -4,7 +4,10 @@ Topic tagging system — supports both rule-based (CSV with AND/OR/NEAR) and LLM
 import re
 import json
 import logging
+import random
+from pathlib import Path
 from ..db.models import get_session, Topic, PostTopic, RawPost
+from ..db.store import read_jsonl
 from ..llm.gpt_config import azure_api, azure_api_mini
 from ..llm.gpt_tools import get_client, run_gpt, parallel_run_gpt, parse_json_string
 
@@ -161,6 +164,226 @@ Rules:
 - Categories should be mutually exclusive and collectively exhaustive.
 - Each category must have a clear, distinct scope."""
 
+THREAD_TOPICS_PROMPT = """Extract 3-8 candidate topic labels for this single Reddit thread.
+{project_context}Return JSON only:
+{{
+  "topics": ["topic 1", "topic 2", "topic 3"],
+  "summary": "one-line gist"
+}}
+Rules:
+- Topics should be concise noun phrases.
+- Avoid duplicates/synonyms in the same list.
+- Focus on business/product/customer themes.
+- No markdown."""
+
+MERGE_TOPICS_PROMPT = """You are consolidating topic candidates from many Reddit threads.
+{project_context}Return JSON only:
+{{
+  "categories": [
+    {{"name": "Topic Name", "description": "Brief scope"}}
+  ]
+}}
+Rules:
+- Merge similar candidates into a smaller, clean set.
+- Keep categories distinct and actionable.
+- Maximum {max_topics} categories plus optional "Other".
+- Prefer plain, business-friendly labels."""
+
+
+def _save_llm_topics(project_id: int, categories: list[dict]) -> list[dict]:
+    """Replace existing LLM topics with a de-duplicated category list."""
+    session = get_session()
+    old_llm_topics = session.query(Topic).filter_by(project_id=project_id, source="llm").all()
+    if old_llm_topics:
+        old_ids = [t.id for t in old_llm_topics]
+        session.query(PostTopic).filter(PostTopic.topic_id.in_(old_ids)).delete(synchronize_session=False)
+        session.query(Topic).filter(Topic.id.in_(old_ids)).delete(synchronize_session=False)
+        session.flush()
+
+    seen = {}
+    for cat in categories or []:
+        name = str((cat or {}).get("name", "")).strip()
+        if not name:
+            continue
+        key = name.lower()
+        if key not in seen:
+            seen[key] = {
+                "name": name,
+                "description": str((cat or {}).get("description", "")).strip(),
+            }
+
+    for cat in seen.values():
+        session.add(Topic(
+            project_id=project_id,
+            name=cat["name"],
+            description=cat.get("description", ""),
+            source="llm",
+        ))
+
+    session.commit()
+    session.close()
+    return list(seen.values())
+
+
+def _resolve_post_file_path(file_path: str) -> Path | None:
+    if not file_path:
+        return None
+    p = Path(file_path)
+    if p.exists():
+        return p
+    root = Path(__file__).resolve().parents[2]
+    p2 = root / file_path
+    if p2.exists():
+        return p2
+    return None
+
+
+def _build_thread_text(post: RawPost, include_all_content: bool) -> str:
+    base = f"TITLE: {post.title or ''}\nSNIPPET: {post.snippet or ''}"
+    if not include_all_content:
+        return base[:6000]
+
+    path = _resolve_post_file_path(str(post.file_path or ""))
+    if not path:
+        return base[:6000]
+
+    try:
+        rows = read_jsonl(path)
+    except Exception:
+        return base[:6000]
+
+    raw = next((r for r in rows if r.get("source_url") == post.source_url), None)
+    if not raw and rows:
+        raw = rows[0]
+    if not raw:
+        return base[:6000]
+
+    body = str(raw.get("body", "") or "")
+    comments = raw.get("comments", []) or []
+    comment_lines = []
+    for c in comments[:25]:
+        cbody = str(c.get("body", "") or "").strip()
+        if cbody:
+            comment_lines.append(f"- {cbody[:300]}")
+
+    rich = (
+        f"{base}\n\nPOST BODY:\n{body[:3000]}\n\nCOMMENTS:\n" + "\n".join(comment_lines)
+        if comment_lines else
+        f"{base}\n\nPOST BODY:\n{body[:3000]}"
+    )
+    return rich[:9000]
+
+
+def suggest_topics_two_stage(
+    project_id: int,
+    sample_size: int = 30,
+    include_all_content: bool = False,
+    max_topics: int = 10,
+    project_context: str = "",
+) -> dict:
+    """Sample random threads, extract topics per thread, then merge to a smaller set."""
+    from ..db.models import ScrapeJob
+
+    session = get_session()
+    posts = (
+        session.query(RawPost)
+        .join(ScrapeJob, RawPost.scrape_job_id == ScrapeJob.id)
+        .filter(ScrapeJob.project_id == project_id)
+        .all()
+    )
+    session.close()
+
+    if not posts:
+        return {"sampled": 0, "categories": [], "thread_topics": []}
+
+    n = max(1, min(sample_size, len(posts)))
+    sampled = random.sample(posts, n)
+
+    thread_texts = [_build_thread_text(p, include_all_content) for p in sampled]
+    thread_system = THREAD_TOPICS_PROMPT.format(project_context=project_context + "\n" if project_context else "")
+
+    client_fast = get_client(azure_api_mini)
+    fast_model = azure_api_mini["deployment"]
+    messages_list = [
+        [
+            {"role": "system", "content": thread_system},
+            {"role": "user", "content": txt},
+        ]
+        for txt in thread_texts
+    ]
+
+    per_thread_raw = parallel_run_gpt(
+        client=client_fast,
+        model_name=fast_model,
+        messages_list=messages_list,
+        response_type="json",
+        max_tokens=300,
+        max_workers=8,
+    )
+
+    thread_topics = []
+    all_candidates = []
+    for post, raw in zip(sampled, per_thread_raw):
+        try:
+            parsed = parse_json_string(raw, client_fast, fast_model)
+            pdata = parsed if isinstance(parsed, dict) else {}
+            topics = [str(t).strip() for t in (pdata.get("topics") or []) if str(t).strip()]
+            topics = list(dict.fromkeys(topics))[:8]
+            thread_topics.append({
+                "raw_post_id": post.id,
+                "source_url": post.source_url,
+                "title": post.title,
+                "topics": topics,
+            })
+            all_candidates.extend(topics)
+        except Exception:
+            thread_topics.append({
+                "raw_post_id": post.id,
+                "source_url": post.source_url,
+                "title": post.title,
+                "topics": [],
+            })
+
+    candidate_counts = {}
+    for t in all_candidates:
+        key = t.strip()
+        if key:
+            candidate_counts[key] = candidate_counts.get(key, 0) + 1
+
+    ranked = sorted(candidate_counts.items(), key=lambda kv: kv[1], reverse=True)
+    candidate_text = "\n".join([f"- {name} ({count})" for name, count in ranked[:200]])
+
+    merge_prompt = MERGE_TOPICS_PROMPT.format(
+        project_context=project_context + "\n" if project_context else "",
+        max_topics=max_topics,
+    )
+    client_best = get_client(azure_api)
+    best_model = azure_api["deployment"]
+    merged_raw = run_gpt(
+        client=client_best,
+        model_name=best_model,
+        messages=[
+            {"role": "system", "content": merge_prompt},
+            {"role": "user", "content": candidate_text or "- Other"},
+        ],
+        response_type="json",
+        max_tokens=1200,
+    )
+    merged = parse_json_string(merged_raw, client_best, best_model)
+    mdata = merged if isinstance(merged, dict) else {}
+    categories = mdata.get("categories") or []
+    categories = _save_llm_topics(project_id, categories)
+
+    logger.info(
+        "Two-stage topic suggestion complete: sampled=%s, include_all_content=%s, categories=%s",
+        n, include_all_content, len(categories),
+    )
+    return {
+        "sampled": n,
+        "categories": categories,
+        "thread_topics": thread_topics,
+    }
+
 
 def discover_taxonomy(project_id: int, sample_size: int = 200, project_context: str = "") -> list[dict]:
     """Use LLM to discover topic taxonomy from sampled posts."""
@@ -200,39 +423,9 @@ def discover_taxonomy(project_id: int, sample_size: int = 200, project_context: 
     parsed = parse_json_string(result, client, model)
     categories = parsed.get("categories", [])
 
-    # Save as topics (clear previous LLM-discovered topics first to avoid duplicates)
-    session = get_session()
-    old_llm_topics = session.query(Topic).filter_by(project_id=project_id, source="llm").all()
-    if old_llm_topics:
-        old_ids = [t.id for t in old_llm_topics]
-        # Delete PostTopic rows referencing old LLM topics first (FK constraint)
-        session.query(PostTopic).filter(PostTopic.topic_id.in_(old_ids)).delete(synchronize_session=False)
-        session.query(Topic).filter(Topic.id.in_(old_ids)).delete(synchronize_session=False)
-        session.flush()
-
-    # Deduplicate by normalised name (LLM sometimes returns near-identical labels)
-    seen = {}
-    for cat in categories:
-        key = cat["name"].strip().lower()
-        if key not in seen:
-            seen[key] = cat
-
-    for cat in seen.values():
-        topic = Topic(
-            project_id=project_id,
-            name=cat["name"].strip(),
-            description=cat.get("description", ""),
-            source="llm"
-        )
-        session.add(topic)
-    session.commit()
-    session.close()
-
-    logger.info(f"Discovered {len(seen)} topics via LLM (deduped from {len(categories)}).")
-    return list(seen.values())
-
-    logger.info(f"Discovered {len(categories)} topics via LLM.")
-    return categories
+    saved = _save_llm_topics(project_id, categories)
+    logger.info(f"Discovered {len(saved)} topics via LLM (deduped from {len(categories)}).")
+    return saved
 
 
 CLASSIFY_PROMPT = """Assign exactly ONE primary category from the list below.

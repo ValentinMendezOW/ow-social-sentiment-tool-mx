@@ -6,9 +6,31 @@ import io
 import json
 from typing import Optional
 from fastapi import APIRouter, Query, UploadFile, File, HTTPException
+from pydantic import BaseModel
 from ...db.models import get_session, Topic, PostTopic
 
 router = APIRouter()
+
+
+class SuggestTopicsRequest(BaseModel):
+    project_id: int
+    sample_size: int = 30
+    include_all_content: bool = False  # False=title/snippet only, True=post body + comments
+    max_topics: int = 10
+
+
+class TopicConfigItem(BaseModel):
+    name: str
+    description: str = ""
+    group_name: str = ""
+    rules_json: str = ""
+    source: str = "manual"
+
+
+class ImportTopicsConfigRequest(BaseModel):
+    project_id: int
+    topics: list[TopicConfigItem]
+    replace: bool = True
 
 
 @router.get("")
@@ -123,7 +145,7 @@ async def upload_topics_csv(
     name, group_name, description, rules_json
     Duplicate names within the project are skipped.
     """
-    if not file.filename.endswith(".csv"):
+    if not file.filename or not file.filename.endswith(".csv"):
         raise HTTPException(status_code=400, detail="File must be a .csv")
 
     content = await file.read()
@@ -218,3 +240,95 @@ def retag_posts(project_id: int = Query(...)):
     from ...analysis.topics import tag_posts_with_rules
     result = tag_posts_with_rules(project_id)
     return {"tagged": result}
+
+
+@router.post("/suggest-llm")
+def suggest_topics_llm(body: SuggestTopicsRequest):
+    """Suggest LLM topics from a random sample of project threads and save as source='llm'."""
+    from ...db.models import Project
+    from ...analysis.sentiment import _build_project_context
+    from ...analysis.topics import suggest_topics_two_stage
+
+    if body.sample_size < 1:
+        raise HTTPException(status_code=400, detail="sample_size must be >= 1")
+    if body.max_topics < 3 or body.max_topics > 30:
+        raise HTTPException(status_code=400, detail="max_topics must be between 3 and 30")
+
+    session = get_session()
+    project = session.query(Project).get(body.project_id)
+    if not project:
+        session.close()
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    project_context = _build_project_context(
+        target_company=str(project.target_company or ""),
+        target_aliases=project.get_target_aliases(),
+        competitors=project.get_competitors(),
+        competitor_aliases=project.get_competitor_aliases(),
+        guidance=str(project.analysis_guidance or ""),
+    )
+    session.close()
+
+    out = suggest_topics_two_stage(
+        project_id=body.project_id,
+        sample_size=body.sample_size,
+        include_all_content=body.include_all_content,
+        max_topics=body.max_topics,
+        project_context=project_context,
+    )
+    return {
+        "detail": f"Suggested {len(out.get('categories', []))} topics from {out.get('sampled', 0)} sampled threads",
+        **out,
+    }
+
+
+@router.post("/import-config")
+def import_topics_config(body: ImportTopicsConfigRequest):
+    """Import topic configuration in one payload (optionally replacing existing topics)."""
+    session = get_session()
+    try:
+        if body.replace:
+            topic_ids = [t.id for t in session.query(Topic.id).filter(Topic.project_id == body.project_id).all()]
+            if topic_ids:
+                session.query(PostTopic).filter(PostTopic.topic_id.in_(topic_ids)).delete(synchronize_session=False)
+                session.query(Topic).filter(Topic.id.in_(topic_ids)).delete(synchronize_session=False)
+                session.flush()
+
+        existing = {
+            str(t.name).strip().lower()
+            for t in session.query(Topic.name).filter(Topic.project_id == body.project_id).all()
+        }
+
+        created = 0
+        skipped = 0
+        for t in body.topics:
+            name = str(t.name or "").strip()
+            if not name:
+                skipped += 1
+                continue
+            key = name.lower()
+            if key in existing:
+                skipped += 1
+                continue
+            source = str(t.source or "manual").strip().lower()
+            if source not in {"manual", "llm"}:
+                source = "manual"
+            topic = Topic(
+                project_id=body.project_id,
+                name=name,
+                description=str(t.description or ""),
+                group_name=str(t.group_name or ""),
+                rules_json=str(t.rules_json or ""),
+                source=source,
+            )
+            session.add(topic)
+            existing.add(key)
+            created += 1
+
+        session.commit()
+        return {"created": created, "skipped": skipped, "replace": body.replace}
+    except Exception as e:
+        session.rollback()
+        raise HTTPException(status_code=400, detail=str(e))
+    finally:
+        session.close()

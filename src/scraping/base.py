@@ -15,20 +15,15 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 logger = logging.getLogger(__name__)
 
-# Rotating User-Agent pool to reduce fingerprinting / throttling
-USER_AGENTS = [
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4.1 Safari/605.1.15",
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:126.0) Gecko/20100101 Firefox/126.0",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14.5; rv:126.0) Gecko/20100101 Firefox/126.0",
-    "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:126.0) Gecko/20100101 Firefox/126.0",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36 Edg/125.0.0.0",
-]
+# Honest bot-like User-Agent.  Reddit blocks fake browser UAs (returns 403)
+# but allows straightforward library / bot identifiers.
+# NOTE: Do NOT add browser-style Accept / Accept-Language headers; Reddit
+# detects the mismatch between a bot UA and browser accept headers and
+# returns 403.
+DEFAULT_UA = "social-sentiment-tool/1.0 (research; +https://github.com)"
 
 DEFAULT_HEADERS = {
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "en-US,en;q=0.9",
+    "User-Agent": DEFAULT_UA,
 }
 
 # Global cancel events: job_id -> threading.Event (set = cancelled)
@@ -75,7 +70,6 @@ class BaseScraper(ABC):
         self.cancel_event = cancel_event
         self.session = requests.Session()
         self.session.headers.update(DEFAULT_HEADERS)
-        self.session.headers["User-Agent"] = random.choice(USER_AGENTS)
         self.session.verify = False
         self._rate_lock = threading.Lock()
         self._last_request_time = 0.0
@@ -91,40 +85,39 @@ class BaseScraper(ABC):
             self._check_cancelled()
             now = time.monotonic()
             # Always enforce full rate_limit_seconds between requests (plus small jitter)
-            min_gap = self.rate_limit_seconds + random.uniform(0.1, 0.5)
+            min_gap = self.rate_limit_seconds + random.uniform(0.3, 1.5)
             elapsed = now - self._last_request_time
             if elapsed < min_gap:
                 time.sleep(min_gap - elapsed)
             self._last_request_time = time.monotonic()
 
     def _make_session(self) -> requests.Session:
-        """Create a new session for use in a worker thread."""
+        """Create a fresh session (new cookies) with the same honest UA."""
         s = requests.Session()
         s.headers.update(DEFAULT_HEADERS)
-        s.headers["User-Agent"] = random.choice(USER_AGENTS)
         s.verify = False
         return s
 
     def _get(self, url: str, **kwargs) -> requests.Response:
-        """HTTP GET with rate limiting, retry, and UA rotation."""
+        """HTTP GET with rate limiting, retry, and fresh-session rotation on blocks."""
         max_retries = 4
         session = kwargs.pop("_session", self.session)
+        extra_headers = kwargs.pop("headers", {})
         for attempt in range(max_retries):
             try:
                 self._rate_limit()
-                # Rotate UA on retries
+                # On retries, swap to a completely fresh session (new cookies + headers)
                 if attempt > 0:
-                    session.headers["User-Agent"] = random.choice(USER_AGENTS)
-                resp = session.get(url, timeout=30, **kwargs)
+                    session = self._make_session()
+                resp = session.get(url, timeout=30, headers=extra_headers, **kwargs)
                 if resp.status_code == 429:
-                    wait = (attempt + 1) * 15 + random.uniform(5, 15)
+                    wait = (attempt + 1) * 3 + random.uniform(2, 5)
                     logger.warning(f"Rate limited (429). Waiting {wait:.0f}s before retry {attempt+1}...")
                     time.sleep(wait)
                     continue
                 if resp.status_code == 403:
-                    wait = (attempt + 1) * 10 + random.uniform(5, 10)
-                    logger.warning(f"Forbidden (403) for {url}. Rotating UA, retry in {wait:.0f}s...")
-                    session.headers["User-Agent"] = random.choice(USER_AGENTS)
+                    wait = (attempt + 1) * 5 + random.uniform(3, 7)
+                    logger.warning(f"Forbidden (403) for {url}. Fresh session, retry in {wait:.0f}s...")
                     time.sleep(wait)
                     continue
                 resp.raise_for_status()
@@ -138,6 +131,8 @@ class BaseScraper(ABC):
                 wait = (attempt + 1) * 5 + random.uniform(0, 3)
                 logger.warning(f"Request failed (attempt {attempt + 1}): {e}. Retrying in {wait:.0f}s...")
                 time.sleep(wait)
+        # All retries exhausted (e.g. repeated 403/429)
+        raise requests.RequestException(f"Failed to fetch {url} after {max_retries} attempts (last status: 403/429)")
 
     def _get_many(self, requests_spec: list[dict], on_result=None, desc: str = "items") -> list:
         """

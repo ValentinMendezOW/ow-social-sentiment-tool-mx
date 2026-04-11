@@ -28,6 +28,7 @@ class Project(Base):
     aspect_categories = Column(Text, default="[]")
     scrape_config = Column(Text, default="{}")  # JSON: default scrape settings (subreddits, queries, sort, etc.)
     analysis_guidance = Column(Text, default="")  # Free-text instructions for LLM analysis
+    pipeline_config = Column(Text, default="{}")  # JSON: PipelineConfig for modular analysis
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
     updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc),
                         onupdate=lambda: datetime.now(timezone.utc))
@@ -140,6 +141,7 @@ class AnalysisRun(Base):
     topic_snapshot = Column(Text, default="[]")  # JSON: topics + rules used for this run
     error_detail = Column(Text, default="")
     log_file = Column(String(1024), default="")
+    has_consolidated_tags = Column(Integer, default=0)  # 1 if tag consolidation has been applied
     started_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
     completed_at = Column(DateTime, nullable=True)
 
@@ -311,6 +313,81 @@ class LLMCache(Base):
     )
 
 
+class ThreadAnalysisResult(Base):
+    """Per-thread output from the modular analysis pipeline.
+    Each row stores the complete result for one analysis-spec on one thread."""
+    __tablename__ = "thread_analysis_results"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    analysis_run_id = Column(Integer, ForeignKey("analysis_runs.id"), nullable=False)
+    raw_post_id = Column(Integer, default=0)  # RawPost.id for DB mode, 0 for preview mode
+    source_url = Column(String(2048), default="")  # thread URL (always populated)
+    analysis_spec_id = Column(String(100), nullable=False)  # AnalysisSpec.id
+    analysis_type = Column(String(50), nullable=False)       # AnalysisType value
+    llm_group_id = Column(Integer, default=0)
+    model_used = Column(String(50), default="")
+    source_created_date = Column(String(30), default="")     # Original post date (ISO string)
+    result_json = Column(Text, default="{}")                 # Full typed result
+    error = Column(Text, default="")
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+    analysis_run = relationship("AnalysisRun")
+
+    __table_args__ = (
+        Index("ix_tar_run", "analysis_run_id"),
+        Index("ix_tar_post", "raw_post_id"),
+        Index("ix_tar_type", "analysis_type"),
+        Index("ix_tar_spec", "analysis_spec_id"),
+    )
+
+
+class TagDefinition(Base):
+    """A named tag that can be applied to threads via LLM or keyword matching."""
+    __tablename__ = "tag_definitions"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    name = Column(String(100), nullable=False)
+    method = Column(String(20), default="llm")  # "llm" or "keyword"
+    # For LLM: prompt text.  For keyword: JSON list of keywords/phrases.
+    config = Column(Text, default="")
+    model = Column(String(50), default="gpt-4.1-nano")  # LLM model to use
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc),
+                        onupdate=lambda: datetime.now(timezone.utc))
+
+    project = relationship("Project")
+    thread_tags = relationship("ThreadTag", back_populates="tag_definition", cascade="all, delete-orphan")
+
+    __table_args__ = (
+        UniqueConstraint("project_id", "name", name="uq_tag_project_name"),
+        Index("ix_tagdef_project", "project_id"),
+    )
+
+
+class ThreadTag(Base):
+    """A tag applied to a specific thread (RawPost)."""
+    __tablename__ = "thread_tags"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    raw_post_id = Column(Integer, ForeignKey("raw_posts.id"), nullable=False)
+    tag_definition_id = Column(Integer, ForeignKey("tag_definitions.id"), nullable=False)
+    matched = Column(Boolean, default=False)  # True if thread matches this tag
+    score = Column(Float, default=0.0)        # Confidence / relevance score
+    reason = Column(Text, default="")         # LLM explanation or matched keywords
+    tagged_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+    tag_definition = relationship("TagDefinition", back_populates="thread_tags")
+    raw_post = relationship("RawPost")
+
+    __table_args__ = (
+        UniqueConstraint("raw_post_id", "tag_definition_id", name="uq_thread_tag"),
+        Index("ix_threadtag_post", "raw_post_id"),
+        Index("ix_threadtag_def", "tag_definition_id"),
+        Index("ix_threadtag_matched", "matched"),
+    )
+
+
 # --- Database initialization ---
 
 import os
@@ -375,6 +452,7 @@ def _migrate_columns(engine):
 
     migrations = [
         ("projects", "analysis_guidance", "TEXT DEFAULT ''"),
+        ("projects", "pipeline_config", "TEXT DEFAULT '{}'"),
         # PostAnalysis enhanced fields
         ("post_analysis", "summary", "TEXT DEFAULT ''"),
         ("post_analysis", "intent", "VARCHAR(30) DEFAULT ''"),
@@ -395,6 +473,10 @@ def _migrate_columns(engine):
         ("post_topics", "analysis_run_id", "INTEGER REFERENCES analysis_runs(id)"),
         ("keywords", "analysis_run_id", "INTEGER REFERENCES analysis_runs(id)"),
         ("post_entities", "analysis_run_id", "INTEGER REFERENCES analysis_runs(id)"),
+        # ThreadAnalysisResult
+        ("thread_analysis_results", "source_url", "VARCHAR(2048) DEFAULT ''"),
+        ("thread_analysis_results", "source_created_date", "VARCHAR(30) DEFAULT ''"),
+        ("analysis_runs", "has_consolidated_tags", "INTEGER DEFAULT 0"),
     ]
     with engine.connect() as conn:
         for table, column, col_type in migrations:
@@ -405,12 +487,55 @@ def _migrate_columns(engine):
                 conn.execute(text(f'ALTER TABLE {table} ADD COLUMN {column} {col_type}'))
                 conn.commit()
 
+    # Fix thread_analysis_results: drop NOT NULL + FK on raw_post_id
+    _fix_tar_raw_post_id(engine)
+
     # Drop legacy UNIQUE constraint on post_analysis (raw_post_id, project_id)
     # SQLite requires recreating the table to remove constraints
     _drop_post_analysis_unique(engine)
 
     # Backfill: assign existing results to a synthetic "Legacy" run per project
     _backfill_legacy_runs(engine)
+
+
+def _fix_tar_raw_post_id(engine):
+    """Recreate thread_analysis_results to remove NOT NULL + FK on raw_post_id."""
+    from sqlalchemy import text, inspect
+    insp = inspect(engine)
+    if "thread_analysis_results" not in insp.get_table_names():
+        return
+    cols = {c["name"]: c for c in insp.get_columns("thread_analysis_results")}
+    # Only migrate if raw_post_id is still NOT NULL
+    if "raw_post_id" not in cols or cols["raw_post_id"].get("nullable", True):
+        return
+    with engine.connect() as conn:
+        conn.execute(text("ALTER TABLE thread_analysis_results RENAME TO _tar_old"))
+        conn.execute(text("""
+            CREATE TABLE thread_analysis_results (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                analysis_run_id INTEGER NOT NULL REFERENCES analysis_runs(id),
+                raw_post_id INTEGER DEFAULT 0,
+                source_url VARCHAR(2048) DEFAULT '',
+                analysis_spec_id VARCHAR(100) NOT NULL,
+                analysis_type VARCHAR(50) NOT NULL,
+                llm_group_id INTEGER DEFAULT 0,
+                model_used VARCHAR(50) DEFAULT '',
+                result_json TEXT DEFAULT '{}',
+                error TEXT DEFAULT '',
+                created_at DATETIME
+            )
+        """))
+        conn.execute(text("""
+            INSERT INTO thread_analysis_results
+                (id, analysis_run_id, raw_post_id, source_url, analysis_spec_id,
+                 analysis_type, llm_group_id, model_used, result_json, error, created_at)
+            SELECT id, analysis_run_id, COALESCE(raw_post_id, 0),
+                   COALESCE(source_url, ''), analysis_spec_id,
+                   analysis_type, llm_group_id, model_used, result_json, error, created_at
+            FROM _tar_old
+        """))
+        conn.execute(text("DROP TABLE _tar_old"))
+        conn.commit()
 
 
 def _drop_post_analysis_unique(engine):

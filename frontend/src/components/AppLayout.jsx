@@ -3,7 +3,8 @@ import { Layout, Menu, Input, Select, DatePicker } from 'antd'
 import {
   DashboardOutlined, LineChartOutlined, MessageOutlined,
   SettingOutlined, SmileOutlined, HeatMapOutlined, BranchesOutlined,
-  ApartmentOutlined, TeamOutlined, BulbOutlined, SwapOutlined
+  ApartmentOutlined, TeamOutlined, BulbOutlined, SwapOutlined,
+  FundProjectionScreenOutlined
 } from '@ant-design/icons'
 import { Outlet, useNavigate, useLocation } from 'react-router-dom'
 import TopicFilterSidebar from './TopicFilterSidebar'
@@ -23,6 +24,7 @@ const menuItems = [
   { key: '/analysis/insights', icon: <BulbOutlined />, label: 'Insights' },
   { key: '/analysis/comparison', icon: <SwapOutlined />, label: 'Period Comparison' },
   { key: '/posts', icon: <MessageOutlined />, label: 'Posts' },
+  { key: '/dashboard', icon: <FundProjectionScreenOutlined />, label: 'Pipeline Dashboard' },
   { key: '/config', icon: <SettingOutlined />, label: 'Configuration' },
 ]
 
@@ -31,9 +33,25 @@ export default function AppLayout() {
   const location = useLocation()
   const [filters, setFilters] = useState({ keyword: '', source: '', dateRange: null })
   const [selectedTopics, setSelectedTopics] = useState([])
-  const [projectId, setProjectId] = useState(null)
+  const [projectId, setProjectIdLocal] = useState(() => {
+    const saved = localStorage.getItem('selectedProjectId')
+    return saved ? Number(saved) : null
+  })
+  const setProjectId = useCallback((id) => {
+    setProjectIdLocal(id)
+    if (id != null) localStorage.setItem('selectedProjectId', String(id))
+    else localStorage.removeItem('selectedProjectId')
+  }, [])
   const [projects, setProjects] = useState([])
-  const [runId, setRunId] = useState(null)  // null = latest run
+  const [runId, setRunIdLocal] = useState(() => {
+    const saved = localStorage.getItem('selectedRunId')
+    return saved ? Number(saved) : null
+  })
+  const setRunId = useCallback((id) => {
+    setRunIdLocal(id)
+    if (id != null) localStorage.setItem('selectedRunId', String(id))
+    else localStorage.removeItem('selectedRunId')
+  }, [])
   const [runs, setRuns] = useState([])
 
   useEffect(() => {
@@ -50,10 +68,15 @@ export default function AppLayout() {
       .then(r => {
         const data = Array.isArray(r.data) ? r.data : []
         setRuns(data)
-        // Default to latest completed run
         const done = data.filter(run => run.status === 'done')
-        const latest = done.length > 0 ? done[done.length - 1] : null
-        setRunId(latest?.id || null)
+        // Keep saved runId if it exists in the list, otherwise default to latest
+        const savedId = Number(localStorage.getItem('selectedRunId'))
+        if (savedId && done.some(run => run.id === savedId)) {
+          setRunId(savedId)
+        } else {
+          const latest = done.length > 0 ? done[done.length - 1] : null
+          setRunId(latest?.id || null)
+        }
       })
       .catch(() => { setRuns([]); setRunId(null) })
   }, [projectId])
@@ -61,8 +84,8 @@ export default function AppLayout() {
   // Fetch runs when project changes
   useEffect(() => { refreshRuns() }, [refreshRuns])
 
-  // Show topic sidebar on analysis pages
-  const isAnalysisPage = location.pathname.startsWith('/analysis/')
+  // Show topic sidebar on analysis pages (except Trends which has its own filters)
+  const isAnalysisPage = location.pathname.startsWith('/analysis/') && location.pathname !== '/analysis/trends'
 
   return (
     <Layout style={{ minHeight: '100vh' }}>
@@ -138,7 +161,7 @@ export default function AppLayout() {
             </div>
           )}
           <div style={{ flex: 1, minWidth: 0 }}>
-            <Outlet context={{ filters, setFilters, selectedTopics, projectId, setProjectId, runId, refreshRuns }} />
+            <Outlet context={{ filters, setFilters, selectedTopics, projectId, setProjectId, runId, runs, refreshRuns, project: projects.find(p => p.id === projectId) || null }} />
           </div>
         </Content>
       </Layout>

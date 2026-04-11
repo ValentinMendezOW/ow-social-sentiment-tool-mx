@@ -14,6 +14,7 @@ const Insights = lazy(() => import('./pages/Insights'))
 const PeriodComparison = lazy(() => import('./pages/PeriodComparison'))
 const Posts = lazy(() => import('./pages/Posts'))
 const Config = lazy(() => import('./pages/Config'))
+const Dashboard = lazy(() => import('./pages/Dashboard'))
 
 const theme = {
   token: {
@@ -42,6 +43,7 @@ export default function App() {
               <Route path="analysis/insights" element={<Insights />} />
               <Route path="analysis/comparison" element={<PeriodComparison />} />
               <Route path="posts" element={<Posts />} />
+              <Route path="dashboard" element={<Dashboard />} />
               <Route path="config" element={<Config />} />
             </Route>
           </Routes>
