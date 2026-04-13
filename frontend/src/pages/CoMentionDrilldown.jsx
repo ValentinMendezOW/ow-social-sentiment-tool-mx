@@ -1,12 +1,17 @@
 /**
- * Co-Mention Drill Down — 4-layer cascading tree.
- * Each layer's data is loaded lazily based on parent selections.
+ * Phrase Co-Mention — 4-layer cascading drill-down with entity/subreddit/topic filters.
+ * Each layer's data is loaded lazily based on parent selections and sidebar filters.
  */
-import { useEffect, useState, useCallback } from 'react'
-import { Card, Spin, Select, Space, Tag, Empty, Button } from 'antd'
+import { useEffect, useState, useCallback, useRef, useMemo } from 'react'
+import { Card, Spin, Select, Space, Tag, Empty, Checkbox, Row, Col, Typography, Button, Collapse } from 'antd'
+import { ApartmentOutlined, BulbOutlined, ReloadOutlined } from '@ant-design/icons'
 import { useOutletContext } from 'react-router-dom'
 import api from '../api/client'
 import PostsDrawer from '../components/PostsDrawer'
+
+const { Text } = Typography
+
+const AI_MODELS = ['gpt-4.1', 'gpt-4.1-mini', 'gpt-5-mini', 'gpt-5.4-mini', 'gpt-5.1']
 
 const LAYER_OPTIONS = [
   { value: 'words', label: 'Organic Words' },
@@ -47,6 +52,17 @@ function LayerColumn({ items, loading, color, selected, onSelect }) {
 
 export default function CoMentionDrilldown() {
   const { filters, projectId, runId } = useOutletContext()
+
+  // ── Sidebar filter data ──
+  const [entities, setEntities] = useState([])
+  const [subreddits, setSubreddits] = useState([])
+  const [topicsList, setTopicsList] = useState([])
+  // Selected sidebar filters
+  const [selEntity, setSelEntity] = useState(null)
+  const [selSubs, setSelSubs] = useState([])
+  const [selTopics, setSelTopics] = useState([])
+
+  // ── Layer state ──
   const [layerTypes, setLayerTypes] = useState(['words', 'topics', 'phrases', 'words'])
   const [layers, setLayers] = useState([[], [], [], []])
   const [loading, setLoading] = useState([false, false, false, false])
@@ -56,40 +72,143 @@ export default function CoMentionDrilldown() {
   const [drawerTitle, setDrawerTitle] = useState('')
   const [drawerFilters, setDrawerFilters] = useState({})
 
+  // AI Summary state
+  const [summaryData, setSummaryData] = useState(null)
+  const [summaryLoading, setSummaryLoading] = useState(false)
+  const [summaryModel, setSummaryModel] = useState('gpt-5.4-mini')
+
+  // Ref to avoid stale closure when loading layers after selection
+  const selectedRef = useRef(selected)
+  selectedRef.current = selected
+  const layerTypesRef = useRef(layerTypes)
+  layerTypesRef.current = layerTypes
+
   const openDrawer = useCallback((title, fp) => {
     setDrawerTitle(title); setDrawerFilters(fp); setDrawerOpen(true)
   }, [])
 
+  // ── Build current selection's filter combo (for AI summary) ──
+  const activeFilters = useMemo(() => {
+    const sel = selectedRef.current
+    const types = layerTypesRef.current
+    const filters = []
+    for (let i = 0; i < 4; i++) {
+      if (sel[i]) filters.push({ type: types[i], value: sel[i].value })
+    }
+    return filters
+  }, [selected, layerTypes])
+
+  const filtersKey = useMemo(() => {
+    if (!activeFilters.length) return null
+    const canonical = JSON.stringify({
+      filters: [...activeFilters].sort((a, b) => a.type.localeCompare(b.type) || a.value.localeCompare(b.value)),
+      entity: selEntity || '',
+    })
+    // Simple hash for display/cache key — actual key computed server-side
+    let h = 0
+    for (let i = 0; i < canonical.length; i++) { h = ((h << 5) - h + canonical.charCodeAt(i)) | 0 }
+    return Math.abs(h).toString(36)
+  }, [activeFilters, selEntity])
+
+  // ── Reset summary when selection changes ──
+  useEffect(() => {
+    setSummaryData(null)
+  }, [filtersKey, runId])
+
+  const handleSummarize = async (forceRerun = false) => {
+    if (!activeFilters.length || !runId) return
+    setSummaryLoading(true)
+    try {
+      const payload = {
+        project_id: projectId, run_id: runId,
+        filters: activeFilters, entity: selEntity || null,
+        model: summaryModel, force: forceRerun,
+      }
+      const sp = sidebarParams()
+      if (sp.subreddits) payload.subreddits = sp.subreddits
+      if (sp.topics) payload.topics = sp.topics
+      const r = await api.post('/analysis/comention-summary', payload, { timeout: 120000 })
+      setSummaryData(r.data)
+    } catch (e) {
+      setSummaryData({ error: e.response?.data?.detail || 'Failed to generate summary' })
+    } finally { setSummaryLoading(false) }
+  }
+
+  // ── Fetch sidebar filter data ──
+  useEffect(() => {
+    if (!runId) return
+    api.get('/analysis/drilldown-entities', { params: { run_id: runId } })
+      .then(r => setEntities(Array.isArray(r.data) ? r.data : []))
+      .catch(() => setEntities([]))
+    api.get('/analysis/pipeline-comention-subreddits', { params: { run_id: runId } })
+      .then(r => {
+        const list = Array.isArray(r.data) ? r.data : []
+        setSubreddits(list)
+        setSelSubs(list.map(s => s.name))
+      }).catch(() => setSubreddits([]))
+    api.get('/analysis/pipeline-comention-topics', { params: { run_id: runId } })
+      .then(r => {
+        const list = Array.isArray(r.data) ? r.data : []
+        setTopicsList(list)
+        setSelTopics(list.map(t => t.name))
+      }).catch(() => setTopicsList([]))
+  }, [runId])
+
+  // Build the sidebar filter params to send with each request
+  const sidebarParams = useCallback(() => {
+    const p = {}
+    if (selEntity) p.entity_name = selEntity
+    if (selSubs.length > 0 && selSubs.length < subreddits.length) p.subreddits = selSubs.join(',')
+    if (selTopics.length > 0 && selTopics.length < topicsList.length) p.topics = selTopics.join(',')
+    return p
+  }, [selEntity, selSubs, selTopics, subreddits, topicsList])
+
   const buildParentFilters = (upToLayer) => {
+    const sel = selectedRef.current
+    const types = layerTypesRef.current
     const filters = []
     for (let i = 0; i < upToLayer; i++) {
-      if (selected[i]) filters.push({ type: layerTypes[i], value: selected[i].value })
+      if (sel[i]) filters.push({ type: types[i], value: sel[i].value })
     }
     return filters
   }
 
+  // Track the latest request ID per layer to prevent stale data
+  const requestIds = useRef([0, 0, 0, 0])
+
   const loadLayer = useCallback((layerIdx) => {
     const parentFilters = buildParentFilters(layerIdx)
+    const reqId = ++requestIds.current[layerIdx]
     setLoading(prev => { const n = [...prev]; n[layerIdx] = true; return n })
     api.get('/analysis/comention-drilldown', {
       params: {
         project_id: projectId,
-        layer_type: layerTypes[layerIdx],
+        layer_type: layerTypesRef.current[layerIdx],
         parent_filters: parentFilters.length ? JSON.stringify(parentFilters) : undefined,
-        limit: 30, min_count: 3,
+        limit: 40, min_count: 3,
         ...(runId ? { run_id: runId } : {}),
+        ...sidebarParams(),
       }
     }).then(r => {
+      if (reqId !== requestIds.current[layerIdx]) return  // stale
       setLayers(prev => { const n = [...prev]; n[layerIdx] = Array.isArray(r.data) ? r.data : []; return n })
       setLoading(prev => { const n = [...prev]; n[layerIdx] = false; return n })
     }).catch(() => {
+      if (reqId !== requestIds.current[layerIdx]) return
       setLayers(prev => { const n = [...prev]; n[layerIdx] = []; return n })
       setLoading(prev => { const n = [...prev]; n[layerIdx] = false; return n })
     })
-  }, [layerTypes, selected, runId])
+  }, [runId, sidebarParams, projectId])
 
-  // Load layer 0 on mount / type change
-  useEffect(() => { if (projectId) loadLayer(0) }, [layerTypes[0], projectId])
+  // Load layer 0 when sidebar filters, type, or project changes
+  useEffect(() => {
+    if (projectId) {
+      // Reset all selections
+      setSelected([null, null, null, null])
+      setLayers([[], [], [], []])
+      loadLayer(0)
+    }
+  }, [layerTypes[0], projectId, selEntity, selSubs.length, selTopics.length])
 
   const handleSelect = (layerIdx, item) => {
     const newSelected = [...selected]
@@ -103,6 +222,7 @@ export default function CoMentionDrilldown() {
         else if (f.type === 'phrases') fp.phrase = f.value
         else fp.topic_name = f.value
       }
+      if (selEntity) fp.entity_name = selEntity
       openDrawer(`Drill Down: ${parentFilters.map(f => f.value).join(' → ')}`, fp)
       return
     }
@@ -112,12 +232,17 @@ export default function CoMentionDrilldown() {
     for (let i = layerIdx + 1; i < 4; i++) {
       newSelected[i] = null
     }
+    selectedRef.current = newSelected  // Update ref immediately to avoid stale closure
     setSelected(newSelected)
 
-    // Load next layer
+    // Clear downstream layers and load next
+    setLayers(prev => {
+      const n = [...prev]
+      for (let i = layerIdx + 1; i < 4; i++) n[i] = []
+      return n
+    })
     if (layerIdx < 3) {
-      // Need to wait for state update, so we do it imperatively
-      setTimeout(() => loadLayer(layerIdx + 1), 50)
+      setTimeout(() => loadLayer(layerIdx + 1), 30)
     }
   }
 
@@ -125,7 +250,6 @@ export default function CoMentionDrilldown() {
     const newTypes = [...layerTypes]
     newTypes[layerIdx] = newType
     setLayerTypes(newTypes)
-    // Clear this layer and downstream
     const newSelected = [...selected]
     const newLayers = [...layers]
     for (let i = layerIdx; i < 4; i++) {
@@ -138,33 +262,145 @@ export default function CoMentionDrilldown() {
 
   return (
     <Spin spinning={false}>
-      <div style={{ marginBottom: 16, fontWeight: 600, fontSize: 16 }}>Co-Mention Drill Down</div>
+      <div style={{ marginBottom: 16, fontWeight: 600, fontSize: 16 }}>
+        <ApartmentOutlined style={{ marginRight: 8 }} />Phrase Co-Mention Analysis
+      </div>
 
-      <Card size="small">
-        <div style={{ marginBottom: 12, fontSize: 13, color: '#888' }}>
-          Click an item to drill deeper. Click a selected item again to view its posts.
-        </div>
-        <div style={{ display: 'flex', gap: 12 }}>
-          {[0, 1, 2, 3].map(i => (
-            <div key={i} style={{ flex: 1, minWidth: 0 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 8 }}>
-                <Select value={layerTypes[i]} onChange={v => handleTypeChange(i, v)}
-                  style={{ flex: 1 }} size="small" options={LAYER_OPTIONS} />
-                {i > 0 && !selected[i - 1] && (
-                  <Tag color="default" style={{ fontSize: 11 }}>Select Layer {i}</Tag>
-                )}
+      <Row gutter={12}>
+        {/* LEFT SIDEBAR — Filters */}
+        <Col style={{ width: 200, flexShrink: 0 }}>
+          <Card size="small" title="Entity" bodyStyle={{ maxHeight: 200, overflow: 'auto', padding: '4px 8px' }}
+            extra={selEntity && <a style={{ fontSize: 10 }} onClick={() => setSelEntity(null)}>Clear</a>}>
+            {entities.slice(0, 30).map(e => (
+              <div key={e.name} style={{
+                fontSize: 11, lineHeight: '24px', cursor: 'pointer', padding: '0 4px',
+                borderRadius: 3,
+                background: selEntity === e.name ? '#e6f4ff' : 'transparent',
+                fontWeight: selEntity === e.name ? 600 : 400,
+              }}
+                onClick={() => setSelEntity(selEntity === e.name ? null : e.name)}>
+                {e.name} <span style={{ color: '#999' }}>({e.count})</span>
               </div>
-              {(i === 0 || selected[i - 1]) && (
-                <LayerColumn
-                  items={layers[i]} loading={loading[i]}
-                  color={LAYER_COLORS[i]} selected={selected[i]}
-                  onSelect={item => handleSelect(i, item)}
-                />
-              )}
+            ))}
+            {entities.length === 0 && <Text type="secondary" style={{ fontSize: 11 }}>No pipeline data</Text>}
+          </Card>
+
+          <Card size="small" title="Subreddits" style={{ marginTop: 8 }}
+            bodyStyle={{ maxHeight: 200, overflow: 'auto', padding: '4px 8px' }}
+            extra={<a style={{ fontSize: 10 }} onClick={() =>
+              setSelSubs(selSubs.length === subreddits.length ? [] : subreddits.map(s => s.name))
+            }>{selSubs.length === subreddits.length ? 'None' : 'All'}</a>}>
+            {subreddits.map(s => (
+              <div key={s.name} style={{ fontSize: 11, lineHeight: '22px' }}>
+                <Checkbox checked={selSubs.includes(s.name)}
+                  onChange={e => setSelSubs(prev => e.target.checked ? [...prev, s.name] : prev.filter(x => x !== s.name))}>
+                  {s.name} <span style={{ color: '#999' }}>({s.count})</span>
+                </Checkbox>
+              </div>
+            ))}
+          </Card>
+
+          <Card size="small" title="Topics" style={{ marginTop: 8 }}
+            bodyStyle={{ maxHeight: 280, overflow: 'auto', padding: '4px 8px' }}
+            extra={<a style={{ fontSize: 10 }} onClick={() =>
+              setSelTopics(selTopics.length === topicsList.length ? [] : topicsList.map(t => t.name))
+            }>{selTopics.length === topicsList.length ? 'None' : 'All'}</a>}>
+            {topicsList.slice(0, 40).map(t => (
+              <div key={t.name} style={{ fontSize: 11, lineHeight: '22px' }}>
+                <Checkbox checked={selTopics.includes(t.name)}
+                  onChange={e => setSelTopics(prev => e.target.checked ? [...prev, t.name] : prev.filter(x => x !== t.name))}>
+                  {t.name} <span style={{ color: '#999' }}>({t.count})</span>
+                </Checkbox>
+              </div>
+            ))}
+          </Card>
+        </Col>
+
+        {/* MAIN — 4-layer drill-down */}
+        <Col flex="1" style={{ minWidth: 0 }}>
+          <Card size="small">
+            <div style={{ marginBottom: 12, fontSize: 13, color: '#888' }}>
+              Click an item to drill deeper. Click a selected item again to view its posts.
+              {selEntity && <Tag color="blue" style={{ marginLeft: 8 }}>Entity: {selEntity}</Tag>}
             </div>
-          ))}
-        </div>
-      </Card>
+            <div style={{ display: 'flex', gap: 12 }}>
+              {[0, 1, 2, 3].map(i => (
+                <div key={i} style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 8 }}>
+                    <Select value={layerTypes[i]} onChange={v => handleTypeChange(i, v)}
+                      style={{ flex: 1 }} size="small" options={LAYER_OPTIONS} />
+                    {i > 0 && !selected[i - 1] && (
+                      <Tag color="default" style={{ fontSize: 11 }}>Select Layer {i}</Tag>
+                    )}
+                  </div>
+                  {(i === 0 || selected[i - 1]) && (
+                    <LayerColumn
+                      items={layers[i]} loading={loading[i]}
+                      color={LAYER_COLORS[i]} selected={selected[i]}
+                      onSelect={item => handleSelect(i, item)}
+                    />
+                  )}
+                </div>
+              ))}
+            </div>
+          </Card>
+
+          {/* AI Summary Card — visible when any item is selected */}
+          {activeFilters.length > 0 && (
+            <Card size="small" style={{ marginTop: 12 }}
+              title={<span><BulbOutlined style={{ color: '#d4a843', marginRight: 6 }} />AI Summary</span>}
+              extra={<Space size={4}>
+                <Select size="small" value={summaryModel} onChange={setSummaryModel}
+                  style={{ width: 120 }}
+                  options={AI_MODELS.map(m => ({ value: m, label: m }))} />
+                {summaryData && !summaryData.error && (
+                  <Button size="small" icon={<ReloadOutlined />}
+                    onClick={() => handleSummarize(true)} loading={summaryLoading}>
+                    Re-run
+                  </Button>
+                )}
+              </Space>}>
+              <div style={{ marginBottom: 8 }}>
+                <Space wrap size={4}>
+                  {activeFilters.map((f, i) => (
+                    <Tag key={i} color={f.type === 'words' ? 'gold' : f.type === 'phrases' ? 'blue' : 'green'}>
+                      {f.type}: {f.value}
+                    </Tag>
+                  ))}
+                  {selEntity && <Tag color="purple">entity: {selEntity}</Tag>}
+                </Space>
+              </div>
+              {!summaryData && !summaryLoading && (
+                <Button type="primary" onClick={() => handleSummarize(false)} size="small">
+                  Generate Summary
+                </Button>
+              )}
+              {summaryLoading && <Spin size="small" style={{ display: 'block', margin: '16px auto' }} />}
+              {summaryData && !summaryData.error && (
+                <div>
+                  <div style={{ marginBottom: 8 }}>
+                    <Space size={8}>
+                      <Text type="secondary" style={{ fontSize: 11 }}>
+                        {summaryData.post_count} posts · {summaryData.model_used}
+                      </Text>
+                      <Text type="secondary" style={{ fontSize: 11 }}>
+                        {summaryData.created_at?.slice(0, 16)}
+                      </Text>
+                      {summaryData.cached && <Tag color="default" style={{ fontSize: 10 }}>cached</Tag>}
+                    </Space>
+                  </div>
+                  <div style={{ whiteSpace: 'pre-wrap', fontSize: 13, lineHeight: '1.6' }}>
+                    {summaryData.summary}
+                  </div>
+                </div>
+              )}
+              {summaryData?.error && (
+                <Text type="danger" style={{ fontSize: 12 }}>{summaryData.error}</Text>
+              )}
+            </Card>
+          )}
+        </Col>
+      </Row>
 
       <PostsDrawer open={drawerOpen} onClose={() => setDrawerOpen(false)}
         title={drawerTitle} filterParams={drawerFilters} projectId={projectId} globalFilters={filters} runId={runId} />

@@ -117,13 +117,19 @@ class PairwiseComparisonResult(BaseModel):
     comparisons: list[PairwiseComparisonItem] = Field(default_factory=list)
 
 class DimensionItem(BaseModel):
-    name: str
+    source_type: str = ""               # "thread" | "poster" | "comment"
+    comment_id: str = ""                # populated for source_type="comment"
+    author: str = ""                    # comment/poster author
+    name: str                           # dimension name
     question: str = ""
-    score: float = 0.0                  # 0–5 scale
-    max_score: float = 5.0
     evidence: str = ""
+    entity_scores: dict[str, Optional[float]] = Field(default_factory=dict)  # entity -> score (-1..+1)
     tags: list[str] = Field(default_factory=list)  # descriptive tags
-    entity_scores: dict[str, Optional[float]] = Field(default_factory=dict)  # entity -> score or null
+    # Legacy fields (backward compat with old runs)
+    entity: str = ""
+    entity_score: Optional[float] = None
+    score: float = 0.0
+    max_score: float = 5.0
 
 class DimensionResult(BaseModel):
     """Scoring on user-defined strategic dimensions."""
@@ -188,12 +194,15 @@ class DimensionSpec(BaseModel):
     guidance: str = ""
 
 class PrefilterSpec(BaseModel):
-    """A named pre-analysis filter that tags threads cheaply before expensive analysis."""
+    """A named pre-analysis filter that selects threads by existing tag results."""
     id: str                              # unique key, e.g. "mentions_target"
     name: str = ""                       # human-readable label
-    prompt: str = ""                     # LLM prompt — must return {"pass": bool, "reason": "..."}
-    model: str = "gpt-4.1-nano"          # cheap model by default
-    threshold: float = 0.5              # minimum score to pass (if LLM returns a score)
+    tag_ids: list[int] = Field(default_factory=list)  # TagDefinition IDs to check
+    match_mode: str = "any"              # "any" = thread passes if ANY tag matched, "all" = ALL tags must match
+    threshold: float = 0.5              # minimum tag score to count as matched (0.0-1.0)
+    # Legacy fields kept for backward compat during migration (ignored if tag_ids is set)
+    prompt: str = ""
+    model: str = "gpt-4.1-nano"
 
 class AnalysisSpec(BaseModel):
     """One analysis the user wants to run."""

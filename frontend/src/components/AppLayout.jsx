@@ -1,10 +1,10 @@
 import { useState, useEffect, useCallback } from 'react'
-import { Layout, Menu, Input, Select, DatePicker } from 'antd'
+import { Layout, Menu, DatePicker, Select, Alert } from 'antd'
 import {
   DashboardOutlined, LineChartOutlined, MessageOutlined,
   SettingOutlined, SmileOutlined, HeatMapOutlined, BranchesOutlined,
   ApartmentOutlined, TeamOutlined, BulbOutlined, SwapOutlined,
-  FundProjectionScreenOutlined
+  FundProjectionScreenOutlined, RadarChartOutlined
 } from '@ant-design/icons'
 import { Outlet, useNavigate, useLocation } from 'react-router-dom'
 import TopicFilterSidebar from './TopicFilterSidebar'
@@ -17,9 +17,10 @@ const menuItems = [
   { key: '/overview', icon: <DashboardOutlined />, label: 'Data Overview' },
   { key: '/analysis/trends', icon: <LineChartOutlined />, label: 'Trends' },
   { key: '/analysis/sentiment', icon: <SmileOutlined />, label: 'Sentiment & Rating' },
-  { key: '/analysis/comention', icon: <BranchesOutlined />, label: 'Co-Mention' },
-  { key: '/analysis/drilldown', icon: <ApartmentOutlined />, label: 'Drill Down' },
   { key: '/analysis/heatmap', icon: <HeatMapOutlined />, label: 'Heat Map' },
+  { key: '/analysis/comention', icon: <BranchesOutlined />, label: 'Entity Co-Mention' },
+  { key: '/analysis/drilldown', icon: <ApartmentOutlined />, label: 'Phrase Co-Mention' },
+  { key: '/analysis/dimensions', icon: <RadarChartOutlined />, label: 'Dimensions' },
   { key: '/analysis/entities', icon: <TeamOutlined />, label: 'Entities' },
   { key: '/analysis/insights', icon: <BulbOutlined />, label: 'Insights' },
   { key: '/analysis/comparison', icon: <SwapOutlined />, label: 'Period Comparison' },
@@ -85,7 +86,7 @@ export default function AppLayout() {
   useEffect(() => { refreshRuns() }, [refreshRuns])
 
   // Show topic sidebar on analysis pages (except Trends which has its own filters)
-  const isAnalysisPage = location.pathname.startsWith('/analysis/') && location.pathname !== '/analysis/trends'
+  const isAnalysisPage = location.pathname.startsWith('/analysis/') && !['/analysis/trends', '/analysis/sentiment', '/analysis/heatmap', '/analysis/comention', '/analysis/drilldown', '/analysis/dimensions', '/analysis/entities', '/analysis/insights', '/analysis/comparison'].includes(location.pathname)
 
   return (
     <Layout style={{ minHeight: '100vh' }}>
@@ -115,28 +116,11 @@ export default function AppLayout() {
           }))}
         />
         <div style={{ flex: 1 }} />
-        <Input.Search
-          placeholder="Search any keywords"
-          style={{ maxWidth: 260 }}
-          value={filters.keyword}
-          onChange={e => setFilters(f => ({ ...f, keyword: e.target.value }))}
-          allowClear
-        />
-        <Select
-          placeholder="Source"
-          style={{ width: 130 }}
-          allowClear
-          options={[
-            { value: 'reddit', label: 'Reddit' },
-            { value: 'twitter', label: 'Twitter' },
-            { value: 'news', label: 'News' },
-          ]}
-          value={filters.source || undefined}
-          onChange={v => setFilters(f => ({ ...f, source: v || '' }))}
-        />
         <RangePicker
-          style={{ width: 250 }}
+          style={{ width: 260 }}
+          value={filters.dateRange}
           onChange={dates => setFilters(f => ({ ...f, dateRange: dates }))}
+          allowClear
         />
       </Header>
       <Layout>
@@ -149,7 +133,17 @@ export default function AppLayout() {
             style={{ borderRight: 0, paddingTop: 8 }}
           />
         </Sider>
-        <Content style={{ padding: 24, background: '#f5f5f5', minHeight: 280, display: 'flex', gap: 16 }}>
+        <Content style={{ padding: 24, background: '#f5f5f5', minHeight: 280, display: 'flex', flexDirection: 'column', gap: 0 }}>
+          {filters.dateRange?.length === 2 && (
+            <Alert
+              type="warning"
+              showIcon
+              closable={false}
+              message="Date filter active — showing only posts within the selected range. Pre-generated AI summaries and meta-analysis were computed on the full dataset."
+              style={{ marginBottom: 12 }}
+            />
+          )}
+          <div style={{ display: 'flex', gap: 16, flex: 1 }}>
           {isAnalysisPage && (
             <div style={{ width: 240, flexShrink: 0 }}>
               <TopicFilterSidebar
@@ -162,6 +156,7 @@ export default function AppLayout() {
           )}
           <div style={{ flex: 1, minWidth: 0 }}>
             <Outlet context={{ filters, setFilters, selectedTopics, projectId, setProjectId, runId, runs, refreshRuns, project: projects.find(p => p.id === projectId) || null }} />
+          </div>
           </div>
         </Content>
       </Layout>

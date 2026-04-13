@@ -19,18 +19,20 @@ const { Panel } = Collapse
 
 const STATUS_COLORS = {
   pending: 'default', discovering: 'processing', discovered: 'cyan',
-  previewing: 'processing', previewed: 'blue', fetching: 'processing', fetched: 'blue',
+  fetching: 'processing', fetched: 'blue',
   filtering: 'processing', filtered: 'geekblue',
-  approved: 'purple', scraping: 'processing',
+  scraping: 'processing', scraped: 'purple',
+  combining: 'processing',
   running: 'processing', done: 'success', failed: 'error',
 }
 const STATUS_LABELS = {
-  previewing: 'fetching', previewed: 'fetched',
+  fetching: 'fetching', fetched: 'fetched',
+  scraped: 'scraped', combining: 'combining',
 }
 
-const PHASE_STEPS = ['discover', 'fetch', 'filter', 'review', 'scrape', 'done']
-const PHASE_TO_BACKEND = { discover: 'discover', fetch: 'preview', filter: 'filter', review: 'review', scrape: 'scrape', done: 'done' }
-const BACKEND_PHASE_TO_UI = { discover: 'discover', preview: 'fetch', filter: 'filter', review: 'review', scrape: 'scrape', done: 'done' }
+const PHASE_STEPS = ['discover', 'fetch', 'filter', 'scrape', 'combine']
+const PHASE_TO_BACKEND = { discover: 'discover', fetch: 'fetch', filter: 'filter', scrape: 'scrape', combine: 'combine' }
+const BACKEND_PHASE_TO_UI = { discover: 'discover', fetch: 'fetch', filter: 'filter', scrape: 'scrape', combine: 'combine', done: 'combine' }
 
 function phaseIndex(phase) {
   const uiPhase = BACKEND_PHASE_TO_UI[phase] || phase
@@ -933,16 +935,17 @@ function PipelineTab({ jobs, loadJobs, selectedProject, projects }) {
   const PHASE_GUIDANCE = {
     pending: { type: 'info', msg: 'Job created. Discovery is starting — please wait.' },
     discovering: { type: 'info', msg: 'Scanning Reddit for threads matching your sources. This takes a few minutes — you can watch progress in the logs below.' },
-    discovered: { type: 'success', msg: 'Discovery complete! Click "Fetch Content" to download the full post body and top comments for each thread, or "Auto" to run all remaining steps automatically.' },
-    previewing: { type: 'info', msg: 'Fetching full post body and top comments for each discovered thread. Check progress below.' },
-    previewed: { type: 'success', msg: 'Fetch complete. Optionally edit the filter topics below, then click "Run Filter" to use the LLM to identify relevant threads.' },
-    filtering: { type: 'info', msg: 'The LLM is scoring each thread for relevance. This may take a few minutes for large batches.' },
-    filtered: { type: 'success', msg: 'Filtering done! Click "Review & Approve" to hand-pick which threads to scrape, or "Scrape (skip review)" to scrape all relevant ones.' },
-    approved: { type: 'success', msg: 'Your selections are saved. Click "Scrape Approved" to download full thread content into the database.' },
-    scraping: { type: 'info', msg: 'Scraping approved threads and saving to the database. Please wait...' },
+    discovered: { type: 'success', msg: 'Discovery complete! Click "Fetch" to download the full post body and top comments for each thread, or "Auto" to run all remaining steps automatically.' },
+    fetching: { type: 'info', msg: 'Fetching full post body and top comments for each discovered thread. Check progress below.' },
+    fetched: { type: 'success', msg: 'Fetch complete. Configure filter settings below (mode, keywords, threshold), then click "Run Filter".' },
+    filtering: { type: 'info', msg: 'Filtering threads for relevance. This may take a few minutes for large batches.' },
+    filtered: { type: 'success', msg: 'Filtering done! Click "Review & Adjust" to tweak the threshold, or "Scrape Comments" for incomplete threads, or "Combine" to go straight to DB.' },
+    scraping: { type: 'info', msg: 'Fetching additional comments for threads that were not fully downloaded. Please wait...' },
+    scraped: { type: 'success', msg: 'All comments gathered. Click "Combine to DB" to merge everything into the database for analysis.' },
+    combining: { type: 'info', msg: 'Combining data and writing to the database. Please wait...' },
     running: { type: 'info', msg: 'Running full pipeline automatically. Watch progress in the logs below.' },
     done: { type: 'success', msg: 'All done! Head to the Analysis tab to run sentiment, keyword, and topic analysis on the scraped data.' },
-    failed: { type: 'error', msg: 'This step failed. Check the logs for details, then Reset to try again.' },
+    failed: { type: 'error', msg: 'This step failed. Check the logs for details, then Resume or Reset to try again.' },
   }
 
   const handleSaveTopics = async (jobId) => {
@@ -996,23 +999,87 @@ function PipelineTab({ jobs, loadJobs, selectedProject, projects }) {
     }
   }
 
-  const handleDetachedFetch = async (jobId) => {
-    const cfg = jobs.find(j => j.id === jobId)?.config || {}
-    const body = {
-      fetch_full: jobSettings[jobId]?.fetch_full ?? cfg.fetch_full ?? false,
-      fetch_top_n: jobSettings[jobId]?.fetch_top_n ?? cfg.fetch_top_n ?? 0,
-      workers: jobSettings[jobId]?.max_workers ?? cfg.max_workers ?? 4,
-      rate: jobSettings[jobId]?.rate_limit ?? cfg.rate_limit ?? 4.0,
-      max_comments: jobSettings[jobId]?.max_comments ?? cfg.max_comments ?? 10,
-    }
+  // Filter run management
+  const [filterRuns, setFilterRuns] = useState({})  // jobId -> { runs: [...] }
+
+  const loadFilterRuns = async (jobId) => {
     try {
-      await api.post(`/jobs/${jobId}/preview-detached`, body)
-      message.success('Detached fetch launched in new console window')
+      const res = await api.get(`/jobs/${jobId}/filter-runs`)
+      setFilterRuns(prev => ({ ...prev, [jobId]: res.data }))
+    } catch { /* silent */ }
+  }
+
+  const handleFilterRun = async (jobId, fresh) => {
+    try {
+      await api.post(`/jobs/${jobId}/filter`, { fresh })
+      message.success(fresh ? 'Fresh filter started (old index archived)' : 'Filter started')
       setTimeout(loadJobs, 1000)
     } catch (err) {
       message.error(`Failed: ${err.response?.data?.detail || err.message}`)
     }
   }
+
+  const handleSelectFilterRun = async (jobId, runId) => {
+    try {
+      const res = await api.post(`/jobs/${jobId}/filter-select/${runId}`)
+      message.success(res.data.detail)
+      setTimeout(loadJobs, 500)
+      loadFilterRuns(jobId)
+    } catch (err) {
+      message.error(`Failed: ${err.response?.data?.detail || err.message}`)
+    }
+  }
+
+  // Skip filter — mark all fetched as relevant
+  const handleSkipFilter = async (jobId) => {
+    try {
+      const res = await api.post(`/jobs/${jobId}/skip-filter`)
+      message.success(res.data.detail)
+      setTimeout(loadJobs, 500)
+    } catch (err) {
+      message.error(`Failed: ${err.response?.data?.detail || err.message}`)
+    }
+  }
+
+  // Pipeline tally snapshot
+  const [pipelineTally, setPipelineTally] = useState({})  // jobId -> tally data
+  const [tallyLoading, setTallyLoading] = useState({})
+
+  const loadPipelineTally = async (jobId) => {
+    setTallyLoading(prev => ({ ...prev, [jobId]: true }))
+    try {
+      const res = await api.get(`/jobs/${jobId}/pipeline-tally`)
+      setPipelineTally(prev => ({ ...prev, [jobId]: res.data }))
+    } catch (err) {
+      message.error(`Failed: ${err.response?.data?.detail || err.message}`)
+    }
+    setTallyLoading(prev => ({ ...prev, [jobId]: false }))
+  }
+
+  const handleDetachedPhase = async (jobId, phase, extraOpts = {}) => {
+    const cfg = jobs.find(j => j.id === jobId)?.config || {}
+    const body = {
+      phase,
+      workers: jobSettings[jobId]?.max_workers ?? cfg.max_workers ?? 4,
+      rate: jobSettings[jobId]?.rate_limit ?? cfg.rate_limit ?? 4.0,
+      ...extraOpts,
+    }
+    if (phase === 'fetch') {
+      body.fetch_full = jobSettings[jobId]?.fetch_full ?? cfg.fetch_full ?? false
+      body.fetch_top_n = jobSettings[jobId]?.fetch_top_n ?? cfg.fetch_top_n ?? 0
+      body.max_comments = jobSettings[jobId]?.max_comments ?? cfg.max_comments ?? 10
+    }
+    try {
+      await api.post(`/jobs/${jobId}/run-detached`, body)
+      message.success(`Detached ${phase} launched in new console window`)
+      setTimeout(loadJobs, 1000)
+    } catch (err) {
+      message.error(`Failed: ${err.response?.data?.detail || err.message}`)
+    }
+  }
+
+  // Legacy alias
+  const handleDetachedFetch = (jobId) => handleDetachedPhase(jobId, 'fetch')
 
   const handleRefreshProgress = async (jobId) => {
     setRefreshingProgress(prev => ({ ...prev, [jobId]: true }))
@@ -1044,12 +1111,15 @@ function PipelineTab({ jobs, loadJobs, selectedProject, projects }) {
     }
   }
 
+  // Phase view navigation — which phase's content panel is shown per job
+  const [phaseView, setPhaseView] = useState({})  // jobId -> phase string
+  const getPhaseView = (job) => phaseView[job.id] || BACKEND_PHASE_TO_UI[job.phase] || 'discover'
+
   const handleStepClick = (job, stepIndex) => {
-    const currentIdx = phaseIndex(job.phase)
-    if (stepIndex >= currentIdx) return // can only rewind to earlier steps
-    const isActive = ['discovering', 'previewing', 'filtering', 'scraping', 'running'].includes(job.status)
-    if (isActive) { message.warning('Stop the job before rewinding'); return }
-    const targetStep = PHASE_STEPS[stepIndex]
+    setPhaseView(prev => ({ ...prev, [job.id]: PHASE_STEPS[stepIndex] }))
+  }
+
+  const handleRewind = (job, targetStep) => {
     const targetPhase = PHASE_TO_BACKEND[targetStep]
     Modal.confirm({
       title: `Rewind to "${targetStep}"?`,
@@ -1060,6 +1130,7 @@ function PipelineTab({ jobs, loadJobs, selectedProject, projects }) {
         try {
           await api.post(`/jobs/${job.id}/rewind/${targetPhase}`)
           message.success(`Rewound to ${targetStep}`)
+          setPhaseView(prev => ({ ...prev, [job.id]: targetStep }))
           setTimeout(loadJobs, 500)
         } catch (err) {
           message.error(`Rewind failed: ${err.response?.data?.detail || err.message}`)
@@ -1068,18 +1139,89 @@ function PipelineTab({ jobs, loadJobs, selectedProject, projects }) {
     })
   }
 
+  const getStepStates = (job) => {
+    const s = job.status
+    const phaseNum = { discover: 0, fetch: 1, filter: 2, scrape: 3, combine: 4, done: 5 }
+    const curNum = phaseNum[job.phase] ?? 0
+    const states = {}
+
+    // discover
+    if (s === 'discovering' || (s === 'running' && job.phase === 'discover')) states.discover = 'active'
+    else if (job.total_discovered > 0) states.discover = 'done'
+    else states.discover = 'pending'
+
+    // fetch
+    const fetched = job.total_fetched || 0
+    if (s === 'fetching' || s === 'previewing' || (s === 'running' && job.phase === 'fetch')) states.fetch = 'active'
+    else if (fetched > 0 && fetched >= job.total_discovered && job.total_discovered > 0) states.fetch = 'done'
+    else if (fetched > 0) states.fetch = 'partial'
+    else states.fetch = 'pending'
+
+    // filter
+    if (s === 'filtering' || (s === 'running' && job.phase === 'filter')) states.filter = 'active'
+    else if (job.total_relevant > 0 && (curNum > phaseNum.filter || s === 'filtered')) states.filter = 'done'
+    else states.filter = 'pending'
+
+    // scrape
+    if (s === 'scraping' || (s === 'running' && job.phase === 'scrape')) states.scrape = 'active'
+    else if (job.total_scraped > 0 && (curNum > phaseNum.scrape || s === 'scraped')) states.scrape = 'done'
+    else if (job.total_scraped > 0) states.scrape = 'partial'
+    else states.scrape = 'pending'
+
+    // combine
+    if (s === 'combining' || (s === 'running' && job.phase === 'combine')) states.combine = 'active'
+    else if (s === 'done') states.combine = 'done'
+    else states.combine = 'pending'
+
+    // Mark the failed step
+    if (s === 'failed') {
+      const failedStep = BACKEND_PHASE_TO_UI[job.phase] || job.phase
+      if (failedStep in states) states[failedStep] = 'error'
+    }
+
+    return states
+  }
+
   const renderPhaseSteps = (job) => {
-    const currentIdx = phaseIndex(job.phase)
-    const isFailed = job.status === 'failed'
-    const isActive = ['discovering', 'previewing', 'filtering', 'scraping', 'running'].includes(job.status)
+    const states = getStepStates(job)
+    const view = getPhaseView(job)
+
+    const stateToStepProps = (state) => {
+      switch (state) {
+        case 'done': return { status: 'finish' }
+        case 'partial': return {
+          status: 'finish',
+          icon: <span style={{
+            width: 24, height: 24, borderRadius: '50%', display: 'inline-flex',
+            alignItems: 'center', justifyContent: 'center',
+            background: '#fff7e6', border: '2px solid #fa8c16', color: '#fa8c16',
+            fontSize: 14, lineHeight: 1,
+          }}>✓</span>,
+        }
+        case 'active': return { status: 'process' }
+        case 'error': return { status: 'error' }
+        default: return { status: 'wait' }
+      }
+    }
+
     return (
       <Steps
-        size="small" current={currentIdx}
-        status={isFailed ? 'error' : (job.status === 'done' ? 'finish' : 'process')}
-        items={PHASE_STEPS.map((step, i) => ({
-          title: step.charAt(0).toUpperCase() + step.slice(1),
-          style: i < currentIdx && !isActive ? { cursor: 'pointer' } : undefined,
-        }))}
+        size="small"
+        current={PHASE_STEPS.indexOf(view)}
+        items={PHASE_STEPS.map((step) => {
+          const state = states[step] || 'pending'
+          const props = stateToStepProps(state)
+          const isViewed = step === view
+          return {
+            title: <span style={{
+              fontWeight: isViewed ? 600 : 400,
+              borderBottom: isViewed ? '2px solid #1890ff' : 'none',
+              paddingBottom: 2,
+            }}>{step.charAt(0).toUpperCase() + step.slice(1)}</span>,
+            ...props,
+            style: { cursor: 'pointer' },
+          }
+        })}
         onChange={(stepIndex) => handleStepClick(job, stepIndex)}
         style={{ marginBottom: 12 }}
       />
@@ -1104,7 +1246,7 @@ function PipelineTab({ jobs, loadJobs, selectedProject, projects }) {
   const renderActions = (job) => {
     const buttons = []
     const s = job.status
-    const isActive = ['discovering', 'previewing', 'filtering', 'scraping', 'running'].includes(s)
+    const isActive = ['discovering', 'fetching', 'filtering', 'scraping', 'combining', 'running'].includes(s)
 
     buttons.push(
       <Tooltip key="refresh-progress-tip" title="Recount progress directly from staging files (useful for detached fetch)">
@@ -1122,6 +1264,14 @@ function PipelineTab({ jobs, loadJobs, selectedProject, projects }) {
           onClick={() => handleAction(job.id, 'resume-discover')}>
           Start Discovery
         </Button>
+      )
+      buttons.push(
+        <Tooltip key="discover-detached-tip" title="Launch discovery in a separate console window — survives tool restarts">
+          <Button key="discover-detached" size="small" icon={<ExportOutlined />}
+            onClick={() => handleDetachedPhase(job.id, 'discover')}>
+            Discover (detached)
+          </Button>
+        </Tooltip>
       )
     }
     if (s === 'discovered') {
@@ -1166,16 +1316,33 @@ function PipelineTab({ jobs, loadJobs, selectedProject, projects }) {
         </Button>
       )
     }
-    if (s === 'previewed') {
+    if (s === 'previewed' || s === 'fetched') {
       buttons.push(
-        <Button key="filter" size="small" icon={<PlayCircleOutlined />} onClick={() => handleAction(job.id, 'filter')}>
+        <Button key="filter" size="small" type="primary" icon={<PlayCircleOutlined />}
+          onClick={() => handleFilterRun(job.id, false)}>
           Run Filter
         </Button>
       )
+      buttons.push(
+        <Tooltip key="filter-detached-tip" title="Launch filter in a separate console window — survives tool restarts">
+          <Button key="filter-detached" size="small" icon={<ExportOutlined />}
+            onClick={() => handleDetachedPhase(job.id, 'filter')}>
+            Filter (detached)
+          </Button>
+        </Tooltip>
+      )
+      buttons.push(
+        <Tooltip key="skip-filter-tip" title="Skip filtering — include ALL fetched threads and go straight to scrape">
+          <Button key="skip-filter" size="small" icon={<ThunderboltOutlined />}
+            onClick={() => handleSkipFilter(job.id)}>
+            Skip Filter
+          </Button>
+        </Tooltip>
+      )
     }
 
-    // Ingest for analysis — available once fetch is done (any phase from previewed onward)
-    if (['previewed', 'filtered', 'approved', 'done'].includes(s)) {
+    // Ingest for analysis — available once fetch is done (any phase from fetched onward)
+    if (['fetched', 'filtered', 'scraped', 'done'].includes(s)) {
       buttons.push(
         <Tooltip key="ingest-tip" title="Load fetched posts into DB so you can run analysis now (before full scrape)">
           <Button key="ingest" size="small" icon={<ThunderboltOutlined />}
@@ -1193,32 +1360,166 @@ function PipelineTab({ jobs, loadJobs, selectedProject, projects }) {
     }
     if (s === 'filtered') {
       buttons.push(
+        <Tooltip key="refilter-tip" title="Archive current filter results and re-run with current settings on all items">
+          <Button key="refilter" size="small" icon={<ReloadOutlined />}
+            onClick={() => handleFilterRun(job.id, true)}>
+            Re-filter (Fresh)
+          </Button>
+        </Tooltip>
+      )
+      buttons.push(
         <Button key="review" size="small" icon={<EyeOutlined />}
           loading={loadingReview[job.id]}
           onClick={() => loadReview(job.id)}>
-          Review & Approve
+          Review & Adjust
         </Button>
       )
       buttons.push(
         <Button key="scrape" size="small" icon={<PlayCircleOutlined />} onClick={() => handleAction(job.id, 'scrape')}>
-          Scrape (skip review)
+          Scrape Comments
         </Button>
       )
-    }
-    if (s === 'approved') {
       buttons.push(
-        <Button key="scrape" size="small" type="primary" icon={<PlayCircleOutlined />} onClick={() => handleAction(job.id, 'scrape')}>
-          Scrape Approved
+        <Tooltip key="scrape-detached-tip" title="Launch scrape in a separate console window — survives tool restarts">
+          <Button key="scrape-detached" size="small" icon={<ExportOutlined />}
+            onClick={() => handleDetachedPhase(job.id, 'scrape')}>
+            Scrape (detached)
+          </Button>
+        </Tooltip>
+      )
+      buttons.push(
+        <Button key="combine-direct" size="small" type="primary" icon={<PlayCircleOutlined />}
+          onClick={() => handleAction(job.id, 'combine')}>
+          Combine (skip scrape)
         </Button>
+      )
+      buttons.push(
+        <Tooltip key="combine-direct-detached-tip" title="Launch combine in a separate console window">
+          <Button key="combine-direct-detached" size="small" icon={<ExportOutlined />}
+            onClick={() => handleDetachedPhase(job.id, 'combine')}>
+            Combine (detached)
+          </Button>
+        </Tooltip>
+      )
+    }
+    if (s === 'scraped') {
+      buttons.push(
+        <Button key="combine" size="small" type="primary" icon={<PlayCircleOutlined />}
+          onClick={() => handleAction(job.id, 'combine')}>
+          Combine to DB
+        </Button>
+      )
+      buttons.push(
+        <Tooltip key="combine-detached-tip" title="Launch combine in a separate console window — survives tool restarts">
+          <Button key="combine-detached" size="small" icon={<ExportOutlined />}
+            onClick={() => handleDetachedPhase(job.id, 'combine')}>
+            Combine (detached)
+          </Button>
+        </Tooltip>
       )
     }
     if (s === 'failed') {
-      buttons.push(
-        <Button key="resume" size="small" type="primary" icon={<PlayCircleOutlined />}
-          onClick={() => handleAction(job.id, 'resume-discover')}>
-          Resume Discovery
-        </Button>
-      )
+      // Show phase-appropriate resume button based on where the job was when it failed
+      const failedPhase = job.phase || 'discover'
+      if (failedPhase === 'fetch' || (job.error_message || '').includes('while fetching')) {
+        buttons.push(
+          <span key="fetch-top" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+            <Tooltip title="Only fetch the top N posts by score (0 = fetch all)">
+              <Text type="secondary" style={{ fontSize: 12 }}>Top N:</Text>
+            </Tooltip>
+            <InputNumber size="small" min={0} max={99999} style={{ width: 70 }}
+              value={getJobSetting(job.id, 'fetch_top_n', 0)}
+              onChange={v => updateJobSetting(job.id, 'fetch_top_n', v || 0)}
+            />
+          </span>
+        )
+        buttons.push(
+          <span key="fetch-full" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+            <Tooltip title="Fetch full content + all comments (skips re-download in scrape phase)">
+              <Checkbox
+                checked={getJobSetting(job.id, 'fetch_full', false)}
+                onChange={e => updateJobSetting(job.id, 'fetch_full', e.target.checked)}
+              >
+                <Text style={{ fontSize: 12 }}>Full fetch</Text>
+              </Checkbox>
+            </Tooltip>
+          </span>
+        )
+        buttons.push(
+          <Button key="resume-fetch" size="small" type="primary" icon={<PlayCircleOutlined />}
+            onClick={() => handleAction(job.id, 'preview')}>
+            Resume Fetch
+          </Button>
+        )
+        buttons.push(
+          <Tooltip key="resume-fetch-detached-tip" title="Resume fetch in a separate console window — survives tool restarts">
+            <Button key="resume-fetch-detached" size="small" icon={<ExportOutlined />}
+              onClick={() => handleDetachedFetch(job.id)}>
+              Resume Fetch (detached)
+            </Button>
+          </Tooltip>
+        )
+      } else if (failedPhase === 'filter' || (job.error_message || '').includes('while filtering')) {
+        buttons.push(
+          <Button key="resume-filter" size="small" type="primary" icon={<PlayCircleOutlined />}
+            onClick={() => handleAction(job.id, 'filter')}>
+            Resume Filter
+          </Button>
+        )
+        buttons.push(
+          <Tooltip key="resume-filter-detached-tip" title="Resume filter in a separate console window">
+            <Button key="resume-filter-detached" size="small" icon={<ExportOutlined />}
+              onClick={() => handleDetachedPhase(job.id, 'filter')}>
+              Resume Filter (detached)
+            </Button>
+          </Tooltip>
+        )
+      } else if (failedPhase === 'scrape' || (job.error_message || '').includes('while scraping')) {
+        buttons.push(
+          <Button key="resume-scrape" size="small" type="primary" icon={<PlayCircleOutlined />}
+            onClick={() => handleAction(job.id, 'scrape')}>
+            Resume Scrape
+          </Button>
+        )
+        buttons.push(
+          <Tooltip key="resume-scrape-detached-tip" title="Resume scrape in a separate console window">
+            <Button key="resume-scrape-detached" size="small" icon={<ExportOutlined />}
+              onClick={() => handleDetachedPhase(job.id, 'scrape')}>
+              Resume Scrape (detached)
+            </Button>
+          </Tooltip>
+        )
+      } else if (failedPhase === 'combine' || (job.error_message || '').includes('while combining')) {
+        buttons.push(
+          <Button key="resume-combine" size="small" type="primary" icon={<PlayCircleOutlined />}
+            onClick={() => handleAction(job.id, 'combine')}>
+            Resume Combine
+          </Button>
+        )
+        buttons.push(
+          <Tooltip key="resume-combine-detached-tip" title="Resume combine in a separate console window">
+            <Button key="resume-combine-detached" size="small" icon={<ExportOutlined />}
+              onClick={() => handleDetachedPhase(job.id, 'combine')}>
+              Resume Combine (detached)
+            </Button>
+          </Tooltip>
+        )
+      } else {
+        buttons.push(
+          <Button key="resume" size="small" type="primary" icon={<PlayCircleOutlined />}
+            onClick={() => handleAction(job.id, 'resume-discover')}>
+            Resume Discovery
+          </Button>
+        )
+        buttons.push(
+          <Tooltip key="resume-discover-detached-tip" title="Resume discovery in a separate console window">
+            <Button key="resume-discover-detached" size="small" icon={<ExportOutlined />}
+              onClick={() => handleDetachedPhase(job.id, 'discover')}>
+              Resume Discovery (detached)
+            </Button>
+          </Tooltip>
+        )
+      }
       buttons.push(
         <Button key="reset" size="small" icon={<ReloadOutlined />} onClick={() => handleAction(job.id, 'reset')}>
           Reset
@@ -1244,10 +1545,24 @@ function PipelineTab({ jobs, loadJobs, selectedProject, projects }) {
           Stop
         </Button>
       )
+      buttons.push(
+        <Tooltip key="force-fail-tip" title="If the detached process is already dead but the job still shows as running, click to confirm it's stopped so Resume buttons appear.">
+          <Button key="force-fail" size="small" danger type="dashed"
+            onClick={async () => {
+              try {
+                const res = await api.post(`/jobs/${job.id}/force-fail`)
+                message.success(res.data.detail)
+                setTimeout(loadJobs, 500)
+              } catch (err) { message.error('Failed to mark job') }
+            }}>
+            Confirm Stopped
+          </Button>
+        </Tooltip>
+      )
     }
 
     // Worker/rate settings — show for states where fetch or scrape can be triggered
-    const showSettings = ['discovered', 'previewed', 'filtered', 'approved', 'previewing', 'scraping'].includes(s)
+    const showSettings = ['pending', 'discovered', 'fetched', 'filtered', 'scraped', 'discovering', 'fetching', 'filtering', 'scraping', 'combining', 'failed'].includes(s)
 
     return (
       <div>
@@ -1571,111 +1886,342 @@ function PipelineTab({ jobs, loadJobs, selectedProject, projects }) {
                 />
               )}
 
-              {/* Job config summary */}
-              {sources.length > 0 && (
-                <div style={{ marginBottom: 8 }}>
-                  <Text type="secondary" style={{ fontSize: 12 }}>Sources: </Text>
-                  <Space size={4} wrap>
-                    {(cfg.subreddits || []).filter(Boolean).map(s => <Tag key={s} size="small">r/{s}</Tag>)}
-                    {(cfg.search_queries || []).filter(Boolean).map(q => <Tag key={q} color="blue" size="small">{q}</Tag>)}
-                    {cfg.sort && <Tag color="default" size="small">sort: {cfg.sort}</Tag>}
-                    {cfg.max_posts_per_search > 0 && <Tag color="default" size="small">max {cfg.max_posts_per_search}/query</Tag>}
-                  </Space>
-                  {job.created_at && (
-                    <Text type="secondary" style={{ fontSize: 12, marginLeft: 8 }}>
-                      Created: {job.created_at.split('T')[0]}
-                    </Text>
-                  )}
-                </div>
-              )}
+              {/* ====== Phase-specific content panels ====== */}
+              {(() => {
+                const view = getPhaseView(job)
+                const currentPhaseIdx = phaseIndex(job.phase)
+                const viewIdx = PHASE_STEPS.indexOf(view)
+                const canRewind = viewIdx < currentPhaseIdx || (viewIdx === currentPhaseIdx && job.status === 'done')
 
-              {/* Topic / aspect editor — show before filter step */}
-              {['discovered', 'previewed'].includes(job.status) && (() => {
-                const proj = projects?.find(p => p.id === job.project_id)
-                const currentTopics = editingTopics[job.id] || cfg.filter_topics || proj?.aspect_categories || []
-                const ensureEditing = () => {
-                  if (!editingTopics[job.id]) setEditingTopics(prev => ({ ...prev, [job.id]: [...currentTopics] }))
-                }
                 return (
-                <Card size="small" style={{ marginBottom: 12, background: '#fafafa' }}
-                  title={<Text style={{ fontSize: 13 }}>Filter Topics / Aspects</Text>}
-                  extra={<Button size="small" type="primary" onClick={() => handleSaveTopics(job.id)}>Save Topics</Button>}
-                >
-                  <Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 8 }}>
-                    These topics guide the LLM when deciding which threads are relevant. Edit before running the filter.
-                  </Paragraph>
-                  <Space size={4} wrap style={{ marginBottom: 8 }}>
-                    {currentTopics.map(t => (
-                      <Tag key={t} closable onClose={() => {
-                        ensureEditing()
-                        setEditingTopics(prev => ({ ...prev, [job.id]: (prev[job.id] || currentTopics).filter(x => x !== t) }))
-                      }}>
-                        {t}
-                      </Tag>
-                    ))}
-                  </Space>
-                  <Input
-                    size="small" placeholder="Add topic and press Enter..." style={{ width: 250 }}
-                    value={topicInput[job.id] || ''}
-                    onChange={e => setTopicInput(prev => ({ ...prev, [job.id]: e.target.value }))}
-                    onPressEnter={() => {
-                      const val = (topicInput[job.id] || '').trim()
-                      if (!val) return
-                      ensureEditing()
-                      setEditingTopics(prev => {
-                        const list = prev[job.id] || [...currentTopics]
-                        return { ...prev, [job.id]: list.includes(val) ? list : [...list, val] }
-                      })
-                      setTopicInput(prev => ({ ...prev, [job.id]: '' }))
-                    }}
-                  />
-                </Card>
-                )
-              })()}
-
-              {/* Filter Prompt override — show before filter step */}
-              {['discovered', 'previewed'].includes(job.status) && (() => {
-                const currentPrompt = editingFilterPrompt[job.id] !== undefined
-                  ? editingFilterPrompt[job.id]
-                  : (cfg.filter_prompt || '')
-                return (
-                <Card size="small" style={{ marginBottom: 12, background: '#fafafa' }}
-                  title={<Text style={{ fontSize: 13 }}>Filter Prompt (Override)</Text>}
-                  extra={<Button size="small" type="primary" onClick={() => handleSaveFilterPrompt(job.id)}>Save Prompt</Button>}
-                >
-                  <Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 8 }}>
-                    Optional custom instructions for the LLM relevance filter. Overrides the default set in Data Sources.
-                  </Paragraph>
-                  <Input.TextArea
-                    rows={3}
-                    placeholder="e.g. Focus on customer complaints about digital banking onboarding..."
-                    value={currentPrompt}
-                    onChange={e => setEditingFilterPrompt(prev => ({ ...prev, [job.id]: e.target.value }))}
-                  />
-                </Card>
-                )
-              })()}
-
-              <div style={{ marginBottom: 12 }}>
-                <Space split={<Divider type="vertical" />}>
-                  <Text>Discovered: <Text strong>{job.total_discovered}</Text>
-                    {job.total_sources > 0 && (
-                      <Text type="secondary"> ({job.sources_completed}/{job.total_sources} sources)</Text>
+                  <>
+                    {/* Rewind banner — shown when viewing a past phase */}
+                    {canRewind && (
+                      <Alert
+                        type="warning"
+                        style={{ marginBottom: 12 }}
+                        message={
+                          <Space>
+                            <span>Viewing <Text strong>{view}</Text> phase (already completed).</span>
+                            <Popconfirm
+                              title={`Rewind to "${view}"?`}
+                              description="This will discard data from steps after this phase."
+                              onConfirm={() => handleRewind(job, view)}
+                              okText="Rewind"
+                              okButtonProps={{ danger: true }}
+                            >
+                              <Button size="small" danger type="link" style={{ padding: 0 }}>Rewind to here</Button>
+                            </Popconfirm>
+                          </Space>
+                        }
+                        banner
+                      />
                     )}
-                  </Text>
-                  <Text>Fetched: <Text strong>{job.total_fetched || 0}</Text>{job.total_discovered > 0 && <Text type="secondary"> / {job.total_discovered}</Text>}</Text>
-                  <Text>Relevant: <Text strong>{job.total_relevant}</Text></Text>
-                  <Text>Scraped: <Text strong>{job.total_scraped}</Text></Text>
-                </Space>
-                {['discovering'].includes(job.status) && job.total_sources > 0 && (
-                  <Progress
-                    percent={Math.round((job.sources_completed / job.total_sources) * 100)}
-                    size="small"
-                    style={{ maxWidth: 400, marginTop: 4 }}
-                    format={() => `${job.sources_completed}/${job.total_sources} sources · ${job.total_discovered} posts`}
-                  />
-                )}
-              </div>
+
+                    {/* === DISCOVER view === */}
+                    {view === 'discover' && (
+                      <>
+                        {sources.length > 0 && (
+                          <div style={{ marginBottom: 8 }}>
+                            <Text type="secondary" style={{ fontSize: 12 }}>Sources: </Text>
+                            <Space size={4} wrap>
+                              {(cfg.subreddits || []).filter(Boolean).map(s => <Tag key={s} size="small">r/{s}</Tag>)}
+                              {(cfg.search_queries || []).filter(Boolean).map(q => <Tag key={q} color="blue" size="small">{q}</Tag>)}
+                              {cfg.sort && <Tag color="default" size="small">sort: {cfg.sort}</Tag>}
+                              {cfg.max_posts_per_search > 0 && <Tag color="default" size="small">max {cfg.max_posts_per_search}/query</Tag>}
+                            </Space>
+                            {job.created_at && (
+                              <Text type="secondary" style={{ fontSize: 12, marginLeft: 8 }}>
+                                Created: {job.created_at.split('T')[0]}
+                              </Text>
+                            )}
+                          </div>
+                        )}
+                        <div style={{ marginBottom: 8 }}>
+                          <Text>Discovered: <Text strong>{job.total_discovered}</Text>
+                            {job.total_sources > 0 && (
+                              <Text type="secondary"> ({job.sources_completed}/{job.total_sources} sources)</Text>
+                            )}
+                          </Text>
+                          {['discovering'].includes(job.status) && job.total_sources > 0 && (
+                            <Progress
+                              percent={Math.round((job.sources_completed / job.total_sources) * 100)}
+                              size="small"
+                              style={{ maxWidth: 400, marginTop: 4 }}
+                              format={() => `${job.sources_completed}/${job.total_sources} sources · ${job.total_discovered} posts`}
+                            />
+                          )}
+                        </div>
+                      </>
+                    )}
+
+                    {/* === FETCH view === */}
+                    {view === 'fetch' && (
+                      <div style={{ marginBottom: 8 }}>
+                        <Space split={<Divider type="vertical" />}>
+                          <Text>Discovered: <Text strong>{job.total_discovered}</Text></Text>
+                          <Text>Fetched: <Text strong>{job.total_fetched || 0}</Text>
+                            {job.total_discovered > 0 && <Text type="secondary"> / {job.total_discovered}</Text>}
+                          </Text>
+                        </Space>
+                      </div>
+                    )}
+
+                    {/* === FILTER view === */}
+                    {view === 'filter' && (
+                      <>
+                        {/* Topic / aspect editor */}
+                        {(() => {
+                          const proj = projects?.find(p => p.id === job.project_id)
+                          const currentTopics = editingTopics[job.id] || cfg.filter_topics || proj?.aspect_categories || []
+                          const ensureEditing = () => {
+                            if (!editingTopics[job.id]) setEditingTopics(prev => ({ ...prev, [job.id]: [...currentTopics] }))
+                          }
+                          return (
+                          <Card size="small" style={{ marginBottom: 12, background: '#fafafa' }}
+                            title={<Text style={{ fontSize: 13 }}>Filter Topics / Aspects</Text>}
+                            extra={<Button size="small" type="primary" onClick={() => handleSaveTopics(job.id)}>Save Topics</Button>}
+                          >
+                            <Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 8 }}>
+                              These topics guide the LLM when deciding which threads are relevant. Edit before running the filter.
+                            </Paragraph>
+                            <Space size={4} wrap style={{ marginBottom: 8 }}>
+                              {currentTopics.map(t => (
+                                <Tag key={t} closable onClose={() => {
+                                  ensureEditing()
+                                  setEditingTopics(prev => ({ ...prev, [job.id]: (prev[job.id] || currentTopics).filter(x => x !== t) }))
+                                }}>
+                                  {t}
+                                </Tag>
+                              ))}
+                            </Space>
+                            <Input
+                              size="small" placeholder="Add topic and press Enter..." style={{ width: 250 }}
+                              value={topicInput[job.id] || ''}
+                              onChange={e => setTopicInput(prev => ({ ...prev, [job.id]: e.target.value }))}
+                              onPressEnter={() => {
+                                const val = (topicInput[job.id] || '').trim()
+                                if (!val) return
+                                ensureEditing()
+                                setEditingTopics(prev => {
+                                  const list = prev[job.id] || [...currentTopics]
+                                  return { ...prev, [job.id]: list.includes(val) ? list : [...list, val] }
+                                })
+                                setTopicInput(prev => ({ ...prev, [job.id]: '' }))
+                              }}
+                            />
+                          </Card>
+                          )
+                        })()}
+
+                        {/* Filter Settings */}
+                        {(() => {
+                          const currentPrompt = editingFilterPrompt[job.id] !== undefined
+                            ? editingFilterPrompt[job.id]
+                            : (cfg.filter_prompt || '')
+                          const filterMode = getJobSetting(job.id, 'filter_mode', 'llm')
+                          return (
+                          <Card size="small" style={{ marginBottom: 12, background: '#fafafa' }}
+                            title={<Text style={{ fontSize: 13 }}>Filter Settings</Text>}
+                            extra={<Button size="small" type="primary" onClick={() => handleSaveFilterPrompt(job.id)}>Save</Button>}
+                          >
+                            <Space direction="vertical" style={{ width: '100%' }} size={8}>
+                              <Space size={12} wrap>
+                                <span>
+                                  <Text type="secondary" style={{ fontSize: 12 }}>Mode: </Text>
+                                  <Select size="small" style={{ width: 130 }}
+                                    value={filterMode}
+                                    onChange={v => updateJobSetting(job.id, 'filter_mode', v)}
+                                    options={[
+                                      { value: 'llm', label: 'LLM' },
+                                      { value: 'keyword', label: 'Keyword' },
+                                      { value: 'combined', label: 'Combined' },
+                                    ]}
+                                  />
+                                </span>
+                                <span>
+                                  <Text type="secondary" style={{ fontSize: 12 }}>Threshold: </Text>
+                                  <InputNumber size="small" min={0} max={1} step={0.05} style={{ width: 70 }}
+                                    value={getJobSetting(job.id, 'relevance_threshold', 0.5)}
+                                    onChange={v => updateJobSetting(job.id, 'relevance_threshold', v ?? 0.5)}
+                                  />
+                                </span>
+                              </Space>
+                              {(filterMode === 'keyword' || filterMode === 'combined') && (
+                                <div>
+                                  <Text type="secondary" style={{ fontSize: 12 }}>Filter Keywords (comma-separated): </Text>
+                                  <Input size="small"
+                                    placeholder="e.g. pricing, customer service, competitor"
+                                    value={getJobSetting(job.id, 'filter_keywords_str', (cfg.filter_keywords || []).join(', '))}
+                                    onChange={e => updateJobSetting(job.id, 'filter_keywords_str', e.target.value)}
+                                    onBlur={e => {
+                                      const kws = e.target.value.split(',').map(s => s.trim()).filter(Boolean)
+                                      updateJobSetting(job.id, 'filter_keywords', kws)
+                                    }}
+                                  />
+                                </div>
+                              )}
+                              {(filterMode === 'llm' || filterMode === 'combined') && (
+                                <div>
+                                  <Text type="secondary" style={{ fontSize: 12 }}>LLM Prompt (optional override): </Text>
+                                  <Input.TextArea
+                                    rows={2} size="small"
+                                    placeholder="e.g. Focus on customer complaints about digital banking onboarding..."
+                                    value={currentPrompt}
+                                    onChange={e => setEditingFilterPrompt(prev => ({ ...prev, [job.id]: e.target.value }))}
+                                  />
+                                </div>
+                              )}
+                            </Space>
+                          </Card>
+                          )
+                        })()}
+
+                        {/* Filter runs history */}
+                        {(() => {
+                          const runs = filterRuns[job.id]?.runs || []
+                          const active = runs.find(r => r.is_active)
+                          const archived = runs.filter(r => !r.is_active)
+                          const MODE_LABELS = { llm: 'LLM', keyword: 'Keyword', combined: 'Combined', skip: 'Skip', unknown: '?' }
+                          return (
+                          <Card size="small" style={{ marginBottom: 12, background: '#f8f9fb' }}
+                            title={<Text style={{ fontSize: 13 }}>Active Filter Run</Text>}
+                            extra={
+                              <Button size="small" icon={<ReloadOutlined />}
+                                onClick={() => loadFilterRuns(job.id)}>
+                                Load History
+                              </Button>
+                            }
+                          >
+                            {active ? (
+                              <Space direction="vertical" size={4} style={{ width: '100%' }}>
+                                <Space size={16} wrap>
+                                  <span><Text type="secondary" style={{ fontSize: 12 }}>Mode: </Text><Tag size="small">{MODE_LABELS[active.mode] || active.mode}</Tag></span>
+                                  {active.threshold != null && <span><Text type="secondary" style={{ fontSize: 12 }}>Threshold: </Text><Text strong style={{ fontSize: 12 }}>{active.threshold}</Text></span>}
+                                  <span><Text type="secondary" style={{ fontSize: 12 }}>Kept: </Text><Text strong style={{ fontSize: 12 }}>{active.total_kept || 0} / {active.total_items || 0}</Text></span>
+                                  {active.completed_at && <span><Text type="secondary" style={{ fontSize: 12 }}>Completed: </Text><Text style={{ fontSize: 12 }}>{active.completed_at.split('T')[0]}</Text></span>}
+                                </Space>
+                                {active.keywords?.length > 0 && (
+                                  <div><Text type="secondary" style={{ fontSize: 12 }}>Keywords: </Text>{active.keywords.map(k => <Tag key={k} size="small" color="blue">{k}</Tag>)}</div>
+                                )}
+                                {active.prompt && <div><Text type="secondary" style={{ fontSize: 12 }}>Prompt: </Text><Text style={{ fontSize: 11, color: '#666' }}>{active.prompt.slice(0, 120)}...</Text></div>}
+                              </Space>
+                            ) : (
+                              <Text type="secondary" style={{ fontSize: 12 }}>Click "Load History" to view filter run details</Text>
+                            )}
+                            {archived.length > 0 && (
+                              <div style={{ marginTop: 8, borderTop: '1px solid #eee', paddingTop: 8 }}>
+                                <Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>Archived Runs ({archived.length}):</Text>
+                                {archived.map(run => (
+                                  <div key={run.run_id} style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
+                                    <Tag size="small" color="default">{run.run_id}</Tag>
+                                    <Text type="secondary" style={{ fontSize: 11 }}>
+                                      {MODE_LABELS[run.mode] || '?'} · {run.total_kept || 0}/{run.total_items || 0} kept
+                                      {run.threshold != null && ` · t=${run.threshold}`}
+                                    </Text>
+                                    <Popconfirm
+                                      title="Restore this filter run?"
+                                      description="The current active index will be archived first."
+                                      onConfirm={() => handleSelectFilterRun(job.id, run.run_id)}
+                                      okText="Restore"
+                                    >
+                                      <Button size="small" type="link" style={{ padding: 0, fontSize: 11 }}>Restore</Button>
+                                    </Popconfirm>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </Card>
+                          )
+                        })()}
+
+                        <div style={{ marginBottom: 8 }}>
+                          <Space split={<Divider type="vertical" />}>
+                            <Text>Fetched: <Text strong>{job.total_fetched || 0}</Text></Text>
+                            <Text>Relevant: <Text strong>{job.total_relevant}</Text></Text>
+                          </Space>
+                        </div>
+
+                        {renderReviewTable(job)}
+                      </>
+                    )}
+
+                    {/* === SCRAPE view === */}
+                    {view === 'scrape' && (
+                      <>
+                        {/* Pipeline tally snapshot */}
+                        {job.total_discovered > 0 && (() => {
+                          const t = pipelineTally[job.id]
+                          return (
+                          <Card size="small" style={{ marginBottom: 12, background: '#f6f8fa' }}
+                            title={<Text style={{ fontSize: 13 }}>Pipeline Tally</Text>}
+                            extra={
+                              <Button size="small" icon={<ReloadOutlined />}
+                                loading={!!tallyLoading[job.id]}
+                                onClick={() => loadPipelineTally(job.id)}>
+                                {t ? 'Refresh Snapshot' : 'Calculate Snapshot'}
+                              </Button>
+                            }
+                          >
+                            {t ? (
+                              <div style={{ fontSize: 13 }}>
+                                <div style={{ display: 'flex', gap: 24, flexWrap: 'wrap', marginBottom: 6 }}>
+                                  <span><Text type="secondary">Discovered: </Text><Text strong>{t.total_discovered}</Text>
+                                    {t.not_yet_fetched > 0 && <Text type="warning" style={{ fontSize: 12 }}> ({t.not_yet_fetched} not yet fetched)</Text>}
+                                  </span>
+                                </div>
+                                <div style={{ paddingLeft: 16, borderLeft: '2px solid #d9d9d9', marginBottom: 6 }}>
+                                  <div style={{ marginBottom: 4 }}>
+                                    <Text type="secondary">Fetched: </Text><Text strong>{t.total_fetched}</Text>
+                                    <Text type="secondary" style={{ fontSize: 12 }}> — </Text>
+                                    <Tag color="green" size="small">{t.fetched_complete} complete</Tag>
+                                    <Tag color="orange" size="small">{t.fetched_incomplete} incomplete</Tag>
+                                  </div>
+                                  {t.total_filtered > 0 && (
+                                    <div style={{ paddingLeft: 16, borderLeft: '2px solid #e8e8e8' }}>
+                                      <div style={{ marginBottom: 4 }}>
+                                        <Text type="secondary">Filtered: </Text>
+                                        <Tag color="green" size="small">{t.filtered_in} in</Tag>
+                                        <Tag color="red" size="small">{t.filtered_out} out</Tag>
+                                      </div>
+                                      <div style={{ paddingLeft: 16, borderLeft: '2px solid #f0f0f0' }}>
+                                        <Text type="secondary" style={{ fontSize: 12 }}>Of {t.filtered_in} kept: </Text>
+                                        <Tag size="small" color="green">{t.kept_complete} complete</Tag>
+                                        <Tag size="small" color="orange">{t.kept_incomplete} need scrape</Tag>
+                                        {t.kept_scraped > 0 && <Tag size="small" color="purple">{t.kept_scraped} scraped</Tag>}
+                                      </div>
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            ) : (
+                              <Text type="secondary" style={{ fontSize: 12 }}>Click "Calculate Snapshot" to see a detailed breakdown of the pipeline state.</Text>
+                            )}
+                          </Card>
+                          )
+                        })()}
+
+                        <div style={{ marginBottom: 8 }}>
+                          <Space split={<Divider type="vertical" />}>
+                            <Text>Relevant: <Text strong>{job.total_relevant}</Text></Text>
+                            <Text>Scraped: <Text strong>{job.total_scraped}</Text></Text>
+                          </Space>
+                        </div>
+                      </>
+                    )}
+
+                    {/* === COMBINE view === */}
+                    {view === 'combine' && (
+                      <div style={{ marginBottom: 8 }}>
+                        <Space split={<Divider type="vertical" />}>
+                          <Text>Relevant: <Text strong>{job.total_relevant}</Text></Text>
+                          <Text>Scraped: <Text strong>{job.total_scraped}</Text></Text>
+                        </Space>
+                      </div>
+                    )}
+                  </>
+                )
+              })()}
 
               {renderActions(job)}
 
@@ -1784,6 +2330,122 @@ const ANALYSIS_TYPES = [
   { value: 'topic_tagging', label: 'Topic Tagging', description: 'Assign topic tags to each thread' },
   { value: 'custom', label: 'Custom', description: 'Freeform analysis with custom prompt' },
 ]
+
+// Output structure hints shown in the Edit Prompt modal
+const OUTPUT_STRUCTURE_HINTS = {
+  identification: `{
+  "identification": {
+    "items": [
+      {
+        "source_type": "thread",  // "thread" | "poster" | "comment"
+        "comment_id": "",
+        "author": "",
+        "entities": [{"name": "Wells Fargo", "role": "subject", "confidence": 0.95}],
+        "topics": ["mobile banking", "fees"],
+        "entity_topics": {"Wells Fargo": ["mobile banking"], "Chase": ["fees"]}
+      }
+    ]
+  }
+}`,
+  sentiment: `{
+  "sentiment": {
+    "items": [
+      {
+        "source_type": "thread",  // "thread" | "poster" | "comment"
+        "comment_id": "",
+        "author": "user123",
+        "label": "negative",     // positive | negative | neutral | mixed
+        "score": -0.7,           // -1.0 to +1.0
+        "emotions": ["frustration"],
+        "tags": ["complaint"],
+        "summary": "User frustrated with account fees"
+      }
+    ]
+  }
+}`,
+  entity_sentiment: `{
+  "entity_sentiment": {
+    "items": [
+      {
+        "source_type": "poster",  // "thread" | "poster" | "comment"
+        "comment_id": "",
+        "author": "user123",
+        "entity": "Wells Fargo",
+        "sentiment": "negative",
+        "score": -0.8,
+        "context": "Complained about hidden fees",
+        "tags": ["complaint", "fees"]
+      }
+    ]
+  }
+}`,
+  pairwise_comparison: `{
+  "pairwise_comparison": {
+    "comparisons": [
+      {
+        "source_type": "poster",  // "thread" | "poster" | "comment"
+        "comment_id": "",
+        "author": "user123",
+        "entity_a": "Wells Fargo",
+        "entity_b": "Chase",
+        "dimension": "customer service",
+        "winner": "Chase",
+        "evidence": "User says Chase resolved issue faster",
+        "score_delta": 0.5
+      }
+    ]
+  }
+}`,
+  dimension: `{
+  "dimension": {
+    "dimensions": [
+      {
+        "source_type": "thread",  // "thread" | "poster" | "comment"
+        "comment_id": "",
+        "author": "",
+        "name": "Onboarding",
+        "question": "Can Bank get customers through the door?",
+        "evidence": "User described switching from WF to Chase",
+        "entity_scores": {"Wells Fargo": -1, "Chase": 0.5},
+        "tags": ["pain_point"]
+      },
+      {
+        "source_type": "comment",
+        "comment_id": "abc123",
+        "author": "commenter1",
+        "name": "Servicing",
+        "question": "Can Bank keep their customers happy?",
+        "evidence": "Commenter praised Huntington support",
+        "entity_scores": {"Huntington": 1},
+        "tags": ["strength"]
+      }
+    ]
+  }
+}`,
+  topic_tagging: `{
+  "topic_tagging": {
+    "items": [
+      {
+        "source_type": "thread",  // "thread" | "poster"
+        "author": "",
+        "entity": "Wells Fargo",
+        "tag": "mobile banking",
+        "confidence": 0.9,
+        "evidence": "Thread discusses WF mobile app issues"
+      }
+    ],
+    "flagged_comments": [
+      {
+        "comment_id": "abc123",
+        "author": "commenter1",
+        "reason": "Provides detailed competitor comparison",
+        "topics": ["mobile banking"],
+        "entity": "Chase"
+      }
+    ]
+  }
+}`,
+}
 
 const MODEL_OPTIONS = [
   { value: 'gpt-5-mini', label: 'GPT-5-mini (default)' },
@@ -2425,6 +3087,7 @@ function AnalysisTab({ selectedProject, projects, loadProjects }) {
   const [usePreview, setUsePreview] = useState(false)
   const [tagFilter, setTagFilter] = useState([])  // selected TagDefinition IDs
   const [availableTags, setAvailableTags] = useState([])  // [{id, name, total_matched}]
+  const [sampleSize, setSampleSize] = useState(0)  // 0 = all threads
 
   const project = projects?.find(p => p.id === selectedProject)
 
@@ -2904,7 +3567,7 @@ function AnalysisTab({ selectedProject, projects, loadProjects }) {
     const ids = (pipelineConfig.prefilters || []).map(p => p.id)
     let idx = 1
     while (ids.includes(`filter_${idx}`)) idx++
-    const newPf = { id: `filter_${idx}`, name: `Filter ${idx}`, prompt: '', model: 'gpt-4.1-nano', threshold: 0.5 }
+    const newPf = { id: `filter_${idx}`, name: `Filter ${idx}`, tag_ids: [], match_mode: 'any', threshold: 0.5 }
     updatePipelineConfig({ prefilters: [...(pipelineConfig.prefilters || []), newPf] })
   }
   const updatePrefilter = (pfId, updates) => {
@@ -2913,26 +3576,27 @@ function AnalysisTab({ selectedProject, projects, loadProjects }) {
     })
   }
   const removePrefilter = (pfId) => {
-    // Also clear any refs from analysis specs
     updatePipelineConfig({
       prefilters: (pipelineConfig.prefilters || []).filter(p => p.id !== pfId),
-      analyses: pipelineConfig.analyses.map(a => a.prefilter === pfId ? { ...a, prefilter: '' } : a),
     })
   }
 
   // Run modular pipeline
-  const handleRunPipeline = async () => {
+  const handleRunPipeline = async (overrides = {}) => {
     if (!selectedProject) { message.warning('Select a project first'); return }
     const enabledAnalyses = pipelineConfig.analyses.filter(a => a.enabled)
     if (enabledAnalyses.length === 0) { message.warning('Enable at least one analysis type'); return }
     if (pipelineDirty) await savePipelineConfig()
     setPipelineRunning(true); setShowPipelineLogs(true); setPipelineLogs([])
+    pipelineDoneHandled.current = false
     try {
       const res = await api.post('/jobs/run-pipeline', {
         project_id: selectedProject,
         run_name: pipelineRunName || '',
         use_preview: usePreview,
         tag_filter: tagFilter,
+        sample_size: overrides.sample_size ?? sampleSize,
+        continue_run_id: overrides.continue_run_id ?? 0,
       })
       message.success(`Pipeline started: ${res.data.run_name}`)
       setPipelineRunName('')
@@ -2943,7 +3607,7 @@ function AnalysisTab({ selectedProject, projects, loadProjects }) {
   }
 
   // Run both modular + classic as a single combined run
-  const handleRunBoth = async () => {
+  const handleRunBoth = async (overrides = {}) => {
     if (!selectedProject) { message.warning('Select a project first'); return }
     const hasModular = pipelineConfig.analyses.filter(a => a.enabled).length > 0
     const hasClassic = steps.length > 0
@@ -2954,6 +3618,7 @@ function AnalysisTab({ selectedProject, projects, loadProjects }) {
     }
     const combinedName = pipelineRunName || runName || ''
     setPipelineRunning(hasModular); setShowPipelineLogs(hasModular); setPipelineLogs([])
+    if (hasModular) pipelineDoneHandled.current = false
     setRunning(hasClassic); setShowLogs(hasClassic); setLogLines([])
     try {
       const res = await api.post('/jobs/run-combined', {
@@ -2963,6 +3628,8 @@ function AnalysisTab({ selectedProject, projects, loadProjects }) {
         use_llm_topics: false,
         use_preview: usePreview,
         tag_filter: tagFilter,
+        sample_size: overrides.sample_size ?? sampleSize,
+        continue_run_id: overrides.continue_run_id ?? 0,
       })
       message.success(`Combined analysis started: ${res.data.run_name}`)
       setPipelineRunName(''); setRunName('')
@@ -2973,6 +3640,7 @@ function AnalysisTab({ selectedProject, projects, loadProjects }) {
   }
 
   // Poll pipeline status + logs
+  const pipelineDoneHandled = useRef(false)
   const fetchPipelineStatus = async () => {
     if (!selectedProject) return
     try {
@@ -2980,8 +3648,12 @@ function AnalysisTab({ selectedProject, projects, loadProjects }) {
       setPipelineStatus(res.data)
       if (res.data.state === 'done' || res.data.state === 'failed') {
         setPipelineRunning(false)
-        loadRuns()
-        if (res.data.run_id) loadPipelineResults(res.data.run_id)
+        if (!pipelineDoneHandled.current) {
+          pipelineDoneHandled.current = true
+          loadRuns()
+          refreshHeaderRuns?.()
+          if (res.data.state === 'done' && res.data.run_id) loadPipelineResults(res.data.run_id)
+        }
       }
     } catch { /* ignore */ }
   }
@@ -3112,21 +3784,6 @@ function AnalysisTab({ selectedProject, projects, loadProjects }) {
                       >Prompt</Button>
                     </Tooltip>
                   )}
-                  {enabled && (pipelineConfig.prefilters || []).length > 0 && (
-                    <Select size="small" style={{ width: 140 }} allowClear
-                      placeholder="Prefilter"
-                      value={spec?.prefilter || undefined}
-                      onChange={v => {
-                        const analyses = pipelineConfig.analyses.map(a =>
-                          a.id === at.value ? { ...a, prefilter: v || '' } : a
-                        )
-                        updatePipelineConfig({ analyses })
-                      }}
-                      options={(pipelineConfig.prefilters || []).map(pf => ({
-                        value: pf.id, label: pf.name || pf.id,
-                      }))}
-                    />
-                  )}
                 </div>
               </div>
             )
@@ -3187,13 +3844,13 @@ function AnalysisTab({ selectedProject, projects, loadProjects }) {
         </div>
         {(pipelineConfig.prefilters || []).length === 0 ? (
           <Paragraph type="secondary" style={{ fontSize: 11, marginBottom: 8 }}>
-            No prefilters configured. Add prefilters to tag threads cheaply before expensive analysis.
-            Assign a prefilter to an analysis type to skip threads that don't match.
+            No prefilters configured. Add prefilters to select threads by tag results before analysis.
+            Only threads passing all prefilters will be sent to the LLM.
           </Paragraph>
         ) : (
           <Paragraph type="secondary" style={{ fontSize: 11, marginBottom: 8 }}>
-            Prefilters run a cheap LLM pass to tag threads before analysis. Assign prefilters to analysis types above
-            to only send matching threads to expensive models.
+            Prefilters select threads by existing tag results. Only threads passing all prefilters
+            will be analyzed. Applies globally to all analysis types.
           </Paragraph>
         )}
         {(pipelineConfig.prefilters || []).map(pf => (
@@ -3205,33 +3862,40 @@ function AnalysisTab({ selectedProject, projects, loadProjects }) {
             <Space direction="vertical" size={8} style={{ width: '100%' }}>
               <div>
                 <Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>
-                  Prompt — describe what this filter should match:
+                  Select tags — threads must match to pass this filter:
                 </Text>
-                <Input.TextArea size="small" rows={2} style={{ width: '100%', fontFamily: 'Consolas, monospace', fontSize: 12 }}
-                  placeholder="e.g. Does this thread discuss or compare banking products, credit cards, or financial services? Only pass threads with substantive discussion."
-                  value={pf.prompt}
-                  onChange={e => updatePrefilter(pf.id, { prompt: e.target.value })}
+                <Select size="small" mode="multiple" style={{ width: '100%' }}
+                  placeholder="Select one or more tags"
+                  value={pf.tag_ids || []}
+                  onChange={v => updatePrefilter(pf.id, { tag_ids: v })}
+                  options={availableTags.map(t => ({
+                    value: t.id,
+                    label: `${t.name} (${t.total_matched} matched)`,
+                  }))}
                 />
               </div>
               <Space size={12}>
                 <span>
-                  <Text type="secondary" style={{ fontSize: 12 }}>Model: </Text>
-                  <Select size="small" style={{ width: 150 }} value={pf.model}
-                    onChange={v => updatePrefilter(pf.id, { model: v })}
-                    options={MODEL_OPTIONS}
+                  <Text type="secondary" style={{ fontSize: 12 }}>Match mode: </Text>
+                  <Select size="small" style={{ width: 180 }} value={pf.match_mode || 'any'}
+                    onChange={v => updatePrefilter(pf.id, { match_mode: v })}
+                    options={[
+                      { value: 'any', label: 'Any tag (OR)' },
+                      { value: 'all', label: 'All tags (AND)' },
+                    ]}
                   />
                 </span>
                 <span>
-                  <Text type="secondary" style={{ fontSize: 12 }}>Threshold: </Text>
-                  <InputNumber size="small" min={0} max={1} step={0.1} style={{ width: 80 }}
-                    value={pf.threshold} onChange={v => updatePrefilter(pf.id, { threshold: v ?? 0.5 })}
+                  <Text type="secondary" style={{ fontSize: 12 }}>Score threshold: </Text>
+                  <InputNumber size="small" min={0} max={1} step={0.1}
+                    style={{ width: 80 }}
+                    value={pf.threshold ?? 0.5}
+                    onChange={v => updatePrefilter(pf.id, { threshold: v ?? 0.5 })}
                   />
+                  <Text type="secondary" style={{ fontSize: 11, marginLeft: 4 }}>
+                    (threads with tag score ≥ this pass)
+                  </Text>
                 </span>
-                <Text type="secondary" style={{ fontSize: 11 }}>
-                  Used by: {pipelineConfig.analyses.filter(a => a.prefilter === pf.id && a.enabled).map(a =>
-                    ANALYSIS_TYPES.find(t => t.value === a.type)?.label || a.id
-                  ).join(', ') || 'none'}
-                </Text>
               </Space>
             </Space>
           </Card>
@@ -3323,6 +3987,18 @@ function AnalysisTab({ selectedProject, projects, loadProjects }) {
         />
         {promptModal.specId && defaultPrompts[promptModal.specId] && promptText.trim() !== defaultPrompts[promptModal.specId]?.trim() && (
           <Tag color="orange" style={{ marginTop: 8 }}>Modified from default</Tag>
+        )}
+        {promptModal.specId && OUTPUT_STRUCTURE_HINTS[promptModal.specId] && (
+          <Collapse size="small" style={{ marginTop: 12 }} items={[{
+            key: 'hint',
+            label: <Text type="secondary" style={{ fontSize: 12 }}>Expected output JSON structure</Text>,
+            children: (
+              <pre style={{ fontSize: 11, fontFamily: 'Consolas, monospace', margin: 0,
+                background: '#f5f5f5', padding: 8, borderRadius: 4, overflow: 'auto', maxHeight: 300 }}>
+                {OUTPUT_STRUCTURE_HINTS[promptModal.specId]}
+              </pre>
+            ),
+          }]} />
         )}
       </Modal>
 
@@ -3441,17 +4117,22 @@ function AnalysisTab({ selectedProject, projects, loadProjects }) {
                 <span style={{ fontSize: 12 }}>Use preview data</span>
               </Checkbox>
             </Tooltip>
+            <Tooltip title="0 = analyze all threads. Set a number to run on a random sample first.">
+              <InputNumber size="small" min={0} step={100} style={{ width: 150 }}
+                addonBefore="Sample" placeholder="0 = all"
+                value={sampleSize || undefined} onChange={v => setSampleSize(v || 0)} />
+            </Tooltip>
           </Space>
           <Space>
             <Button type="primary" size="large" icon={<RocketOutlined />}
-              onClick={handleRunBoth} loading={pipelineRunning || running}
+              onClick={() => handleRunBoth()} loading={pipelineRunning || running}
               disabled={!selectedProject || (pipelineConfig.analyses.filter(a => a.enabled).length === 0 && steps.length === 0)}>
-              {pipelineRunning || running ? 'Running...' : 'Run All Analysis'}
+              {pipelineRunning || running ? 'Running...' : (sampleSize > 0 ? `Run Sample (${sampleSize})` : 'Run All Analysis')}
             </Button>
             <Dropdown menu={{ items: [
               { key: 'modular', label: 'Run Modular Pipeline Only', icon: <RocketOutlined />,
                 disabled: !selectedProject || pipelineConfig.analyses.filter(a => a.enabled).length === 0,
-                onClick: handleRunPipeline },
+                onClick: () => handleRunPipeline() },
               { key: 'classic', label: 'Run Classic Analysis Only', icon: <ThunderboltOutlined />,
                 disabled: !selectedProject || steps.length === 0,
                 onClick: handleRun },
@@ -3525,13 +4206,23 @@ function AnalysisTab({ selectedProject, projects, loadProjects }) {
                 render: v => v ? new Date(v).toLocaleString() : '—' },
               { title: 'Completed', dataIndex: 'completed_at', width: 160,
                 render: v => v ? new Date(v).toLocaleString() : '—' },
-              { title: '', width: 100, align: 'right',
+              { title: '', width: 220, align: 'right',
                 render: (_, r) => (
-                  <Space size={4}>
+                  <Space size={4} wrap>
                     {r.status === 'done' && (r.steps || []).includes('pipeline') && (
                       <Button size="small" icon={<EyeOutlined />} onClick={() => loadPipelineResults(r.id)}>
                         Results
                       </Button>
+                    )}
+                    {r.status === 'done' && (r.steps || []).includes('pipeline') && (
+                      <Dropdown menu={{ items: [
+                        { key: 'sample', label: `Sample more (${sampleSize || 500})`, icon: <PlayCircleOutlined />,
+                          onClick: () => handleRunBoth({ continue_run_id: r.id, sample_size: sampleSize || 500 }) },
+                        { key: 'remaining', label: 'Run remaining', icon: <PlayCircleOutlined />,
+                          onClick: () => handleRunBoth({ continue_run_id: r.id, sample_size: 0 }) },
+                      ]}} trigger={['click']}>
+                        <Button size="small" icon={<PlayCircleOutlined />}>Continue ▾</Button>
+                      </Dropdown>
                     )}
                     {r.name !== 'Legacy (pre-run)' ? (
                       <Popconfirm title="Delete this run and all its results?" onConfirm={() => deleteRun(r.id)} okButtonProps={{ danger: true }}>
@@ -3574,6 +4265,8 @@ function TagsTab({ selectedProject }) {
   const [results, setResults] = useState({ items: [], total: 0 })
   const [resultsPage, setResultsPage] = useState(1)
   const [resultsFilter, setResultsFilter] = useState('all')
+  const [scoreDist, setScoreDist] = useState(null) // { buckets, total, samples }
+  const [promptPreview, setPromptPreview] = useState(null) // string or null
   const progressPoll = useRef(null)
 
   const loadTags = useCallback(async () => {
@@ -3632,10 +4325,10 @@ function TagsTab({ selectedProject }) {
     }
   }
 
-  const handleRun = async (tagId) => {
+  const handleRun = async (tagId, mode = 'full') => {
     try {
-      await api.post(`/tags/${selectedProject}/${tagId}/run`)
-      message.info('Tagging started...')
+      await api.post(`/tags/${selectedProject}/${tagId}/run`, null, { params: { mode } })
+      message.info(`Tagging started (${mode})...`)
       // Start polling progress
       if (progressPoll.current) clearInterval(progressPoll.current)
       progressPoll.current = setInterval(async () => {
@@ -3658,6 +4351,40 @@ function TagsTab({ selectedProject }) {
     }
   }
 
+  const handleRunDetached = async (tagId, mode = 'full') => {
+    try {
+      await api.post(`/tags/${selectedProject}/${tagId}/run-detached`, null, { params: { mode } })
+      message.success(`Detached tagging launched (${mode})`)
+    } catch (err) {
+      message.error(err.response?.data?.detail || 'Failed to launch detached tagging')
+    }
+  }
+
+  const handleTransferToCombined = async (tagId) => {
+    try {
+      const res = await api.post(`/tags/${selectedProject}/${tagId}/transfer-to-combined`)
+      message.info(`Transfer started: ${res.data.detail || 'processing...'}`)
+      // Start polling progress
+      if (progressPoll.current) clearInterval(progressPoll.current)
+      progressPoll.current = setInterval(async () => {
+        try {
+          const r = await api.get(`/tags/${selectedProject}/${tagId}/progress`)
+          const p = r.data
+          setTags(prev => prev.map(t => t.id === tagId ? { ...t, _progress: p } : t))
+          if (p.state === 'done' || p.state === 'failed') {
+            clearInterval(progressPoll.current)
+            progressPoll.current = null
+            if (p.state === 'done') message.success(`Transfer complete: ${p.matched} matched of ${p.total}`)
+            else message.error('Transfer failed')
+            loadTags()
+          }
+        } catch { /* ignore */ }
+      }, 1500)
+    } catch (err) {
+      message.error(err.response?.data?.detail || 'Failed to start transfer')
+    }
+  }
+
   const loadResults = async (tagId, tagName, page = 1, filter = 'all') => {
     try {
       const res = await api.get(`/tags/${selectedProject}/${tagId}/results`, {
@@ -3667,8 +4394,23 @@ function TagsTab({ selectedProject }) {
       setResultsPage(page)
       setResultsFilter(filter)
       setResultsModal({ tag_id: tagId, name: tagName })
+      // Also load score distribution
+      try {
+        const distRes = await api.get(`/tags/${selectedProject}/${tagId}/score-distribution`)
+        setScoreDist(distRes.data)
+      } catch { setScoreDist(null) }
     } catch (err) {
       message.error('Failed to load results')
+    }
+  }
+
+  const previewPrompt = async () => {
+    const userPrompt = form.getFieldValue('config') || ''
+    try {
+      const res = await api.post(`/tags/${selectedProject}/preview-prompt`, { prompt: userPrompt })
+      setPromptPreview(res.data.system_prompt)
+    } catch {
+      message.error('Failed to preview prompt')
     }
   }
 
@@ -3679,10 +4421,16 @@ function TagsTab({ selectedProject }) {
       <Card size="small" style={{ marginBottom: 16 }}
         title="Thread Tags"
         extra={
-          <Button type="primary" size="small" icon={<PlusOutlined />}
-            onClick={() => { setCreating(true); form.resetFields() }}>
-            New Tag
-          </Button>
+          <Space size={8}>
+            <Button size="small" icon={<ReloadOutlined />} onClick={loadTags}
+              loading={loading}>
+              Refresh
+            </Button>
+            <Button type="primary" size="small" icon={<PlusOutlined />}
+              onClick={() => { setCreating(true); form.resetFields() }}>
+              New Tag
+            </Button>
+          </Space>
         }
       >
         <Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 12 }}>
@@ -3698,6 +4446,8 @@ function TagsTab({ selectedProject }) {
                 render: v => <Text strong>{v}</Text> },
               { title: 'Method', dataIndex: 'method', width: 90,
                 render: v => <Tag color={v === 'llm' ? 'blue' : 'green'}>{v.toUpperCase()}</Tag> },
+              { title: 'Source', dataIndex: 'data_source', width: 90,
+                render: v => <Tag color={(v || 'combined') === 'fetched' ? 'orange' : 'default'}>{(v || 'combined').charAt(0).toUpperCase() + (v || 'combined').slice(1)}</Tag> },
               { title: 'Model', dataIndex: 'model', width: 130,
                 render: (v, r) => r.method === 'llm' ? <Text style={{ fontSize: 11 }}>{v}</Text> : '—' },
               { title: 'Tagged', dataIndex: 'total_tagged', width: 80, align: 'center' },
@@ -3716,17 +4466,54 @@ function TagsTab({ selectedProject }) {
                 if (p.state === 'failed') return <Tag color="red">Failed</Tag>
                 return null
               }},
-              { title: '', width: 200, align: 'right', render: (_, r) => (
+              { title: '', width: 310, align: 'right', render: (_, r) => (
                 <Space size={4}>
-                  <Button size="small" onClick={() => handleRun(r.id)} icon={<PlayCircleOutlined />}
-                    loading={r._progress?.state === 'running'}>
-                    {r.total_tagged > 0 ? 'Re-run' : 'Run'}
-                  </Button>
+                  {r.total_tagged > 0 ? (
+                    <Dropdown menu={{ items: [
+                      { key: 'full', label: 'Re-run (full)', icon: <PlayCircleOutlined />, onClick: () => handleRun(r.id, 'full') },
+                      { key: 'continue', label: 'Continue (skip tagged)', icon: <PlayCircleOutlined />, onClick: () => handleRun(r.id, 'continue') },
+                    ]}} trigger={['click']}>
+                      <Button size="small" icon={<PlayCircleOutlined />}
+                        loading={r._progress?.state === 'running'}>
+                        Run ▾
+                      </Button>
+                    </Dropdown>
+                  ) : (
+                    <Button size="small" onClick={() => handleRun(r.id)} icon={<PlayCircleOutlined />}
+                      loading={r._progress?.state === 'running'}>
+                      Run
+                    </Button>
+                  )}
+                  {r.total_tagged > 0 ? (
+                    <Dropdown menu={{ items: [
+                      { key: 'full', label: 'Detached (full)', icon: <RocketOutlined />, onClick: () => handleRunDetached(r.id, 'full') },
+                      { key: 'continue', label: 'Detached (continue)', icon: <RocketOutlined />, onClick: () => handleRunDetached(r.id, 'continue') },
+                    ]}} trigger={['click']}>
+                      <Tooltip title="Run in detached console window">
+                        <Button size="small" icon={<RocketOutlined />}>▾</Button>
+                      </Tooltip>
+                    </Dropdown>
+                  ) : (
+                    <Tooltip title="Run in detached console window">
+                      <Button size="small" onClick={() => handleRunDetached(r.id)} icon={<RocketOutlined />} />
+                    </Tooltip>
+                  )}
                   {r.total_tagged > 0 && (
                     <Button size="small" icon={<EyeOutlined />}
                       onClick={() => loadResults(r.id, r.name)}>
                       Results
                     </Button>
+                  )}
+                  {(r.data_source || 'combined') === 'fetched' && r.total_tagged > 0 && (
+                    <Popconfirm
+                      title="Transfer tag results to Combined?"
+                      description="Reuses results for fully-fetched threads; re-runs LLM for threads with new content."
+                      onConfirm={() => handleTransferToCombined(r.id)}
+                    >
+                      <Tooltip title="Transfer fetched tag results to combined (DB) threads">
+                        <Button size="small" icon={<ExportOutlined />} />
+                      </Tooltip>
+                    </Popconfirm>
                   )}
                   <Button size="small" icon={<EditOutlined />}
                     onClick={() => setEditTag(r)} />
@@ -3754,12 +4541,19 @@ function TagsTab({ selectedProject }) {
         }
       >
         <Form form={form} layout="vertical"
-          initialValues={editTag || { method: 'llm', model: 'gpt-4.1-nano' }}
+          initialValues={editTag || { method: 'llm', model: 'gpt-4.1-nano', data_source: 'combined' }}
           onFinish={editTag ? handleUpdate : handleCreate}
           key={editTag?.id || 'new'}
         >
           <Form.Item name="name" label="Tag Name" rules={[{ required: true }]}>
             <Input placeholder="e.g. mentions_wells_fargo, mobile_banking, competitor_comparison" />
+          </Form.Item>
+          <Form.Item name="data_source" label="Data Source"
+            tooltip="Combined = imported RawPost rows (after combine phase). Fetched = staging fetched.jsonl files (available earlier in pipeline).">
+            <Select options={[
+              { value: 'combined', label: 'Combined (DB)' },
+              { value: 'fetched', label: 'Fetched (staging JSONL)' },
+            ]} />
           </Form.Item>
           <Form.Item name="method" label="Method">
             <Select options={[
@@ -3780,6 +4574,10 @@ function TagsTab({ selectedProject }) {
                 <Form.Item name="model" label="Model">
                   <Select options={MODEL_OPTIONS} />
                 </Form.Item>
+                <Button size="small" icon={<EyeOutlined />} onClick={previewPrompt}
+                  style={{ marginBottom: 12 }}>
+                  Preview Full Prompt
+                </Button>
               </>
             ) : (
               <Form.Item name="config" label="Keywords"
@@ -3793,26 +4591,143 @@ function TagsTab({ selectedProject }) {
         </Form>
       </Drawer>
 
+      {/* Prompt Preview modal */}
+      <Modal
+        open={promptPreview !== null}
+        onCancel={() => setPromptPreview(null)}
+        footer={null}
+        width={700}
+        title={<Text strong>Full System Prompt (sent to LLM)</Text>}
+        destroyOnClose
+      >
+        <pre style={{
+          background: '#f5f5f5', padding: 16, borderRadius: 6,
+          whiteSpace: 'pre-wrap', wordBreak: 'break-word',
+          fontFamily: 'Consolas, monospace', fontSize: 12,
+          maxHeight: '70vh', overflow: 'auto',
+          border: '1px solid #d9d9d9',
+        }}>
+          {promptPreview}
+        </pre>
+        <Paragraph type="secondary" style={{ fontSize: 11, marginTop: 8 }}>
+          Your prompt is shown at the top. The system instructions below it are added automatically.
+          Adjust your prompt in the edit form to change the combined result.
+        </Paragraph>
+      </Modal>
+
       {/* Results modal */}
       <Modal
         open={!!resultsModal}
-        onCancel={() => setResultsModal(null)}
+        onCancel={() => { setResultsModal(null); setScoreDist(null) }}
         footer={null}
         width="80vw"
         style={{ top: 20 }}
         title={<Text strong>Tag Results: {resultsModal?.name}</Text>}
         destroyOnClose
       >
+        {/* Score Distribution */}
+        {scoreDist && scoreDist.buckets && scoreDist.buckets.length > 0 && (
+          <div style={{ marginBottom: 16, padding: '12px 16px', background: '#fafafa', borderRadius: 6, border: '1px solid #f0f0f0' }}>
+            <Text strong style={{ fontSize: 13, display: 'block', marginBottom: 8 }}>
+              Score Distribution ({scoreDist.total} threads)
+            </Text>
+            <div style={{ display: 'flex', alignItems: 'flex-end', gap: 2, height: 80 }}>
+              {scoreDist.buckets.map((b, i) => {
+                const maxCount = Math.max(...scoreDist.buckets.map(x => x.count), 1)
+                const height = Math.max(2, (b.count / maxCount) * 70)
+                const isGreen = b.min >= 0.5
+                return (
+                  <Tooltip key={i} title={`Score ${b.min.toFixed(1)}: ${b.count} threads`}>
+                    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', flex: 1 }}>
+                      <Text style={{ fontSize: 9, color: '#999' }}>{b.count > 0 ? b.count : ''}</Text>
+                      <div style={{
+                        width: '100%', height, maxWidth: 40,
+                        background: isGreen ? '#52c41a' : '#ff4d4f',
+                        borderRadius: '2px 2px 0 0',
+                        opacity: b.count > 0 ? 0.8 : 0.2,
+                      }} />
+                      <Text style={{ fontSize: 9, color: '#999' }}>{b.min.toFixed(1)}</Text>
+                    </div>
+                  </Tooltip>
+                )
+              })}
+            </div>
+            {scoreDist.samples && scoreDist.samples.length > 0 && (
+              <details style={{ marginTop: 8 }}>
+                <summary style={{ cursor: 'pointer', fontSize: 12, color: '#666' }}>
+                  Sample posts at different score levels
+                </summary>
+                <div style={{ marginTop: 4, maxHeight: 200, overflow: 'auto' }}>
+                  {scoreDist.samples.map((s, i) => (
+                    <div key={i} style={{ fontSize: 11, padding: '2px 0', borderBottom: '1px solid #f5f5f5' }}>
+                      <Tag color={s.score >= 0.5 ? 'green' : 'red'} style={{ fontSize: 10 }}>{s.score.toFixed(1)}</Tag>
+                      {s.subreddit && <Text type="secondary" style={{ fontSize: 10 }}>r/{s.subreddit} · </Text>}
+                      <a href={s.source_url} target="_blank" rel="noopener noreferrer">{s.title || s.source_url}</a>
+                    </div>
+                  ))}
+                </div>
+              </details>
+            )}
+          </div>
+        )}
         <Space style={{ marginBottom: 12 }}>
           <Select size="small" value={resultsFilter} onChange={f => loadResults(resultsModal.tag_id, resultsModal.name, 1, f)}
             options={[
               { value: 'all', label: 'All threads' },
-              { value: 'matched', label: 'Matched only' },
-              { value: 'unmatched', label: 'Unmatched only' },
-            ]} style={{ width: 150 }} />
+              { value: 'matched', label: 'Yes (1.0)' },
+              { value: 'uncertain', label: 'Uncertain (0.5)' },
+              { value: 'unmatched', label: 'No (0.0)' },
+            ]} style={{ width: 160 }} />
           <Text type="secondary" style={{ fontSize: 12 }}>{results.total} threads</Text>
         </Space>
-        <Table dataSource={results.items} rowKey="raw_post_id" size="small"
+        {/* Bulk resolve uncertain bar */}
+        {(() => {
+          const uncertainBucket = scoreDist?.buckets?.find(b => b.score === 0.5)
+          const uncertainCount = uncertainBucket?.count || 0
+          if (uncertainCount === 0) return null
+          return (
+            <div style={{ marginBottom: 12, padding: '8px 12px', background: '#fff7e6', border: '1px solid #ffd591', borderRadius: 6, display: 'flex', alignItems: 'center', gap: 12 }}>
+              <Text style={{ fontSize: 13 }}><strong>{uncertainCount}</strong> uncertain items remaining</Text>
+              <Button size="small" type="primary"
+                onClick={async () => {
+                  await api.post(`/tags/${selectedProject}/${resultsModal.tag_id}/resolve-uncertain`, { score: 1 })
+                  message.success(`Resolved ${uncertainCount} uncertain → Yes`)
+                  loadResults(resultsModal.tag_id, resultsModal.name, resultsPage, resultsFilter)
+                }}>Treat all as Yes</Button>
+              <Button size="small" danger
+                onClick={async () => {
+                  await api.post(`/tags/${selectedProject}/${resultsModal.tag_id}/resolve-uncertain`, { score: 0 })
+                  message.success(`Resolved ${uncertainCount} uncertain → No`)
+                  loadResults(resultsModal.tag_id, resultsModal.name, resultsPage, resultsFilter)
+                }}>Treat all as No</Button>
+            </div>
+          )
+        })()}
+        {resultsFilter === 'uncertain' && results.items?.length > 0 && (
+          <Space size={4} style={{ marginBottom: 8 }}>
+            <Button size="small" type="primary"
+              onClick={async () => {
+                const ids = results.items.filter(r => !r.reviewed).map(r => r.id)
+                if (!ids.length) { message.info('All items on this page already reviewed'); return }
+                await api.post(`/tags/${selectedProject}/${resultsModal.tag_id}/review`, { ids, score: 1 })
+                message.success(`Marked ${ids.length} as Yes`)
+                loadResults(resultsModal.tag_id, resultsModal.name, resultsPage, resultsFilter)
+              }}>
+              Mark page Yes
+            </Button>
+            <Button size="small" danger
+              onClick={async () => {
+                const ids = results.items.filter(r => !r.reviewed).map(r => r.id)
+                if (!ids.length) { message.info('All items on this page already reviewed'); return }
+                await api.post(`/tags/${selectedProject}/${resultsModal.tag_id}/review`, { ids, score: 0 })
+                message.success(`Marked ${ids.length} as No`)
+                loadResults(resultsModal.tag_id, resultsModal.name, resultsPage, resultsFilter)
+              }}>
+              Mark page No
+            </Button>
+          </Space>
+        )}
+        <Table dataSource={results.items} rowKey="id" size="small"
           pagination={{
             current: resultsPage, pageSize: 50, total: results.total,
             onChange: p => loadResults(resultsModal.tag_id, resultsModal.name, p, resultsFilter),
@@ -3822,12 +4737,31 @@ function TagsTab({ selectedProject }) {
             { title: 'Thread', dataIndex: 'title', ellipsis: true,
               render: (v, r) => <a href={r.source_url} target="_blank" rel="noopener noreferrer">{v || r.source_url}</a> },
             { title: 'Subreddit', dataIndex: 'subreddit', width: 140 },
-            { title: 'Match', dataIndex: 'matched', width: 80, align: 'center',
-              render: v => v ? <Tag color="green">Yes</Tag> : <Tag>No</Tag> },
-            { title: 'Score', dataIndex: 'score', width: 70, align: 'center',
-              render: v => <Text style={{ fontSize: 12 }}>{v}</Text> },
-            { title: 'Reason', dataIndex: 'reason', ellipsis: true,
-              render: v => <Text type="secondary" style={{ fontSize: 11 }}>{v}</Text> },
+            { title: 'Score', dataIndex: 'score', width: 160, align: 'center',
+              render: (v, r) => {
+                if (v === 0.5 && !r.reviewed) {
+                  return (
+                    <Space size={4}>
+                      <Tag color="orange" style={{ margin: 0 }}>?</Tag>
+                      <Button size="small" type="primary" style={{ fontSize: 11, padding: '0 8px', height: 22 }}
+                        onClick={async () => {
+                          await api.post(`/tags/${selectedProject}/${resultsModal.tag_id}/review`, { ids: [r.id], score: 1 })
+                          loadResults(resultsModal.tag_id, resultsModal.name, resultsPage, resultsFilter)
+                        }}>Yes</Button>
+                      <Button size="small" danger style={{ fontSize: 11, padding: '0 8px', height: 22 }}
+                        onClick={async () => {
+                          await api.post(`/tags/${selectedProject}/${resultsModal.tag_id}/review`, { ids: [r.id], score: 0 })
+                          loadResults(resultsModal.tag_id, resultsModal.name, resultsPage, resultsFilter)
+                        }}>No</Button>
+                    </Space>
+                  )
+                }
+                const label = v >= 1.0 ? 'Yes' : v <= 0.0 ? 'No' : 'Uncertain'
+                return <Tag color={v >= 1.0 ? 'green' : v <= 0.0 ? 'red' : 'orange'}>{label}</Tag>
+              }
+            },
+            { title: 'Reviewed', dataIndex: 'reviewed', width: 80, align: 'center',
+              render: v => v ? <Tag color="blue">Human</Tag> : <Tag>LLM</Tag> },
           ]}
         />
       </Modal>
@@ -3838,7 +4772,7 @@ function TagsTab({ selectedProject }) {
 // =====================================================
 // Meta-Analysis Tab
 // =====================================================
-function MetaAnalysisConfigTab({ selectedProject }) {
+function MetaAnalysisConfigTab({ selectedProject, contextProjectId, contextRunId }) {
   const [runs, setRuns] = useState([])
   const [selectedRunId, setSelectedRunId] = useState(null)
   const [summaryLoading, setSummaryLoading] = useState(false)
@@ -3848,14 +4782,78 @@ function MetaAnalysisConfigTab({ selectedProject }) {
   const [dateLoading, setDateLoading] = useState(false)
   const [dateResult, setDateResult] = useState(null)
 
-  // Tag consolidation — 3-step flow
+  // Tag consolidation — 4-step flow
   const [freqLoading, setFreqLoading] = useState(false)
   const [freqResult, setFreqResult] = useState(null)
   const [consolidateLoading, setConsolidateLoading] = useState(false)
   const [consolidateResult, setConsolidateResult] = useState(null)
   const [targetCategories, setTargetCategories] = useState(15)
+  const [mapLoading, setMapLoading] = useState(false)
+  const [mapResult, setMapResult] = useState(null)
+  const mapPollRef = useRef(null)
   const [applyLoading, setApplyLoading] = useState(false)
   const [applyResult, setApplyResult] = useState(null)
+  const [kwLoading, setKwLoading] = useState(false)
+  const [kwResult, setKwResult] = useState(null)
+
+  // LLM model & workers for meta-analysis
+  const [metaModel, setMetaModel] = useState('gpt-5.4-mini')
+  const [metaWorkers, setMetaWorkers] = useState(6)
+  const [availableModels, setAvailableModels] = useState(['gpt-4.1', 'gpt-4.1-mini', 'gpt-4.1-nano', 'gpt-5-mini', 'gpt-5.4-mini', 'gpt-5.1'])
+
+  // Sentiment clustering
+  const [clusterLoading, setClusterLoading] = useState(false)
+  const [clusterResult, setClusterResult] = useState(null)
+  const [clusterMaxItems, setClusterMaxItems] = useState(400)
+
+  // Co-mention pair comparison
+  const [pairLoading, setPairLoading] = useState(false)
+  const [pairResult, setPairResult] = useState(null)
+  const [pairMaxContexts, setPairMaxContexts] = useState(400)
+
+  // Dimension cell meta-analysis
+  const [dimCellLoading, setDimCellLoading] = useState(false)
+  const [dimCellResult, setDimCellResult] = useState(null)
+
+  // Dimension cell tags meta-analysis
+  const [dimTagsLoading, setDimTagsLoading] = useState(false)
+  const [dimTagsResult, setDimTagsResult] = useState(null)
+
+  // Dimension name consolidation
+  const [dimConsolLoading, setDimConsolLoading] = useState(false)
+  const [dimConsolResult, setDimConsolResult] = useState(null)
+  const [dimConsolApplyLoading, setDimConsolApplyLoading] = useState(false)
+  const [dimCanonicalInput, setDimCanonicalInput] = useState('Onboarding, Servicing, Retention and Value')
+
+  // Thread content index
+  const [indexLoading, setIndexLoading] = useState(false)
+  const [indexStatus, setIndexStatus] = useState(null)
+
+  // Last-run timestamps
+  const [status, setStatus] = useState({})
+
+  // Meta-analysis prompt editing
+  const [metaPrompts, setMetaPrompts] = useState({})
+  const [metaPromptModal, setMetaPromptModal] = useState({ open: false, metaType: '', slotKey: '', label: '' })
+  const [metaPromptText, setMetaPromptText] = useState('')
+
+  // Batch run
+  const [batchSelected, setBatchSelected] = useState([])
+  const [batchRunning, setBatchRunning] = useState(false)
+  const [batchProgress, setBatchProgress] = useState(null)
+
+  const fetchStatus = useCallback((rid) => {
+    if (!rid) return
+    api.get('/jobs/meta-analysis/status', { params: { run_id: rid } })
+      .then(r => setStatus(r.data || {}))
+      .catch(() => setStatus({}))
+  }, [])
+
+  useEffect(() => {
+    api.get('/jobs/meta-analysis/available-models').then(r => {
+      if (r.data?.models?.length) setAvailableModels(r.data.models)
+    }).catch(() => {})
+  }, [])
 
   useEffect(() => {
     if (!selectedProject) return
@@ -3863,8 +4861,23 @@ function MetaAnalysisConfigTab({ selectedProject }) {
       .then(r => {
         const list = (Array.isArray(r.data) ? r.data : []).filter(x => x.status === 'done')
         setRuns(list)
-        if (list.length > 0 && !selectedRunId) setSelectedRunId(list[list.length - 1].id)
+        // If same project as dashboard, use the dashboard's selected run
+        if (selectedProject === contextProjectId && contextRunId && list.some(x => x.id === contextRunId)) {
+          setSelectedRunId(contextRunId)
+        } else if (list.length > 0) {
+          setSelectedRunId(list[list.length - 1].id)
+        }
       }).catch(() => setRuns([]))
+  }, [selectedProject, contextProjectId, contextRunId])
+
+  useEffect(() => { fetchStatus(selectedRunId) }, [selectedRunId, fetchStatus])
+
+  // Fetch thread index status when project changes
+  useEffect(() => {
+    if (!selectedProject) return
+    api.get('/jobs/meta-analysis/thread-index-status', { params: { project_id: selectedProject } })
+      .then(r => setIndexStatus(r.data))
+      .catch(() => setIndexStatus(null))
   }, [selectedProject])
 
   const runAction = async (url, setLoading, setResult) => {
@@ -3874,20 +4887,169 @@ function MetaAnalysisConfigTab({ selectedProject }) {
       const r = await api.post(url, { project_id: selectedProject, run_id: selectedRunId })
       setResult(r.data)
       message.success('Done')
+      fetchStatus(selectedRunId)
     } catch { message.error('Failed') }
     finally { setLoading(false) }
   }
 
+  // --- Meta prompt helpers ---
+  const loadMetaPrompts = useCallback(() => {
+    if (!selectedProject) return
+    api.get(`/jobs/meta-analysis/prompts/${selectedProject}`)
+      .then(r => setMetaPrompts(r.data || {}))
+      .catch(() => {})
+  }, [selectedProject])
+
+  useEffect(() => { loadMetaPrompts() }, [loadMetaPrompts])
+
+  const openMetaPromptModal = (metaType, slotKey, label) => {
+    const info = metaPrompts[metaType]?.prompts?.[slotKey]
+    setMetaPromptText(info?.override || info?.active || '')
+    setMetaPromptModal({ open: true, metaType, slotKey, label })
+  }
+
+  const saveMetaPrompt = async () => {
+    const { metaType, slotKey } = metaPromptModal
+    const defaultText = metaPrompts[metaType]?.prompts?.[slotKey]?.default || ''
+    const isDefault = metaPromptText.trim() === defaultText.trim()
+    // Build full overrides object
+    const current = {}
+    for (const [mt, info] of Object.entries(metaPrompts)) {
+      for (const [sk, pinfo] of Object.entries(info.prompts || {})) {
+        if (pinfo.override) {
+          if (!current[mt]) current[mt] = {}
+          current[mt][sk] = pinfo.override
+        }
+      }
+    }
+    if (isDefault) {
+      if (current[metaType]) delete current[metaType][slotKey]
+      if (current[metaType] && !Object.keys(current[metaType]).length) delete current[metaType]
+    } else {
+      if (!current[metaType]) current[metaType] = {}
+      current[metaType][slotKey] = metaPromptText
+    }
+    try {
+      await api.put(`/jobs/meta-analysis/prompts/${selectedProject}`, current)
+      message.success('Prompt saved')
+      loadMetaPrompts()
+    } catch { message.error('Failed to save prompt') }
+    setMetaPromptModal({ open: false, metaType: '', slotKey: '', label: '' })
+  }
+
+  const resetMetaPrompt = () => {
+    const { metaType, slotKey } = metaPromptModal
+    setMetaPromptText(metaPrompts[metaType]?.prompts?.[slotKey]?.default || '')
+  }
+
+  const isMetaPromptModified = (metaType, slotKey) => {
+    return !!metaPrompts[metaType]?.prompts?.[slotKey]?.override
+  }
+
+  const promptEditBtn = (metaType, slotKey, label) => (
+    <Tooltip title={`Edit prompt${isMetaPromptModified(metaType, slotKey) ? ' (customized)' : ''}`}>
+      <Button size="small" type="text"
+        icon={<EditOutlined style={isMetaPromptModified(metaType, slotKey) ? { color: '#fa8c16' } : {}} />}
+        onClick={() => openMetaPromptModal(metaType, slotKey, label)} />
+    </Tooltip>
+  )
+
+  // --- Batch run ---
+  const BATCH_ITEMS = [
+    { key: 'summarize', label: 'Cross-Thread Summarization', hasLLM: true },
+    { key: 'comparison', label: 'Comparison Context', hasLLM: true },
+    { key: 'keyword_cleanup', label: 'Keyword Cleanup', hasLLM: true },
+    { key: 'sentiment_cluster', label: 'Sentiment Clustering', hasLLM: true },
+    { key: 'comention_pairs', label: 'Co-Mention Pairs', hasLLM: true },
+    { key: 'dimension_cells', label: 'Dimension Cell Summaries + Tags', hasLLM: true },
+    { key: 'heatmap_cells', label: 'Heatmap Cell Insights (Target)', hasLLM: true },
+    { key: 'thread_index', label: 'Thread Content Index', hasLLM: false },
+    { key: 'backfill_dates', label: 'Backfill Dates', hasLLM: false },
+  ]
+
+  const runBatch = async () => {
+    if (!selectedRunId) { message.warning('Select a run first'); return }
+    if (!batchSelected.length) { message.warning('Select at least one analysis'); return }
+    setBatchRunning(true)
+    let completed = 0
+    setBatchProgress({ total: batchSelected.length, completed: 0, current: '' })
+    for (const key of batchSelected) {
+      setBatchProgress(p => ({ ...p, current: BATCH_ITEMS.find(b => b.key === key)?.label || key, completed }))
+      try {
+        if (key === 'summarize') {
+          await api.post('/jobs/meta-analysis/summarize', { project_id: selectedProject, run_id: selectedRunId })
+        } else if (key === 'comparison') {
+          await api.post('/jobs/meta-analysis/comparison-context', { project_id: selectedProject, run_id: selectedRunId })
+        } else if (key === 'keyword_cleanup') {
+          await api.post('/jobs/meta-analysis/keyword-cleanup', { project_id: selectedProject, run_id: selectedRunId })
+        } else if (key === 'sentiment_cluster') {
+          await api.post('/jobs/meta-analysis/sentiment-cluster', {
+            project_id: selectedProject, run_id: selectedRunId,
+            max_items: clusterMaxItems, model: metaModel, max_workers: metaWorkers,
+          }, { timeout: 300000 })
+        } else if (key === 'comention_pairs') {
+          await api.post('/jobs/meta-analysis/comention-pairs', {
+            project_id: selectedProject, run_id: selectedRunId,
+            max_contexts: pairMaxContexts, model: metaModel, max_workers: metaWorkers,
+          }, { timeout: 300000 })
+        } else if (key === 'dimension_cells') {
+          await api.post('/jobs/meta-analysis/dimension-cells', {
+            project_id: selectedProject, run_id: selectedRunId,
+            model: metaModel, max_workers: metaWorkers,
+          }, { timeout: 300000 })
+          await api.post('/jobs/meta-analysis/dimension-cell-tags', {
+            project_id: selectedProject, run_id: selectedRunId,
+            model: metaModel, max_workers: metaWorkers,
+          }, { timeout: 300000 })
+        } else if (key === 'heatmap_cells') {
+          await api.post('/jobs/meta-analysis/heatmap-cells', {
+            project_id: selectedProject, run_id: selectedRunId,
+            model: metaModel, max_workers: metaWorkers,
+          }, { timeout: 300000 })
+        } else if (key === 'thread_index') {
+          await api.post('/jobs/meta-analysis/build-thread-index', { project_id: selectedProject }, { timeout: 120000 })
+        } else if (key === 'backfill_dates') {
+          await api.post('/jobs/meta-analysis/backfill-dates', { project_id: selectedProject, run_id: selectedRunId })
+        }
+      } catch (err) {
+        message.error(`${key} failed`)
+      }
+      completed++
+    }
+    setBatchProgress(p => ({ ...p, completed, current: '' }))
+    fetchStatus(selectedRunId)
+    message.success(`Batch complete: ${completed}/${batchSelected.length} tasks`)
+    setBatchRunning(false)
+  }
+
   if (!selectedProject) return <Alert type="info" message="Select a project first." />
+
+  const lastRun = (key) => {
+    const ts = status[key]
+    if (!ts) return null
+    return <Text type="secondary" style={{ fontSize: 10 }}>Last run: {new Date(ts).toLocaleString()}</Text>
+  }
 
   return (
     <div>
       <Alert type="info" showIcon style={{ marginBottom: 16 }}
         message="Run LLM-powered meta-analysis across all pipeline results for a completed run. Results are saved as v2 versions — originals are never overwritten." />
 
-      <Space style={{ marginBottom: 16 }}>
+      <Space style={{ marginBottom: 12 }}>
         <Text type="secondary">Analysis Run:</Text>
-        <Select style={{ width: 280 }} value={selectedRunId} onChange={v => { setSelectedRunId(v); setSummaryResult(null); setCompResult(null); setDateResult(null); setFreqResult(null); setConsolidateResult(null); setApplyResult(null) }}
+        <Select style={{ width: 280 }} value={selectedRunId} onChange={v => {
+            setSelectedRunId(v); setSummaryResult(null); setCompResult(null); setDateResult(null); setFreqResult(null); setConsolidateResult(null); setMapResult(null); setApplyResult(null); setKwResult(null); setClusterResult(null); setPairResult(null)
+            if (mapPollRef.current) { clearInterval(mapPollRef.current); mapPollRef.current = null }
+            // Auto-load cached consolidation state
+            if (v) {
+              api.get(`/jobs/meta-analysis/tag-consolidation-cache/${v}`).then(r => {
+                const d = r.data || {}
+                if (d.frequency) setFreqResult(d.frequency)
+                if (d.categories) setConsolidateResult(d.categories)
+                if (d.mappings) setMapResult({ state: 'done', done: (d.mappings.mappings || []).length, total: (d.mappings.mappings || []).length, mappings: d.mappings.mappings || [], categories: d.mappings.categories || [] })
+              }).catch(() => {})
+            }
+          }}
           placeholder="Select a completed run"
           options={runs.map(r => ({ value: r.id, label: `${r.name} (run #${r.id})` }))} />
         <Button size="small" icon={<ReloadOutlined />} onClick={() => {
@@ -3896,10 +5058,17 @@ function MetaAnalysisConfigTab({ selectedProject }) {
             .catch(() => {})
         }}>Refresh</Button>
       </Space>
+      <Space style={{ marginBottom: 16 }}>
+        <Text type="secondary">LLM Model:</Text>
+        <Select size="small" style={{ width: 160 }} value={metaModel} onChange={setMetaModel}
+          options={availableModels.map(m => ({ value: m, label: m }))} />
+        <Text type="secondary">Workers:</Text>
+        <InputNumber size="small" min={1} max={20} value={metaWorkers} onChange={v => setMetaWorkers(v ?? 6)} style={{ width: 65 }} />
+      </Space>
 
       <div style={{ display: 'flex', gap: 16 }}>
         {/* Cross-Thread Summarization */}
-        <Card size="small" title="Cross-Thread Summarization" style={{ flex: 1 }}
+        <Card size="small" title={<span>Cross-Thread Summarization {promptEditBtn('summarize', 'system', 'Cross-Thread Summarization')}{lastRun('summarize') && <div>{lastRun('summarize')}</div>}</span>} style={{ flex: 1 }}
           extra={<Button type="primary" size="small" icon={<ThunderboltOutlined />}
             loading={summaryLoading} disabled={!selectedRunId}
             onClick={() => runAction('/jobs/meta-analysis/summarize', setSummaryLoading, setSummaryResult)}>Generate</Button>}>
@@ -3920,7 +5089,7 @@ function MetaAnalysisConfigTab({ selectedProject }) {
         </Card>
 
         {/* Comparison Context */}
-        <Card size="small" title="Comparison Context" style={{ flex: 1 }}
+        <Card size="small" title={<span>Comparison Context {promptEditBtn('comparison', 'system', 'Comparison Context')}{lastRun('comparison') && <div>{lastRun('comparison')}</div>}</span>} style={{ flex: 1 }}
           extra={<Button type="primary" size="small" icon={<ThunderboltOutlined />}
             loading={compLoading} disabled={!selectedRunId}
             onClick={() => runAction('/jobs/meta-analysis/comparison-context', setCompLoading, setCompResult)}>Generate</Button>}>
@@ -3942,17 +5111,37 @@ function MetaAnalysisConfigTab({ selectedProject }) {
           )}
         </Card>
 
-        {/* Tag Consolidation (3-step) */}
-        <Card size="small" title="Tag Consolidation" style={{ flex: 1 }}>
+        {/* Tag Consolidation (4-step) */}
+        <Card size="small" title={<span>Tag Consolidation {promptEditBtn('tag_consolidate', 'system', 'Tag Consolidation')}{lastRun('tag_consolidation') && <div>{lastRun('tag_consolidation')}</div>}</span>} style={{ flex: 1 }}>
           <Paragraph type="secondary" style={{ fontSize: 12 }}>
-            3-step flow: (1) Build frequency table, (2) LLM suggests consolidated categories, (3) Apply mappings. Originals are preserved; a <code>consolidated_tag</code> key is added alongside.
+            4-step flow: (1) Build frequency table, (2) LLM generates categories, (3) LLM maps tags → categories (batched, async), (4) Apply mappings. Originals are preserved; a <code>consolidated_tag</code> key is added alongside.
           </Paragraph>
+
+          {/* Load cached results from previous runs */}
+          <div style={{ marginTop: 8, marginBottom: 8 }}>
+            <Button size="small" icon={<ReloadOutlined />} disabled={!selectedRunId}
+              onClick={async () => {
+                try {
+                  const r = await api.get(`/jobs/meta-analysis/tag-consolidation-cache/${selectedRunId}`)
+                  const d = r.data || {}
+                  let loaded = []
+                  if (d.frequency) { setFreqResult(d.frequency); loaded.push('frequencies') }
+                  if (d.categories) { setConsolidateResult(d.categories); loaded.push('categories') }
+                  if (d.mappings && d.mappings.mappings) {
+                    setMapResult({ state: 'done', done: d.mappings.mappings.length, total: d.mappings.mappings.length, mappings: d.mappings.mappings, categories: d.mappings.categories || [] })
+                    loaded.push('mappings')
+                  }
+                  if (loaded.length) message.success(`Loaded cached: ${loaded.join(', ')}`)
+                  else message.info('No cached results found for this run')
+                } catch { message.error('Failed to load cache') }
+              }}>Load Cached Results</Button>
+          </div>
 
           {/* Step 1: Frequency Table */}
           <div style={{ marginTop: 8 }}>
             <Button size="small" icon={<ThunderboltOutlined />} loading={freqLoading} disabled={!selectedRunId}
               onClick={async () => {
-                setFreqLoading(true); setConsolidateResult(null); setApplyResult(null)
+                setFreqLoading(true); setConsolidateResult(null); setMapResult(null); setApplyResult(null)
                 try {
                   const r = await api.post('/jobs/meta-analysis/tag-frequency', { project_id: selectedProject, run_id: selectedRunId })
                   setFreqResult(r.data); message.success(`${r.data.total_unique} unique tags found`)
@@ -3970,23 +5159,23 @@ function MetaAnalysisConfigTab({ selectedProject }) {
                 ))}
               </div>
 
-              {/* Step 2: LLM Consolidation */}
+              {/* Step 2: LLM Category Generation */}
               <Divider style={{ margin: '8px 0' }} />
               <Space>
                 <Text type="secondary" style={{ fontSize: 11 }}>Target categories:</Text>
                 <InputNumber size="small" min={3} max={50} value={targetCategories} onChange={v => setTargetCategories(v ?? 15)} style={{ width: 65 }} />
                 <Button size="small" type="primary" icon={<ThunderboltOutlined />} loading={consolidateLoading}
                   onClick={async () => {
-                    setConsolidateLoading(true); setApplyResult(null)
+                    setConsolidateLoading(true); setMapResult(null); setApplyResult(null)
                     try {
                       const r = await api.post('/jobs/meta-analysis/tag-consolidate', {
                         project_id: selectedProject, run_id: selectedRunId,
                         frequency: freqResult.frequency, target_categories: targetCategories,
                       })
-                      setConsolidateResult(r.data); message.success(`${r.data.new_category_count} categories suggested`)
-                    } catch { message.error('LLM consolidation failed') }
+                      setConsolidateResult(r.data); message.success(`${r.data.new_category_count} categories generated`)
+                    } catch { message.error('Category generation failed') }
                     setConsolidateLoading(false)
-                  }}>Step 2: Consolidate</Button>
+                  }}>Step 2: Generate Categories</Button>
               </Space>
             </div>
           )}
@@ -3999,33 +5188,80 @@ function MetaAnalysisConfigTab({ selectedProject }) {
                   <Tag key={i} color="blue" title={c.description}>{c.name}</Tag>
                 ))}
               </div>
-              <div style={{ maxHeight: 200, overflow: 'auto', marginTop: 8, fontSize: 12, lineHeight: '20px' }}>
-                {(consolidateResult.mappings || []).map((m, i) => (
-                  <div key={i}><Tag style={{ fontSize: 11 }}>{m.original}</Tag> → <Tag color="blue" style={{ fontSize: 11 }}>{m.new_category}</Tag></div>
-                ))}
-              </div>
-              {consolidateResult.saved_as && <div style={{ marginTop: 4 }}><Tag color="green" style={{ fontSize: 10 }}>Saved: {consolidateResult.saved_as}</Tag></div>}
 
-              {/* Step 3: Apply */}
+              {/* Step 3: Map Tags to Categories (async with progress) */}
               <Divider style={{ margin: '8px 0' }} />
-              <Button size="small" type="primary" danger icon={<ThunderboltOutlined />} loading={applyLoading}
+              <Button size="small" type="primary" icon={<ThunderboltOutlined />} loading={mapLoading} disabled={mapResult?.state === 'done'}
                 onClick={async () => {
-                  setApplyLoading(true)
+                  setMapLoading(true); setApplyResult(null)
                   try {
-                    const r = await api.post('/jobs/meta-analysis/tag-apply', {
+                    await api.post('/jobs/meta-analysis/tag-map', {
                       project_id: selectedProject, run_id: selectedRunId,
-                      mappings: consolidateResult.mappings,
+                      frequency: freqResult.frequency, categories: consolidateResult.categories,
                     })
-                    setApplyResult(r.data); message.success(`Applied to ${r.data.rows_updated} rows`)
-                  } catch { message.error('Apply failed') }
-                  setApplyLoading(false)
-                }}>Step 3: Apply Mappings</Button>
+                    // Start polling for progress
+                    if (mapPollRef.current) clearInterval(mapPollRef.current)
+                    mapPollRef.current = setInterval(async () => {
+                      try {
+                        const p = await api.get(`/jobs/meta-analysis/tag-map-progress/${selectedRunId}`)
+                        setMapResult(p.data)
+                        if (p.data.state === 'done') {
+                          clearInterval(mapPollRef.current)
+                          mapPollRef.current = null
+                          setMapLoading(false)
+                          message.success(`Mapped ${(p.data.mappings || []).length} tags`)
+                        }
+                      } catch {
+                        clearInterval(mapPollRef.current)
+                        mapPollRef.current = null
+                        setMapLoading(false)
+                      }
+                    }, 2000)
+                  } catch {
+                    message.error('Failed to start tag mapping')
+                    setMapLoading(false)
+                  }
+                }}>Step 3: Map Tags → Categories</Button>
 
-              {applyResult && (
+              {mapResult && mapResult.state === 'running' && (
                 <div style={{ marginTop: 8 }}>
-                  <Tag color="green">{applyResult.rows_updated} rows updated</Tag>
-                  <Tag>{applyResult.mappings_applied} mappings applied</Tag>
-                  <Tag>{applyResult.total_rows} total rows checked</Tag>
+                  <Progress percent={mapResult.total ? Math.round((mapResult.done / mapResult.total) * 100) : 0}
+                    size="small" status="active"
+                    format={() => `${mapResult.done}/${mapResult.total} tags`} />
+                </div>
+              )}
+
+              {mapResult && mapResult.state === 'done' && (
+                <div style={{ marginTop: 8 }}>
+                  <Text strong style={{ fontSize: 12 }}>Mappings ({(mapResult.mappings || []).length}):</Text>
+                  <div style={{ maxHeight: 200, overflow: 'auto', marginTop: 4, fontSize: 12, lineHeight: '20px' }}>
+                    {(mapResult.mappings || []).map((m, i) => (
+                      <div key={i}><Tag style={{ fontSize: 11 }}>{m.original}</Tag> → <Tag color="blue" style={{ fontSize: 11 }}>{m.new_category}</Tag></div>
+                    ))}
+                  </div>
+
+                  {/* Step 4: Apply */}
+                  <Divider style={{ margin: '8px 0' }} />
+                  <Button size="small" type="primary" danger icon={<ThunderboltOutlined />} loading={applyLoading}
+                    onClick={async () => {
+                      setApplyLoading(true)
+                      try {
+                        const r = await api.post('/jobs/meta-analysis/tag-apply', {
+                          project_id: selectedProject, run_id: selectedRunId,
+                          mappings: mapResult.mappings,
+                        })
+                        setApplyResult(r.data); message.success(`Applied to ${r.data.rows_updated} rows`)
+                      } catch { message.error('Apply failed') }
+                      setApplyLoading(false)
+                    }}>Step 4: Apply Mappings</Button>
+
+                  {applyResult && (
+                    <div style={{ marginTop: 8 }}>
+                      <Tag color="green">{applyResult.rows_updated} rows updated</Tag>
+                      <Tag>{applyResult.mappings_applied} mappings applied</Tag>
+                      <Tag>{applyResult.total_rows} total rows checked</Tag>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -4056,6 +5292,414 @@ function MetaAnalysisConfigTab({ selectedProject }) {
           )}
         </Card>
       </div>
+
+      {/* Keyword Cleanup — separate row */}
+      <div style={{ marginTop: 16 }}>
+        <Card size="small" title={<span>Keyword / Phrase Cleanup {promptEditBtn('keyword_cleanup', 'system', 'Keyword Cleanup')}{lastRun('keyword_cleanup') && <div>{lastRun('keyword_cleanup')}</div>}</span>}
+          extra={<Button type="primary" size="small" icon={<ThunderboltOutlined />}
+            loading={kwLoading} disabled={!selectedRunId}
+            onClick={() => runAction('/jobs/meta-analysis/keyword-cleanup', setKwLoading, setKwResult)}>Clean Keywords</Button>}>
+          <Paragraph type="secondary" style={{ fontSize: 12 }}>
+            Uses LLM to identify and remove filler words, stop words, and noise from the TF-IDF keyword extraction.
+            Removed terms get their TF-IDF score zeroed out (soft delete) so they no longer appear in top-words/phrases charts.
+          </Paragraph>
+          {kwResult && (
+            <div style={{ marginTop: 8 }}>
+              <div style={{ marginBottom: 8 }}>
+                <Tag color="green">{(kwResult.words || []).filter(w => w.action === 'keep').length} words kept</Tag>
+                <Tag color="red">{kwResult.removed_words || 0} words removed</Tag>
+                <Tag color="green">{(kwResult.phrases || []).filter(p => p.action === 'keep').length} phrases kept</Tag>
+                <Tag color="red">{kwResult.removed_phrases || 0} phrases removed</Tag>
+                <Tag>{kwResult.removed_word_rows || 0} + {kwResult.removed_phrase_rows || 0} DB rows zeroed</Tag>
+              </div>
+              <div style={{ display: 'flex', gap: 16 }}>
+                <div style={{ flex: 1 }}>
+                  <Text strong style={{ fontSize: 11, display: 'block', marginBottom: 4 }}>Words</Text>
+                  <div style={{ maxHeight: 250, overflow: 'auto', fontSize: 11, lineHeight: '18px' }}>
+                    {(kwResult.words || []).map((w, i) => (
+                      <div key={i} style={{ marginBottom: 2 }}>
+                        <Tag color={w.action === 'keep' ? 'green' : 'red'} style={{ fontSize: 10 }}>{w.term}</Tag>
+                        <Text type="secondary" style={{ fontSize: 10 }}>{w.reason}</Text>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+                <div style={{ flex: 1 }}>
+                  <Text strong style={{ fontSize: 11, display: 'block', marginBottom: 4 }}>Phrases</Text>
+                  <div style={{ maxHeight: 250, overflow: 'auto', fontSize: 11, lineHeight: '18px' }}>
+                    {(kwResult.phrases || []).map((p, i) => (
+                      <div key={i} style={{ marginBottom: 2 }}>
+                        <Tag color={p.action === 'keep' ? 'green' : 'red'} style={{ fontSize: 10 }}>{p.term}</Tag>
+                        <Text type="secondary" style={{ fontSize: 10 }}>{p.reason}</Text>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+              {kwResult.saved_as && <div style={{ marginTop: 6 }}><Tag color="green" style={{ fontSize: 10 }}>Saved: {kwResult.saved_as}</Tag></div>}
+            </div>
+          )}
+        </Card>
+      </div>
+
+      {/* Sentiment Clustering */}
+      <div style={{ marginTop: 16 }}>
+        <Card size="small" title={<span>Sentiment Clustering {promptEditBtn('sentiment_cluster', 'stage1_system', 'Clustering Prompt')}{promptEditBtn('sentiment_cluster', 'stage2_system', 'Summary Prompt')}{lastRun('sentiment_clusters') && <div>{lastRun('sentiment_clusters')}</div>}</span>}
+          extra={<Space>
+            <Text type="secondary" style={{ fontSize: 11 }}>Max items:</Text>
+            <InputNumber size="small" min={50} max={1000} value={clusterMaxItems} onChange={v => setClusterMaxItems(v ?? 400)} style={{ width: 70 }} />
+            <Button type="primary" size="small" icon={<ThunderboltOutlined />}
+              loading={clusterLoading} disabled={!selectedRunId}
+              onClick={async () => {
+                if (!selectedRunId) { message.warning('Select a run first'); return }
+                setClusterLoading(true)
+                try {
+                  const r = await api.post('/jobs/meta-analysis/sentiment-cluster', {
+                    project_id: selectedProject, run_id: selectedRunId,
+                    max_items: clusterMaxItems, model: metaModel, max_workers: metaWorkers,
+                  }, { timeout: 300000 })
+                  setClusterResult(r.data)
+                  message.success('Clustering complete — view results in Sentiment & Rating tab')
+                  fetchStatus(selectedRunId)
+                } catch { message.error('Clustering failed') }
+                finally { setClusterLoading(false) }
+              }}>Cluster</Button>
+          </Space>}>
+          <Paragraph type="secondary" style={{ fontSize: 12 }}>
+            Groups extreme-sentiment items (score {'<'} -0.3 or {'>'} 0.3) into thematic clusters per entity, for both post and comment levels.
+            Results appear in the Sentiment &amp; Rating page.
+          </Paragraph>
+          {clusterResult && <Tag color="green" style={{ fontSize: 10 }}>
+            {clusterResult.saved_as ? `Saved: ${clusterResult.saved_as}` : 'Complete — view in Sentiment & Rating'}
+          </Tag>}
+        </Card>
+      </div>
+
+      {/* Thread Content Index */}
+      <div style={{ marginTop: 16 }}>
+        <Card size="small" title="Thread Content Index"
+          extra={<Button type="primary" size="small" icon={<ThunderboltOutlined />}
+            loading={indexLoading} disabled={!selectedProject}
+            onClick={async () => {
+              setIndexLoading(true)
+              try {
+                const r = await api.post('/jobs/meta-analysis/build-thread-index', {
+                  project_id: selectedProject,
+                }, { timeout: 120000 })
+                setIndexStatus({ indexed: true, threads_indexed: r.data.threads_indexed, files_indexed: 0 })
+                message.success(`Indexed ${r.data.threads_indexed.toLocaleString()} threads in ${r.data.elapsed_seconds}s`)
+              } catch { message.error('Index build failed') }
+              finally { setIndexLoading(false) }
+            }}>Build Index</Button>}>
+          <Paragraph type="secondary" style={{ fontSize: 12 }}>
+            Pre-loads all scraped posts &amp; comments from staging into an in-memory index.
+            This makes viewing original thread content in Co-Mention and other pages instant instead of scanning large files each time.
+          </Paragraph>
+          {indexStatus && indexStatus.indexed && (
+            <Tag color="green" style={{ fontSize: 10 }}>
+              {indexStatus.threads_indexed.toLocaleString()} threads cached
+            </Tag>
+          )}
+          {indexStatus && !indexStatus.indexed && (
+            <Tag color="default" style={{ fontSize: 10 }}>Not built yet</Tag>
+          )}
+        </Card>
+      </div>
+
+      {/* Co-Mention Pair Comparison */}
+      <div style={{ marginTop: 16 }}>
+        <Card size="small" title={<span>Co-Mention Pair Comparison {promptEditBtn('comention_pairs', 'system', 'Co-Mention Pairs')}{lastRun('comention_pairs') && <div>{lastRun('comention_pairs')}</div>}</span>}
+          extra={<Space>
+            <Text type="secondary" style={{ fontSize: 11 }}>Max contexts:</Text>
+            <InputNumber size="small" min={5} max={1000} value={pairMaxContexts} onChange={v => setPairMaxContexts(v ?? 400)} style={{ width: 65 }} />
+            <Button type="primary" size="small" icon={<ThunderboltOutlined />}
+              loading={pairLoading} disabled={!selectedRunId}
+              onClick={async () => {
+                if (!selectedRunId) { message.warning('Select a run first'); return }
+                setPairLoading(true)
+                try {
+                  const r = await api.post('/jobs/meta-analysis/comention-pairs', {
+                    project_id: selectedProject, run_id: selectedRunId,
+                    max_contexts: pairMaxContexts, model: metaModel, max_workers: metaWorkers,
+                  }, { timeout: 300000 })
+                  setPairResult(r.data)
+                  message.success(`Compared ${r.data.total_pairs} entity pairs`)
+                  fetchStatus(selectedRunId)
+                } catch { message.error('Pair comparison failed') }
+                finally { setPairLoading(false) }
+              }}>Compare Pairs</Button>
+          </Space>}>
+          <Paragraph type="secondary" style={{ fontSize: 12 }}>
+            For every entity pair that co-occurs in ≥1 threads, generate an LLM comparison of how they are discussed together.
+            When a pair has more contexts than the max, a random sample is used. Results include sentiment winner, key themes, and a comparative summary per pair.
+          </Paragraph>
+          {pairResult && (
+            <div style={{ marginTop: 8 }}>
+              <Tag color="green" style={{ fontSize: 10 }}>
+                {pairResult.saved_as ? `Saved: ${pairResult.saved_as}` : `${pairResult.total_pairs} pairs compared`}
+              </Tag>
+              <div style={{ marginTop: 8, maxHeight: 400, overflow: 'auto' }}>
+                {(pairResult.pairs || []).map((p, i) => (
+                  <Card key={i} size="small" style={{ marginBottom: 8, background: '#fafafa' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                      <Text strong>{p.entity_a} vs {p.entity_b}</Text>
+                      <Space>
+                        <Tag>{p.co_mention_count} co-mentions</Tag>
+                        {p.sentiment_winner && p.sentiment_winner !== 'tie' && (
+                          <Tag color="blue">Winner: {p.sentiment_winner}</Tag>
+                        )}
+                        {p.sentiment_winner === 'tie' && <Tag>Tie</Tag>}
+                      </Space>
+                    </div>
+                    <div style={{ marginBottom: 4, fontSize: 12 }}>
+                      <Tag color={p.a_avg_score < 0 ? 'red' : 'green'}>{p.entity_a}: {p.a_avg_score?.toFixed(2)}</Tag>
+                      <Tag color={p.b_avg_score < 0 ? 'red' : 'green'}>{p.entity_b}: {p.b_avg_score?.toFixed(2)}</Tag>
+                    </div>
+                    <Paragraph style={{ fontSize: 12, margin: '4px 0' }}>{p.comparison}</Paragraph>
+                    {p.key_themes?.length > 0 && (
+                      <div>{p.key_themes.map((t, j) => <Tag key={j} style={{ fontSize: 10 }}>{t}</Tag>)}</div>
+                    )}
+                  </Card>
+                ))}
+              </div>
+            </div>
+          )}
+        </Card>
+      </div>
+
+      {/* Dimension Name Consolidation (fix typos) */}
+      <div style={{ marginTop: 16 }}>
+        <Card size="small" title={<span>Dimension Name Consolidation {lastRun('dimension_consolidation') && <div>{lastRun('dimension_consolidation')}</div>}</span>}
+          extra={<Space>
+            <Button type="primary" size="small" icon={<ThunderboltOutlined />}
+              loading={dimConsolLoading} disabled={!selectedRunId}
+              onClick={async () => {
+                if (!selectedRunId) { message.warning('Select a run first'); return }
+                const dims = dimCanonicalInput.split(',').map(s => s.trim()).filter(Boolean)
+                if (!dims.length) { message.warning('Enter at least one canonical dimension name'); return }
+                setDimConsolLoading(true)
+                try {
+                  const r = await api.post('/jobs/meta-analysis/dimension-consolidate', {
+                    project_id: selectedProject, run_id: selectedRunId,
+                    model: metaModel, canonical_dimensions: dims,
+                  }, { timeout: 120000 })
+                  if (r.data?.error) { message.error(r.data.error); setDimConsolResult(null) }
+                  else { setDimConsolResult(r.data); message.success(`Found ${r.data.found_dimensions} unique dims → ${r.data.canonical_dimensions?.length} canonical`) }
+                } catch { message.error('Dimension consolidation failed') }
+                finally { setDimConsolLoading(false) }
+              }}>Analyze</Button>
+            <Button size="small" disabled={!selectedRunId}
+              onClick={async () => {
+                try {
+                  const r = await api.get(`/jobs/meta-analysis/dimension-consolidation-cache/${selectedRunId}`)
+                  if (r.data?.mappings) { setDimConsolResult(r.data); message.success('Loaded cached mappings') }
+                  else { message.info('No cached mappings found') }
+                } catch { message.error('Failed to load cache') }
+              }}>Load Cache</Button>
+            <Button type="primary" size="small" danger
+              loading={dimConsolApplyLoading}
+              disabled={!dimConsolResult?.mappings?.length || !selectedRunId}
+              onClick={async () => {
+                setDimConsolApplyLoading(true)
+                try {
+                  const r = await api.post('/jobs/meta-analysis/dimension-apply', {
+                    project_id: selectedProject, run_id: selectedRunId,
+                    mappings: dimConsolResult.mappings,
+                  }, { timeout: 120000 })
+                  if (r.data?.error) { message.error(r.data.error) }
+                  else { message.success(`Applied! ${r.data.rows_updated} rows updated, ${r.data.entries_mapped} entries mapped, ${r.data.entries_omitted} omitted`); fetchStatus(selectedRunId) }
+                } catch { message.error('Apply failed') }
+                finally { setDimConsolApplyLoading(false) }
+              }}>Apply</Button>
+          </Space>}>
+          <Paragraph type="secondary" style={{ fontSize: 12 }}>
+            Fix typos and map LLM-generated dimension names to your canonical names.
+            Enter your dimension names below (comma-separated), then <b>Analyze</b> to preview mappings and <b>Apply</b> to write them.
+          </Paragraph>
+          <div style={{ marginBottom: 8 }}>
+            <Text style={{ fontSize: 11, display: 'block', marginBottom: 4 }}>Canonical dimension names:</Text>
+            <Input value={dimCanonicalInput} onChange={e => setDimCanonicalInput(e.target.value)}
+              placeholder="e.g. Onboarding, Servicing, Retention and Value"
+              style={{ fontSize: 12 }} />
+          </div>
+          {dimConsolResult?.mappings?.length > 0 && (
+            <div style={{ marginTop: 8, maxHeight: 300, overflow: 'auto' }}>
+              <table style={{ width: '100%', fontSize: 11, borderCollapse: 'collapse' }}>
+                <thead>
+                  <tr style={{ borderBottom: '1px solid #d9d9d9' }}>
+                    <th style={{ textAlign: 'left', padding: '4px 8px' }}>Original</th>
+                    <th style={{ textAlign: 'left', padding: '4px 8px' }}>Count</th>
+                    <th style={{ textAlign: 'left', padding: '4px 8px' }}>→ Canonical</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {dimConsolResult.mappings
+                    .sort((a, b) => (b.count || 0) - (a.count || 0))
+                    .map((m, i) => (
+                    <tr key={i} style={{ borderBottom: '1px solid #f0f0f0', background: m.canonical === 'OMIT' ? '#fff1f0' : (m.original !== m.canonical ? '#fffbe6' : '#f6ffed') }}>
+                      <td style={{ padding: '3px 8px' }}>{m.original}</td>
+                      <td style={{ padding: '3px 8px', color: '#999' }}>{m.count || 0}</td>
+                      <td style={{ padding: '3px 8px', fontWeight: 600, color: m.canonical === 'OMIT' ? '#ff4d4f' : '#52c41a' }}>
+                        {m.canonical}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <div style={{ marginTop: 6, fontSize: 11, color: '#666' }}>
+                <Tag color="green">{dimConsolResult.mappings.filter(m => m.canonical !== 'OMIT' && m.original === m.canonical).length} exact match</Tag>
+                <Tag color="gold">{dimConsolResult.mappings.filter(m => m.canonical !== 'OMIT' && m.original !== m.canonical).length} corrected</Tag>
+                <Tag color="red">{dimConsolResult.omitted || 0} omitted</Tag>
+              </div>
+            </div>
+          )}
+        </Card>
+      </div>
+
+      {/* Dimension Cell Summaries + Tags (combined) */}
+      <div style={{ marginTop: 16 }}>
+        <Card size="small" title={<span>Dimension Cell Analysis {promptEditBtn('dimension_cells', 'system', 'Cell Summaries')}{promptEditBtn('dimension_cell_tags', 'system', 'Cell Tags')}{(lastRun('dimension_cells') || lastRun('dimension_cell_tags')) && <div>{lastRun('dimension_cells') || lastRun('dimension_cell_tags')}</div>}</span>}
+          extra={<Space>
+            <Button type="primary" size="small" icon={<ThunderboltOutlined />}
+              loading={dimCellLoading || dimTagsLoading} disabled={!selectedRunId}
+              onClick={async () => {
+                if (!selectedRunId) { message.warning('Select a run first'); return }
+                setDimCellLoading(true)
+                try {
+                  const r = await api.post('/jobs/meta-analysis/dimension-cells', {
+                    project_id: selectedProject, run_id: selectedRunId,
+                    model: metaModel, max_workers: metaWorkers,
+                  }, { timeout: 300000 })
+                  setDimCellResult(r.data)
+                  message.success(`Generated ${r.data.total} cell summaries`)
+                  fetchStatus(selectedRunId)
+                } catch { message.error('Dimension cell analysis failed') }
+                finally { setDimCellLoading(false) }
+              }}>Summaries</Button>
+            <Button type="primary" size="small" icon={<ThunderboltOutlined />}
+              loading={dimTagsLoading} disabled={!selectedRunId}
+              onClick={async () => {
+                if (!selectedRunId) { message.warning('Select a run first'); return }
+                setDimTagsLoading(true)
+                try {
+                  const r = await api.post('/jobs/meta-analysis/dimension-cell-tags', {
+                    project_id: selectedProject, run_id: selectedRunId,
+                    model: metaModel, max_workers: metaWorkers,
+                  }, { timeout: 300000 })
+                  setDimTagsResult(r.data)
+                  message.success(`Tagged ${r.data.total} cells`)
+                  fetchStatus(selectedRunId)
+                } catch { message.error('Dimension cell tagging failed') }
+                finally { setDimTagsLoading(false) }
+              }}>Tags</Button>
+            <Button size="small" icon={<ThunderboltOutlined />}
+              loading={dimCellLoading && dimTagsLoading} disabled={!selectedRunId || dimCellLoading || dimTagsLoading}
+              onClick={async () => {
+                if (!selectedRunId) { message.warning('Select a run first'); return }
+                setDimCellLoading(true)
+                setDimTagsLoading(true)
+                try {
+                  const r1 = await api.post('/jobs/meta-analysis/dimension-cells', {
+                    project_id: selectedProject, run_id: selectedRunId,
+                    model: metaModel, max_workers: metaWorkers,
+                  }, { timeout: 300000 })
+                  setDimCellResult(r1.data)
+                  setDimCellLoading(false)
+                  const r2 = await api.post('/jobs/meta-analysis/dimension-cell-tags', {
+                    project_id: selectedProject, run_id: selectedRunId,
+                    model: metaModel, max_workers: metaWorkers,
+                  }, { timeout: 300000 })
+                  setDimTagsResult(r2.data)
+                  message.success('Summaries + tags generated')
+                  fetchStatus(selectedRunId)
+                } catch { message.error('Failed') }
+                finally { setDimCellLoading(false); setDimTagsLoading(false) }
+              }}>Both</Button>
+          </Space>}>
+          <Paragraph type="secondary" style={{ fontSize: 12 }}>
+            Pre-generate AI summaries and topic tags for every dimension × entity cell (excluding irrelevant score=0 posts).
+            Summaries appear in the Dimensions page drawer; tags appear as filterable facets.
+          </Paragraph>
+          <Space style={{ marginTop: 8 }}>
+            {dimCellResult && (
+              <Tag color="green" style={{ fontSize: 10 }}>
+                Summaries: {dimCellResult.saved_as ? `Saved` : `${dimCellResult.total} cells`}
+              </Tag>
+            )}
+            {dimTagsResult && (
+              <Tag color="green" style={{ fontSize: 10 }}>
+                Tags: {dimTagsResult.saved_as ? `Saved` : `${dimTagsResult.total} cells`}
+              </Tag>
+            )}
+          </Space>
+        </Card>
+      </div>
+
+      {/* Batch Run */}
+      <div style={{ marginTop: 16 }}>
+        <Card size="small" title="Batch Run Meta-Analysis"
+          extra={<Button type="primary" size="small" icon={<RocketOutlined />}
+            loading={batchRunning} disabled={!selectedRunId || !batchSelected.length}
+            onClick={runBatch}>Run Selected ({batchSelected.length})</Button>}>
+          <Paragraph type="secondary" style={{ fontSize: 12 }}>
+            Select multiple meta-analyses to run sequentially. Each will use the current LLM model and worker settings.
+          </Paragraph>
+          <Checkbox.Group value={batchSelected} onChange={setBatchSelected}
+            style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 8 }}>
+            {BATCH_ITEMS.map(item => (
+              <Checkbox key={item.key} value={item.key} disabled={batchRunning}>
+                {item.label} {!item.hasLLM && <Tag style={{ fontSize: 10 }}>no LLM</Tag>}
+              </Checkbox>
+            ))}
+          </Checkbox.Group>
+          <div style={{ marginTop: 8 }}>
+            <Button size="small" disabled={batchRunning}
+              onClick={() => setBatchSelected(BATCH_ITEMS.map(b => b.key))}>Select All</Button>
+            <Button size="small" style={{ marginLeft: 8 }} disabled={batchRunning}
+              onClick={() => setBatchSelected([])}>Clear</Button>
+          </div>
+          {batchProgress && (
+            <div style={{ marginTop: 8 }}>
+              <Progress percent={Math.round((batchProgress.completed / batchProgress.total) * 100)} size="small" />
+              {batchProgress.current && <Text type="secondary" style={{ fontSize: 11 }}>Running: {batchProgress.current}</Text>}
+            </div>
+          )}
+        </Card>
+      </div>
+
+      {/* Meta Prompt Edit Modal */}
+      <Modal
+        title={`Edit Prompt — ${metaPromptModal.label}`}
+        open={metaPromptModal.open}
+        onCancel={() => setMetaPromptModal({ open: false, metaType: '', slotKey: '', label: '' })}
+        width={720}
+        footer={[
+          <Button key="reset" onClick={resetMetaPrompt} style={{ float: 'left' }}>
+            Reset to Default
+          </Button>,
+          <Button key="cancel" onClick={() => setMetaPromptModal({ open: false, metaType: '', slotKey: '', label: '' })}>
+            Cancel
+          </Button>,
+          <Button key="save" type="primary" onClick={saveMetaPrompt}>
+            Save Prompt
+          </Button>,
+        ]}
+      >
+        <Paragraph type="secondary" style={{ marginBottom: 8, fontSize: 12 }}>
+          This is the system prompt for this meta-analysis step. The user prompt (with data) is built automatically.
+          Click "Reset to Default" to revert to the built-in prompt.
+        </Paragraph>
+        <Input.TextArea
+          rows={8}
+          value={metaPromptText}
+          onChange={e => setMetaPromptText(e.target.value)}
+          style={{ fontFamily: 'Consolas, monospace', fontSize: 12 }}
+        />
+        {metaPromptModal.metaType && metaPrompts[metaPromptModal.metaType]?.prompts?.[metaPromptModal.slotKey] &&
+          metaPromptText.trim() !== (metaPrompts[metaPromptModal.metaType]?.prompts?.[metaPromptModal.slotKey]?.default || '').trim() && (
+          <Tag color="orange" style={{ marginTop: 8 }}>Modified from default</Tag>
+        )}
+      </Modal>
     </div>
   )
 }
@@ -4138,7 +5782,7 @@ function DataUploadTab({ selectedProject, loadJobs }) {
 // Main Config Page
 // =====================================================
 export default function Config() {
-  const { projectId: contextProjectId, setProjectId: setContextProjectId, refreshRuns: refreshHeaderRuns } = useOutletContext()
+  const { projectId: contextProjectId, setProjectId: setContextProjectId, refreshRuns: refreshHeaderRuns, runId: contextRunId } = useOutletContext()
   const [projects, setProjects] = useState([])
   const [jobs, setJobs] = useState([])
   const [selectedProject, setSelectedProjectLocal] = useState(() => {
@@ -4185,7 +5829,7 @@ export default function Config() {
   // Poll jobs that are in-progress
   useEffect(() => {
     const hasActive = jobs.some(j =>
-      ['pending', 'discovering', 'previewing', 'filtering', 'scraping', 'running'].includes(j.status)
+      ['pending', 'discovering', 'fetching', 'filtering', 'scraping', 'running', 'combining'].includes(j.status)
     )
     if (hasActive) {
       pollRef.current = setInterval(loadJobs, 3000)
@@ -4229,7 +5873,7 @@ export default function Config() {
     {
       key: 'meta',
       label: 'Meta-Analysis',
-      children: <MetaAnalysisConfigTab selectedProject={selectedProject} />,
+      children: <MetaAnalysisConfigTab selectedProject={selectedProject} contextProjectId={contextProjectId} contextRunId={contextRunId} />,
     },
     {
       key: 'upload',

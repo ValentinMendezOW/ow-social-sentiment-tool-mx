@@ -83,15 +83,28 @@ def _update_job_db(job_id: str, **fields):
         session.close()
 
 
+def _normalize_status(status: str) -> str:
+    """Map legacy status names to their modern equivalents."""
+    return {"previewing": "fetching", "previewed": "fetched"}.get(status, status)
+
+
+def _normalize_phase(phase: str) -> str:
+    """Map legacy phase names to their modern equivalents."""
+    return {"preview": "fetch"}.get(phase, phase)
+
+
 def _manifest_overlay(job_dict: dict, manifest: dict) -> dict:
     """Overlay manifest data onto a job dict for more accurate real-time status."""
     if not manifest:
+        # Still normalize the job_dict even without manifest
+        job_dict["status"] = _normalize_status(job_dict.get("status", ""))
+        job_dict["phase"] = _normalize_phase(job_dict.get("phase", ""))
         return job_dict
     # Manifest is the source of truth for progress during active phases
-    m_status = manifest.get("status", "")
-    m_phase = manifest.get("phase", "")
-    db_status = job_dict.get("status", "")
-    db_phase = job_dict.get("phase", "")
+    m_status = _normalize_status(manifest.get("status", ""))
+    m_phase = _normalize_phase(manifest.get("phase", ""))
+    db_status = _normalize_status(job_dict.get("status", ""))
+    db_phase = _normalize_phase(job_dict.get("phase", ""))
 
     def _parse_preview_progress(value: str) -> tuple[int, int]:
         if not value or "/" not in value:
@@ -103,37 +116,43 @@ def _manifest_overlay(job_dict: dict, manifest: dict) -> dict:
             return (0, 0)
 
     # If manifest shows more progress than DB, use manifest values
-    phase_order = {"discover": 0, "preview": 1, "filter": 2, "review": 3, "scrape": 4, "done": 5}
+    phase_order = {"discover": 0, "fetch": 1, "filter": 2, "scrape": 3, "combine": 4, "done": 5}
     phase_ahead = phase_order.get(m_phase, -1) > phase_order.get(db_phase, -1)
     progress_ahead = (
-        manifest.get("total_previewed", 0) > job_dict.get("total_fetched", 0)
+        manifest.get("total_fetched", 0) > job_dict.get("total_fetched", 0)
         or manifest.get("total_relevant", 0) > job_dict.get("total_relevant", 0)
         or manifest.get("total_scraped", 0) > job_dict.get("total_scraped", 0)
     )
 
-    preview_done, preview_total = _parse_preview_progress(manifest.get("preview_progress", ""))
+    preview_done, preview_total = _parse_preview_progress(manifest.get("fetch_progress", "") or manifest.get("preview_progress", ""))
     if preview_total <= 0:
         preview_total = manifest.get("total_discovered", 0) or 0
-        preview_done = manifest.get("total_previewed", 0) or 0
-    preview_in_progress = m_phase == "preview" and preview_total > 0 and preview_done < preview_total
-    preview_completed = m_phase == "preview" and preview_total > 0 and preview_done >= preview_total
+        preview_done = manifest.get("total_fetched", 0) or manifest.get("total_previewed", 0) or 0
+    fetch_in_progress = m_phase == "fetch" and preview_total > 0 and preview_done < preview_total
+    fetch_completed = m_phase == "fetch" and preview_total > 0 and preview_done >= preview_total
+
+    # If manifest explicitly says "failed", respect it — don't override back to active
+    manifest_explicitly_failed = m_status == "failed"
 
     should_use_manifest = (
-        phase_ahead
-        or progress_ahead
-        or db_status == "pending"
-        or (db_status == "failed" and (preview_in_progress or m_status in {"previewing", "previewed"}))
+        not manifest_explicitly_failed
+        and (
+            phase_ahead
+            or progress_ahead
+            or db_status == "pending"
+            or (db_status == "failed" and (fetch_in_progress or m_status in {"fetching", "fetched"}))
+        )
     )
 
     if should_use_manifest:
         effective_phase = m_phase
         effective_status = m_status
 
-        # Detached preview may update progress while status lags.
-        if preview_in_progress and m_status in {"", "pending", "discovered", "failed"}:
-            effective_status = "previewing"
-        if preview_completed and m_status in {"", "pending", "discovered", "previewing"}:
-            effective_status = "previewed"
+        # Detached fetch may update progress while status lags.
+        if fetch_in_progress and m_status in {"", "pending", "discovered", "failed"}:
+            effective_status = "fetching"
+        if fetch_completed and m_status in {"", "pending", "discovered", "fetching"}:
+            effective_status = "fetched"
             effective_phase = "filter"
 
         if effective_status:
@@ -142,7 +161,7 @@ def _manifest_overlay(job_dict: dict, manifest: dict) -> dict:
             job_dict["phase"] = effective_phase
 
     job_dict["total_discovered"] = max(job_dict.get("total_discovered", 0), manifest.get("total_discovered", 0))
-    job_dict["total_fetched"] = max(job_dict.get("total_fetched", 0), manifest.get("total_previewed", 0))
+    job_dict["total_fetched"] = max(job_dict.get("total_fetched", 0), manifest.get("total_fetched", 0) or manifest.get("total_previewed", 0) or 0)
     job_dict["total_relevant"] = max(job_dict.get("total_relevant", 0), manifest.get("total_relevant", 0))
     job_dict["total_scraped"] = max(job_dict.get("total_scraped", 0), manifest.get("total_scraped", 0))
     # Discovery progress
@@ -152,6 +171,9 @@ def _manifest_overlay(job_dict: dict, manifest: dict) -> dict:
     job_dict["discover_progress"] = f"{manifest.get('sources_completed', 0)}/{total_sources}" if total_sources else ""
     if manifest.get("error") and not job_dict.get("error_message"):
         job_dict["error_message"] = manifest["error"]
+    # Final normalization — ensure no legacy names leak through
+    job_dict["status"] = _normalize_status(job_dict.get("status", ""))
+    job_dict["phase"] = _normalize_phase(job_dict.get("phase", ""))
     return job_dict
 
 
@@ -161,21 +183,23 @@ def _reconcile_manifest_from_files(job_id: str, project_id: int | None, manifest
     changed = False
     sdir = staging_path(job_id, project_id)
     discovered_file = sdir / "discovered.jsonl"
-    filtered_file = sdir / "filtered.jsonl"
-    scraped_urls_file = sdir / "scraped_urls.jsonl"
+    fetched_file = sdir / "fetched.jsonl"
+    index_file = sdir / "filter_index.jsonl"
+    scraped_file = sdir / "scraped.jsonl"
 
     discovered_items = read_jsonl(discovered_file) if discovered_file.exists() else []
-    filtered_items = read_jsonl(filtered_file) if filtered_file.exists() else []
-    scraped_items = read_jsonl(scraped_urls_file) if scraped_urls_file.exists() else []
+    fetched_items = read_jsonl(fetched_file) if fetched_file.exists() else []
+    index_items = read_jsonl(index_file) if index_file.exists() else []
+    scraped_items = read_jsonl(scraped_file) if scraped_file.exists() else []
 
     total_discovered = len(discovered_items)
-    total_previewed = sum(1 for it in discovered_items if it.get("preview_fetched"))
-    total_relevant = len(filtered_items)
+    total_fetched = len(fetched_items)
+    total_relevant = sum(1 for it in index_items if it.get("keep"))
     total_scraped = len(scraped_items)
 
     for key, val in (
         ("total_discovered", total_discovered),
-        ("total_previewed", total_previewed),
+        ("total_fetched", total_fetched),
         ("total_relevant", total_relevant),
         ("total_scraped", total_scraped),
     ):
@@ -184,30 +208,30 @@ def _reconcile_manifest_from_files(job_id: str, project_id: int | None, manifest
             changed = True
 
     if total_discovered > 0:
-        progress = f"{total_previewed}/{total_discovered}"
-        if out.get("preview_progress") != progress:
-            out["preview_progress"] = progress
+        progress = f"{total_fetched}/{total_discovered}"
+        if out.get("fetch_progress") != progress:
+            out["fetch_progress"] = progress
             changed = True
 
-    # If discovered file is actively changing, treat preview as running.
+    # If fetched file is actively changing, treat fetch as running
     recently_updated = False
-    if discovered_file.exists():
+    if fetched_file.exists():
         try:
-            age_secs = datetime.now(timezone.utc).timestamp() - discovered_file.stat().st_mtime
+            age_secs = datetime.now(timezone.utc).timestamp() - fetched_file.stat().st_mtime
             recently_updated = age_secs < 180
         except Exception:
             recently_updated = False
 
-    if total_discovered > 0 and total_previewed < total_discovered:
-        if (out.get("phase") in {"", "discover"}) and total_previewed > 0:
-            out["phase"] = "preview"
+    if total_discovered > 0 and total_fetched < total_discovered:
+        if (out.get("phase") in {"", "discover"}) and total_fetched > 0:
+            out["phase"] = "fetch"
             changed = True
-        if recently_updated and out.get("phase") == "preview" and out.get("status") in {"", "pending", "discovered", "failed"}:
-            out["status"] = "previewing"
+        if recently_updated and out.get("phase") == "fetch" and out.get("status") in {"", "pending", "discovered", "failed"}:
+            out["status"] = "fetching"
             changed = True
-    elif total_discovered > 0 and total_previewed >= total_discovered:
-        if out.get("phase") == "preview" and out.get("status") in {"", "pending", "discovered", "previewing"}:
-            out["status"] = "previewed"
+    elif total_discovered > 0 and total_fetched >= total_discovered:
+        if out.get("phase") == "fetch" and out.get("status") in {"", "pending", "discovered", "fetching"}:
+            out["status"] = "fetched"
             out["phase"] = "filter"
             changed = True
 
@@ -420,9 +444,9 @@ def get_job(job_id: str):
             return JobOut(
                 id=job_id, project_id=None, source_type=manifest.get("source_type", ""),
                 source_subtype=manifest.get("source_subtype", ""),
-                status=manifest.get("status", "unknown"), phase=manifest.get("phase", ""),
+                status=_normalize_status(manifest.get("status", "unknown")), phase=_normalize_phase(manifest.get("phase", "")),
                 total_discovered=manifest.get("total_discovered", 0),
-                total_fetched=manifest.get("total_previewed", 0),
+                total_fetched=manifest.get("total_fetched", 0) or manifest.get("total_previewed", 0),
                 total_relevant=manifest.get("total_relevant", 0),
                 total_scraped=manifest.get("total_scraped", 0),
                 error_message=manifest.get("error", ""),
@@ -529,10 +553,10 @@ def reset_job(job_id: str):
 # Phase -> (status to set, phase to set, files to keep in staging)
 _REWIND_MAP = {
     "discover": ("pending", "discover", set()),
-    "preview":  ("discovered", "preview", {"discovered.jsonl"}),
-    "filter":   ("previewed", "filter", {"discovered.jsonl", "scraped_urls.jsonl"}),
-    "review":   ("filtered", "review", {"discovered.jsonl", "scraped_urls.jsonl", "filtered.jsonl"}),
-    "scrape":   ("approved", "scrape", {"discovered.jsonl", "scraped_urls.jsonl", "filtered.jsonl"}),
+    "fetch":    ("discovered", "fetch", {"discovered.jsonl"}),
+    "filter":   ("fetched", "filter", {"discovered.jsonl", "fetched.jsonl"}),
+    "scrape":   ("filtered", "scrape", {"discovered.jsonl", "fetched.jsonl", "filter_index.jsonl"}),
+    "combine":  ("scraped", "combine", {"discovered.jsonl", "fetched.jsonl", "filter_index.jsonl", "scraped.jsonl"}),
 }
 
 @router.post("/{job_id}/rewind/{target_phase}")
@@ -546,43 +570,24 @@ def rewind_job(job_id: str, target_phase: str):
     sdir = staging_path(job_id, proj_id)
 
     # Remove files that belong to later phases
+    # Preserve: manifest.json, job log files, filter_archive dir, meta companion files
     if sdir.exists():
         for f in sdir.iterdir():
-            if f.name != "manifest.json" and f.name not in keep_files:
+            if f.is_dir():
+                continue  # never delete directories (filter_archive, etc.)
+            if f.name == "manifest.json" or f.name.startswith("job."):
+                continue
+            # Keep companion meta files if their data file is kept
+            if f.name.endswith(".meta.json"):
+                base = f.name.replace(".meta.json", ".jsonl")
+                if base in keep_files:
+                    continue
+            if f.name not in keep_files:
                 f.unlink(missing_ok=True)
 
-    # When rewinding to preview, back up enriched discovered.jsonl and strip
-    # fetch fields so every item gets re-fetched from scratch.
-    backup_count = 0
-    if target_phase == "preview" and sdir.exists():
-        disc_path = sdir / "discovered.jsonl"
-        if disc_path.exists():
-            import shutil
-            from datetime import datetime
-            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            backup = sdir / f"discovered_backup_{ts}.jsonl"
-            shutil.copy2(disc_path, backup)
-            # Strip preview enrichment fields so items get re-fetched
-            _PREVIEW_FIELDS = {
-                "preview_fetched", "body", "snippet", "author", "score",
-                "source_created_utc", "source_id", "comments",
-                "num_comments_fetched", "full_fetched", "comments_complete",
-                "top_comments",
-            }
-            cleaned = []
-            with open(disc_path, "r", encoding="utf-8") as fh:
-                for line in fh:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    item = json_mod.loads(line)
-                    for k in _PREVIEW_FIELDS:
-                        item.pop(k, None)
-                    cleaned.append(item)
-            with open(disc_path, "w", encoding="utf-8") as fh:
-                for item in cleaned:
-                    fh.write(json_mod.dumps(item, ensure_ascii=False) + "\n")
-            backup_count = len(cleaned)
+    # When rewinding to fetch, fetched.jsonl is removed by the file cleanup above
+    # (it's not in keep_files for "fetch"), so all items get re-fetched from scratch.
+    # discovered.jsonl remains untouched (read-only by fetch phase).
 
     # Update manifest.json so _manifest_overlay doesn't revert the rewind
     manifest = read_manifest(job_id, proj_id)
@@ -592,14 +597,16 @@ def rewind_job(job_id: str, target_phase: str):
         manifest.pop("error", None)
         if target_phase == "discover":
             manifest["total_discovered"] = 0
-            manifest["total_previewed"] = 0
+            manifest["total_fetched"] = 0
             manifest["total_relevant"] = 0
             manifest["total_scraped"] = 0
             manifest["sources_completed"] = 0
-        elif target_phase in ("preview", "filter"):
+        elif target_phase in ("fetch", "filter"):
             manifest["total_relevant"] = 0
             manifest["total_scraped"] = 0
-        elif target_phase in ("review", "scrape"):
+            if target_phase == "fetch":
+                manifest["total_fetched"] = 0
+        elif target_phase in ("scrape", "combine"):
             manifest["total_scraped"] = 0
         write_manifest(job_id, manifest, proj_id)
 
@@ -617,16 +624,19 @@ def rewind_job(job_id: str, target_phase: str):
         job.total_discovered = 0
         job.total_relevant = 0
         job.total_scraped = 0
-    elif target_phase in ("preview", "filter"):
+    elif target_phase in ("fetch", "filter"):
         job.total_relevant = 0
         job.total_scraped = 0
-    elif target_phase in ("review", "scrape"):
+        if target_phase == "fetch":
+            # Also clear fetched counter
+            pass  # already handled by manifest update above
+    elif target_phase in ("scrape", "combine"):
         job.total_scraped = 0
 
-    # Also reset total_previewed in manifest when rewinding to preview
-    if target_phase == "preview" and manifest:
-        manifest["total_previewed"] = 0
-        manifest.pop("preview_progress", None)
+    # Also reset total_fetched in manifest when rewinding to fetch
+    if target_phase == "fetch" and manifest:
+        manifest["total_fetched"] = 0
+        manifest.pop("fetch_progress", None)
         write_manifest(job_id, manifest, proj_id)
 
     session.commit()
@@ -643,6 +653,40 @@ def cancel_job_endpoint(job_id: str):
     from ...scraping.base import cancel_job as signal_cancel
     signal_cancel(job_id)
     return {"detail": "cancel signal sent"}
+
+
+@router.post("/{job_id}/force-fail")
+def force_fail_job(job_id: str):
+    """Mark a job as failed in both DB and manifest.
+
+    Use when a detached process has been killed externally but the manifest
+    still shows it as active, causing _manifest_overlay to override the DB status.
+    """
+    session = get_session()
+    try:
+        job = session.query(ScrapeJob).get(job_id)
+        if not job:
+            raise HTTPException(404, "Job not found")
+        old_status = job.status
+        job.status = "failed"
+        job.error_message = f"Manually stopped (was {old_status})"
+        session.commit()
+        proj_id = job.project_id
+    finally:
+        session.close()
+
+    # Also update manifest so _manifest_overlay doesn't revert us
+    sdir = staging_path(job_id, proj_id)
+    mpath = sdir / "manifest.json"
+    if mpath.exists():
+        try:
+            m = json_mod.loads(mpath.read_text(encoding="utf-8"))
+            m["status"] = "failed"
+            m["error"] = f"Manually stopped (was {old_status})"
+            mpath.write_text(json_mod.dumps(m, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+    return {"detail": "job marked as failed", "phase": job.phase}
 
 
 # -------------------------------------------------------
@@ -709,21 +753,22 @@ def fork_job(job_id: str, data: ForkRequest):
         source_type=parent.source_type,
         source_subtype=parent.source_subtype,
         source_config=json_mod.dumps(new_config),
-        status="previewed" if parent_manifest.get("phase") not in ("discover",) else "discovered",
-        phase="filter" if parent_manifest.get("phase") not in ("discover",) else "preview",
+        status="fetched" if parent_manifest.get("phase") not in ("discover",) else "discovered",
+        phase="filter" if parent_manifest.get("phase") not in ("discover",) else "fetch",
         total_discovered=parent_manifest.get("total_discovered", 0),
     )
     session.add(new_job)
     session.commit()
 
-    # Copy staging files (discovered.jsonl, manifest) — but NOT filtered.jsonl
+    # Copy staging files (discovered.jsonl, fetched.jsonl, manifest) — but NOT filter_index.jsonl
     parent_staging = staging_path(job_id, proj_id)
     new_staging = staging_path(new_id, proj_id)
     new_staging.mkdir(parents=True, exist_ok=True)
 
-    discovered_src = parent_staging / "discovered.jsonl"
-    if discovered_src.exists():
-        shutil.copy2(discovered_src, new_staging / "discovered.jsonl")
+    for fname in ("discovered.jsonl", "fetched.jsonl"):
+        src = parent_staging / fname
+        if src.exists():
+            shutil.copy2(src, new_staging / fname)
 
     # Write new manifest pointing at filter phase
     new_manifest = {
@@ -735,7 +780,7 @@ def fork_job(job_id: str, data: ForkRequest):
         "config": new_config,
         "status": new_job.status,
         "total_discovered": parent_manifest.get("total_discovered", 0),
-        "total_previewed": parent_manifest.get("total_previewed", 0),
+        "total_fetched": parent_manifest.get("total_fetched", 0) or parent_manifest.get("total_previewed", 0),
         "forked_from": job_id,
     }
     write_manifest(new_id, new_manifest, proj_id)
@@ -780,35 +825,54 @@ def resume_discover(job_id: str, background_tasks: BackgroundTasks):
 # -------------------------------------------------------
 @router.post("/{job_id}/preview")
 def trigger_preview(job_id: str, background_tasks: BackgroundTasks):
-    """Trigger the preview phase: fetch first page of each discovered thread."""
+    """Trigger the fetch phase: fetch first page of each discovered thread."""
     session = get_session()
     job = session.query(ScrapeJob).get(job_id)
     if not job:
         session.close()
         raise HTTPException(status_code=404, detail="Job not found")
-    job.status = "previewing"
-    job.phase = "preview"
+    job.status = "fetching"
+    job.phase = "fetch"
+    job.error_message = ""
     session.commit()
     proj_id = job.project_id
     session.close()
+    # Also clear error in manifest so _manifest_overlay doesn't re-surface it
+    manifest = read_manifest(job_id, proj_id) or {}
+    manifest.pop("error", None)
+    manifest["status"] = "fetching"
+    write_manifest(job_id, manifest, proj_id)
     background_tasks.add_task(_run_preview, job_id, proj_id)
-    return {"detail": "preview started"}
+    return {"detail": "fetch started"}
 
 
 # -------------------------------------------------------
-# Detached fetch — launches run_fetch.py in a new console window
+# Detached phase runner — launches run_phase.py in a new console window
 # -------------------------------------------------------
-class DetachedFetchRequest(BaseModel):
-    fetch_full: bool = False
-    fetch_top_n: int = 0
+class DetachedPhaseRequest(BaseModel):
+    phase: str = "fetch"
     workers: int = 4
     rate: float = 4.0
+    # Fetch-specific
+    fetch_full: bool = False
+    fetch_top_n: int = 0
     max_comments: int = 10
+    # Filter-specific
+    fresh: bool = False
 
-@router.post("/{job_id}/preview-detached")
-def trigger_preview_detached(job_id: str, opts: DetachedFetchRequest = DetachedFetchRequest()):
-    """Launch fetch phase in a separate console window that survives tool restarts."""
+# Keep legacy alias
+class DetachedFetchRequest(DetachedPhaseRequest):
+    pass
+
+@router.post("/{job_id}/run-detached")
+def trigger_detached_phase(job_id: str, opts: DetachedPhaseRequest = DetachedPhaseRequest()):
+    """Launch any pipeline phase in a separate console window that survives tool restarts."""
     import subprocess, sys
+
+    valid_phases = {"discover", "fetch", "filter", "scrape", "combine"}
+    if opts.phase not in valid_phases:
+        raise HTTPException(status_code=400, detail=f"Invalid phase: {opts.phase}")
+
     session = get_session()
     job = session.query(ScrapeJob).get(job_id)
     if not job:
@@ -816,26 +880,35 @@ def trigger_preview_detached(job_id: str, opts: DetachedFetchRequest = DetachedF
         raise HTTPException(status_code=404, detail="Job not found")
     session.close()
 
-    # Build command
-    project_root = Path(__file__).resolve().parents[3]  # src/api/routes -> project root
+    project_root = Path(__file__).resolve().parents[3]
     python = sys.executable
-    script = str(project_root / "run_fetch.py")
-    cmd = [python, script, job_id,
+    script = str(project_root / "run_phase.py")
+    cmd = [python, script, job_id, opts.phase,
            "--workers", str(opts.workers),
-           "--rate", str(opts.rate),
-           "--max-comments", str(opts.max_comments)]
-    if opts.fetch_full:
-        cmd.append("--full")
-    if opts.fetch_top_n > 0:
-        cmd.extend(["--top-n", str(opts.fetch_top_n)])
+           "--rate", str(opts.rate)]
 
-    # Launch in new console window (Windows: CREATE_NEW_CONSOLE)
+    if opts.phase == "fetch":
+        cmd.extend(["--max-comments", str(opts.max_comments)])
+        if opts.fetch_full:
+            cmd.append("--full")
+        if opts.fetch_top_n > 0:
+            cmd.extend(["--top-n", str(opts.fetch_top_n)])
+    if opts.phase == "filter" and opts.fresh:
+        cmd.append("--fresh")
+
     creation_flags = 0
     if sys.platform == "win32":
         creation_flags = subprocess.CREATE_NEW_CONSOLE
     subprocess.Popen(cmd, cwd=str(project_root), creationflags=creation_flags)
 
-    return {"detail": f"Detached fetch launched in new console (job {job_id})"}
+    return {"detail": f"Detached {opts.phase} launched in new console (job {job_id})"}
+
+
+@router.post("/{job_id}/preview-detached")
+def trigger_preview_detached(job_id: str, opts: DetachedFetchRequest = DetachedFetchRequest()):
+    """Legacy endpoint — redirects to generic detached runner for fetch phase."""
+    opts.phase = "fetch"
+    return trigger_detached_phase(job_id, opts)
 
 
 # -------------------------------------------------------
@@ -843,17 +916,16 @@ def trigger_preview_detached(job_id: str, opts: DetachedFetchRequest = DetachedF
 # -------------------------------------------------------
 @router.post("/{job_id}/ingest-preview")
 def ingest_preview(job_id: str):
-    """Ingest fetched/previewed items from discovered.jsonl into the RawPost
-    table so analysis can run on them before the full scrape phase.
+    """Ingest fetched items from fetched.jsonl into the RawPost
+    table so analysis can run on them before the combine phase.
     Posts are created with scrape_status='partial'. Already-ingested URLs
     are skipped (idempotent)."""
     from ...db.models import RawPost
     from datetime import datetime as dt, timezone as tz
 
     proj_id = _job_project_id(job_id)
-    discovered_file = staging_path(job_id, proj_id) / "discovered.jsonl"
-    items = read_jsonl(discovered_file)
-    fetched = [it for it in items if it.get("preview_fetched")]
+    fetched_file = staging_path(job_id, proj_id) / "fetched.jsonl"
+    fetched = read_jsonl(fetched_file) if fetched_file.exists() else []
     if not fetched:
         raise HTTPException(status_code=400, detail="No fetched items to ingest")
 
@@ -911,9 +983,15 @@ def ingest_preview(job_id: str):
 # -------------------------------------------------------
 # Filter phase
 # -------------------------------------------------------
+class FilterRequest(BaseModel):
+    fresh: bool = False  # True = archive current index & re-run from scratch
+
 @router.post("/{job_id}/filter")
-def trigger_filter(job_id: str, background_tasks: BackgroundTasks):
-    """Trigger the LLM relevance filter phase."""
+def trigger_filter(job_id: str, body: FilterRequest = FilterRequest(),
+                   background_tasks: BackgroundTasks = None):
+    """Trigger the relevance filter phase.
+    fresh=True archives the current filter_index and re-runs on all items.
+    fresh=False (default) continues where the last run left off."""
     session = get_session()
     job = session.query(ScrapeJob).get(job_id)
     if not job:
@@ -924,37 +1002,316 @@ def trigger_filter(job_id: str, background_tasks: BackgroundTasks):
     session.commit()
     project_id = job.project_id
     session.close()
-    background_tasks.add_task(_run_filter, job_id, project_id)
-    return {"detail": "filter started"}
+    background_tasks.add_task(_run_filter, job_id, project_id, fresh=body.fresh)
+    return {"detail": f"filter started (fresh={body.fresh})"}
 
 
 # -------------------------------------------------------
-# Review: return discovered + filter results for user review
+# Filter runs — list archived + active index metadata
+# -------------------------------------------------------
+@router.get("/{job_id}/filter-runs")
+def list_filter_runs(job_id: str):
+    """List all filter runs (archived + active) with their metadata."""
+    proj_id = _job_project_id(job_id)
+    sdir = staging_path(job_id, proj_id)
+
+    runs = []
+
+    # Active index
+    meta_file = sdir / "filter_index.meta.json"
+    index_file = sdir / "filter_index.jsonl"
+    if meta_file.exists():
+        try:
+            meta = json_mod.loads(meta_file.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+        meta["run_id"] = "active"
+        meta["is_active"] = True
+        if index_file.exists() and "total_items" not in meta:
+            items = read_jsonl(index_file)
+            meta["total_items"] = len(items)
+            meta["total_kept"] = sum(1 for r in items if r.get("keep"))
+        runs.append(meta)
+    elif index_file.exists():
+        # Index exists without metadata (legacy)
+        items = read_jsonl(index_file)
+        runs.append({
+            "run_id": "active",
+            "is_active": True,
+            "mode": "unknown",
+            "total_items": len(items),
+            "total_kept": sum(1 for r in items if r.get("keep")),
+        })
+
+    # Archived runs
+    archive_dir = sdir / "filter_archive"
+    if archive_dir.exists():
+        for f in sorted(archive_dir.iterdir(), reverse=True):
+            if f.suffix == ".jsonl":
+                run_id = f.stem
+                meta_path = archive_dir / f"{run_id}.meta.json"
+                if meta_path.exists():
+                    try:
+                        meta = json_mod.loads(meta_path.read_text(encoding="utf-8"))
+                    except Exception:
+                        meta = {}
+                else:
+                    meta = {}
+                meta["run_id"] = run_id
+                meta["is_active"] = False
+                if "total_items" not in meta:
+                    items = read_jsonl(f)
+                    meta["total_items"] = len(items)
+                    meta["total_kept"] = sum(1 for r in items if r.get("keep"))
+                runs.append(meta)
+
+    return {"runs": runs}
+
+
+@router.post("/{job_id}/filter-select/{run_id}")
+def select_filter_run(job_id: str, run_id: str):
+    """Restore an archived filter run as the active index.
+    Archives the current active index first (if any)."""
+    import shutil
+    proj_id = _job_project_id(job_id)
+    sdir = staging_path(job_id, proj_id)
+    archive_dir = sdir / "filter_archive"
+
+    src_index = archive_dir / f"{run_id}.jsonl"
+    src_meta = archive_dir / f"{run_id}.meta.json"
+    if not src_index.exists():
+        raise HTTPException(status_code=404, detail=f"Archived run '{run_id}' not found")
+
+    # Archive current active index first
+    active_index = sdir / "filter_index.jsonl"
+    if active_index.exists():
+        from ...scraping.reddit import RedditScraper
+        RedditScraper._archive_filter_index(sdir)
+
+    # Copy archived run to active
+    shutil.copy2(src_index, sdir / "filter_index.jsonl")
+    if src_meta.exists():
+        shutil.copy2(src_meta, sdir / "filter_index.meta.json")
+
+    # Update manifest + DB counters
+    items = read_jsonl(sdir / "filter_index.jsonl")
+    total_kept = sum(1 for r in items if r.get("keep"))
+
+    manifest = read_manifest(job_id, proj_id) or {}
+    manifest["total_relevant"] = total_kept
+    manifest["status"] = "filtered"
+    manifest["phase"] = "scrape"
+    write_manifest(job_id, manifest, proj_id)
+
+    _update_job_db(job_id, total_relevant=total_kept, status="filtered", phase="scrape")
+
+    return {"detail": f"Restored filter run '{run_id}' as active ({total_kept} kept items)",
+            "total_relevant": total_kept}
+
+
+# -------------------------------------------------------
+# Skip filter — mark all fetched items as relevant
+# -------------------------------------------------------
+@router.post("/{job_id}/skip-filter")
+def skip_filter(job_id: str):
+    """Skip the filter phase entirely. Creates a filter_index with all
+    fetched items marked as keep=True and advances to the scrape phase."""
+    from datetime import datetime, timezone
+
+    proj_id = _job_project_id(job_id)
+    sdir = staging_path(job_id, proj_id)
+    fetched_file = sdir / "fetched.jsonl"
+    index_file = sdir / "filter_index.jsonl"
+    meta_file = sdir / "filter_index.meta.json"
+
+    fetched = read_jsonl(fetched_file) if fetched_file.exists() else []
+    if not fetched:
+        raise HTTPException(status_code=400, detail="No fetched items — run fetch first")
+
+    # Archive existing filter index if present
+    if index_file.exists():
+        from ...scraping.reddit import RedditScraper
+        RedditScraper._archive_filter_index(sdir)
+
+    # Create all-keep index
+    now = datetime.now(timezone.utc).isoformat()
+    entries = []
+    for item in fetched:
+        entries.append({
+            "url": item["url"],
+            "title": item.get("title", ""),
+            "snippet": item.get("snippet", ""),
+            "keep": True,
+            "confidence": 1.0,
+            "method": "skip",
+            "reason": "Filter skipped — all items included",
+            "keyword_matches": [],
+        })
+    write_jsonl(index_file, entries)
+
+    # Write metadata
+    meta = {
+        "mode": "skip",
+        "threshold": 0,
+        "keywords": [],
+        "prompt": "",
+        "topics": [],
+        "started_at": now,
+        "completed_at": now,
+        "total_items": len(entries),
+        "total_kept": len(entries),
+    }
+    meta_file.write_text(json_mod.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    # Update manifest + DB
+    manifest = read_manifest(job_id, proj_id) or {}
+    manifest["total_relevant"] = len(entries)
+    manifest["status"] = "filtered"
+    manifest["phase"] = "scrape"
+    write_manifest(job_id, manifest, proj_id)
+
+    _update_job_db(job_id, total_relevant=len(entries), status="filtered", phase="scrape")
+
+    return {"detail": f"Filter skipped — all {len(entries)} fetched items marked relevant",
+            "total_relevant": len(entries)}
+
+
+# -------------------------------------------------------
+# Pipeline tally — detailed snapshot from staging files
+# -------------------------------------------------------
+@router.get("/{job_id}/pipeline-tally")
+def pipeline_tally(job_id: str):
+    """Compute a detailed tally/snapshot of the pipeline state from staging files.
+    Uses fast regex extraction for large JSONL files (discovered/fetched) to avoid
+    expensive full-JSON parsing of multi-hundred-MB files.
+    Handles both new-format (fetched.jsonl) and legacy (inline in discovered.jsonl)."""
+    import re as _re
+    proj_id = _job_project_id(job_id)
+    sdir = staging_path(job_id, proj_id)
+
+    discovered_file = sdir / "discovered.jsonl"
+    fetched_file = sdir / "fetched.jsonl"
+    index_file = sdir / "filter_index.jsonl"
+    scraped_file = sdir / "scraped.jsonl"
+
+    # Small files: regular read_jsonl is fine
+    index = read_jsonl(index_file) if index_file.exists() else []
+    scraped = read_jsonl(scraped_file) if scraped_file.exists() else []
+    scraped_urls = {it["url"] for it in scraped}
+
+    _url_re = _re.compile(rb'"url"\s*:\s*"(https?://[^"]*)"')
+    _ff_re = _re.compile(rb'"full_fetched"\s*:\s*true')
+
+    if fetched_file.exists():
+        # ---- Fast regex path: stream large files extracting only needed fields ----
+
+        # Discovered: count all non-empty lines, extract URLs
+        total_discovered = 0
+        discovered_urls: set[bytes] = set()
+        if discovered_file.exists():
+            with open(discovered_file, "rb") as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+                    total_discovered += 1
+                    m = _url_re.search(line)
+                    if m:
+                        discovered_urls.add(m.group(1))
+
+        # Fetched: extract URL + full_fetched flag
+        fetched_urls: set[bytes] = set()
+        fetched_complete = 0
+        fetched_incomplete = 0
+        fetched_full: dict[bytes, bool] = {}
+        with open(fetched_file, "rb") as f:
+            for line in f:
+                m = _url_re.search(line)
+                if not m:
+                    continue
+                url = m.group(1)
+                fetched_urls.add(url)
+                is_full = bool(_ff_re.search(line))
+                fetched_full[url] = is_full
+                if is_full:
+                    fetched_complete += 1
+                else:
+                    fetched_incomplete += 1
+
+        total_fetched = len(fetched_urls)
+        not_yet_fetched = len(discovered_urls - fetched_urls)
+    else:
+        # ---- Legacy path: fetched data is inline in discovered.jsonl ----
+        discovered = read_jsonl(discovered_file) if discovered_file.exists() else []
+        total_discovered = len(discovered)
+        fetched = [it for it in discovered if it.get("preview_fetched") or it.get("body") or it.get("comments")]
+        fetched_urls_str = {it["url"] for it in fetched}
+        fetched_complete = sum(1 for it in fetched if it.get("full_fetched"))
+        fetched_incomplete = len(fetched) - fetched_complete
+        not_yet_fetched = sum(1 for d in discovered if d["url"] not in fetched_urls_str)
+        total_fetched = len(fetched)
+        fetched_full = {it["url"].encode(): bool(it.get("full_fetched")) for it in fetched}
+
+    # Filter breakdown
+    filtered_in = sum(1 for r in index if r.get("keep"))
+    filtered_out = sum(1 for r in index if not r.get("keep"))
+
+    # Of filtered-in, how many are complete vs incomplete
+    kept_complete = 0
+    kept_incomplete = 0
+    kept_scraped = 0
+    for r in index:
+        if not r.get("keep"):
+            continue
+        url_b = r["url"].encode()
+        if fetched_full.get(url_b):
+            kept_complete += 1
+        else:
+            kept_incomplete += 1
+        if r["url"] in scraped_urls:
+            kept_scraped += 1
+
+    return {
+        "total_discovered": total_discovered,
+        "not_yet_fetched": not_yet_fetched,
+        "total_fetched": total_fetched,
+        "fetched_complete": fetched_complete,
+        "fetched_incomplete": fetched_incomplete,
+        "total_filtered": len(index),
+        "filtered_in": filtered_in,
+        "filtered_out": filtered_out,
+        "kept_complete": kept_complete,
+        "kept_incomplete": kept_incomplete,
+        "kept_scraped": kept_scraped,
+        "total_scraped": len(scraped),
+    }
+
+
+# -------------------------------------------------------
+# Review: return fetched + filter results for user review
 # -------------------------------------------------------
 @router.get("/{job_id}/review", response_model=list[ReviewItem])
 def get_review_items(job_id: str):
     """Get the filtered items for user review/approval."""
     proj_id = _job_project_id(job_id)
-    discovered = read_jsonl(staging_path(job_id, proj_id) / "discovered.jsonl")
-    filtered = read_jsonl(staging_path(job_id, proj_id) / "filtered.jsonl")
+    sdir = staging_path(job_id, proj_id)
+    fetched = read_jsonl(sdir / "fetched.jsonl") if (sdir / "fetched.jsonl").exists() else []
+    index = read_jsonl(sdir / "filter_index.jsonl") if (sdir / "filter_index.jsonl").exists() else []
 
-    # Build URL -> filter result map
-    filter_map = {r["url"]: r for r in filtered}
+    index_map = {r["url"]: r for r in index}
 
     items = []
-    for d in discovered:
-        f = filter_map.get(d["url"], {})
-        # Derive top_comments from structured comments, fall back to legacy field
+    for d in fetched:
+        f = index_map.get(d["url"], {})
         comments_list = d.get("comments", [])
-        top_comments = [c.get("body", "") for c in comments_list[:20] if c.get("body")] if comments_list else d.get("top_comments", [])
+        top_comments = [c.get("body", "") for c in comments_list[:20] if c.get("body")] if comments_list else []
         items.append(ReviewItem(
             url=d["url"],
             title=d.get("title", ""),
             snippet=d.get("snippet", ""),
             body=d.get("body", ""),
             top_comments=top_comments,
-            relevant=f.get("relevant", False),
-            relevance_score=f.get("relevance_score", 0.0),
+            relevant=f.get("keep", False),
+            relevance_score=f.get("confidence", 0.0),
             reason=f.get("reason", ""),
             user_override=f.get("user_override"),
         ))
@@ -963,45 +1320,42 @@ def get_review_items(job_id: str):
 
 @router.post("/{job_id}/approve")
 def approve_items(job_id: str, data: ApproveRequest):
-    """Apply user overrides to filtered items and proceed to scrape phase."""
+    """Apply user overrides to filter_index.jsonl and update kept count."""
     proj_id = _job_project_id(job_id)
-    filtered_file = staging_path(job_id, proj_id) / "filtered.jsonl"
-    items = read_jsonl(filtered_file)
+    index_file = staging_path(job_id, proj_id) / "filter_index.jsonl"
+    items = read_jsonl(index_file) if index_file.exists() else []
 
     if not items:
         raise HTTPException(status_code=400, detail="No filtered items found. Run filter first.")
 
     # Apply overrides
-    approved_count = 0
+    kept_count = 0
     for item in items:
         url = item["url"]
         if url in data.overrides:
             item["user_override"] = data.overrides[url]
-            item["relevant"] = data.overrides[url]
-        if item.get("relevant"):
-            approved_count += 1
+        if item.get("user_override") is True or (item.get("user_override") is None and item.get("keep")):
+            kept_count += 1
 
-    write_jsonl(filtered_file, items)
+    write_jsonl(index_file, items)
 
     # Update job status
     session = get_session()
     job = session.query(ScrapeJob).get(job_id)
     if job:
-        job.total_relevant = approved_count
-        job.status = "approved"
-        job.phase = "scrape"
+        job.total_relevant = kept_count
         session.commit()
     session.close()
 
-    return {"detail": "approved", "total_relevant": approved_count}
+    return {"detail": "overrides saved", "total_relevant": kept_count}
 
 
 # -------------------------------------------------------
-# Scrape phase
+# Scrape phase (incremental comments)
 # -------------------------------------------------------
 @router.post("/{job_id}/scrape")
 def trigger_scrape(job_id: str, background_tasks: BackgroundTasks):
-    """Trigger the full scrape phase."""
+    """Trigger the incremental scrape phase (fetch missing comments)."""
     session = get_session()
     job = session.query(ScrapeJob).get(job_id)
     if not job:
@@ -1009,19 +1363,45 @@ def trigger_scrape(job_id: str, background_tasks: BackgroundTasks):
         raise HTTPException(status_code=404, detail="Job not found")
     job.status = "scraping"
     job.phase = "scrape"
+    job.error_message = ""
     session.commit()
     proj_id = job.project_id
     session.close()
+    # Clear error in manifest so it doesn't resurface
+    manifest = read_manifest(job_id, proj_id) or {}
+    manifest.pop("error", None)
+    manifest["status"] = "scraping"
+    write_manifest(job_id, manifest, proj_id)
     background_tasks.add_task(_run_scrape, job_id, proj_id)
     return {"detail": "scrape started"}
 
 
 # -------------------------------------------------------
-# Run-All: discover → preview → filter → scrape
+# Combine phase (merge to raw files + DB)
+# -------------------------------------------------------
+@router.post("/{job_id}/combine")
+def trigger_combine(job_id: str, background_tasks: BackgroundTasks):
+    """Trigger the combine phase: merge data into raw files + DB."""
+    session = get_session()
+    job = session.query(ScrapeJob).get(job_id)
+    if not job:
+        session.close()
+        raise HTTPException(status_code=404, detail="Job not found")
+    job.status = "combining"
+    job.phase = "combine"
+    session.commit()
+    proj_id = job.project_id
+    session.close()
+    background_tasks.add_task(_run_combine, job_id, proj_id)
+    return {"detail": "combine started"}
+
+
+# -------------------------------------------------------
+# Run-All: discover → fetch → filter → scrape → combine
 # -------------------------------------------------------
 @router.post("/{job_id}/run-all")
 def trigger_run_all(job_id: str, background_tasks: BackgroundTasks):
-    """Run discover → preview → filter → scrape in sequence (no review pause)."""
+    """Run discover → fetch → filter → scrape → combine in sequence."""
     session = get_session()
     job = session.query(ScrapeJob).get(job_id)
     if not job:
@@ -1225,6 +1605,8 @@ class PipelineRunRequest(BaseModel):
     run_name: str = ""
     use_preview: bool = False  # Use fetched preview data instead of scraped DB posts
     tag_filter: list[int] = []  # TagDefinition IDs — only analyze threads matching ALL these tags
+    sample_size: int = 0  # 0 = all threads; >0 = random sample of N threads
+    continue_run_id: int = 0  # If >0, skip threads already analyzed in this run
 
 
 @router.post("/run-pipeline")
@@ -1276,7 +1658,7 @@ def trigger_pipeline_run(data: PipelineRunRequest, background_tasks: BackgroundT
         "run_name": run_name, "progress": 0, "total": 0,
     }), encoding="utf-8")
 
-    background_tasks.add_task(_run_modular_pipeline, data.project_id, run_id, data.use_preview, data.tag_filter)
+    background_tasks.add_task(_run_modular_pipeline, data.project_id, run_id, data.use_preview, data.tag_filter, sample_size=data.sample_size, continue_run_id=data.continue_run_id)
     return {"detail": "pipeline started", "run_id": run_id, "run_name": run_name}
 
 
@@ -1287,6 +1669,8 @@ class CombinedRunRequest(BaseModel):
     use_llm_topics: bool = False
     use_preview: bool = False
     tag_filter: list[int] = []
+    sample_size: int = 0
+    continue_run_id: int = 0
 
 
 @router.post("/run-combined")
@@ -1377,6 +1761,7 @@ def trigger_combined_run(data: CombinedRunRequest, background_tasks: BackgroundT
         data.classic_steps, data.use_llm_topics,
         data.use_preview, data.tag_filter,
         has_pipeline, has_classic,
+        data.sample_size, data.continue_run_id,
     )
     return {"detail": "combined analysis started", "run_id": run_id, "run_name": run_name}
 
@@ -1457,6 +1842,8 @@ def get_pipeline_results(run_id: int):
                 "raw_post_id": r.raw_post_id,
                 "created_date": str(_created_date) if _created_date else None,
                 "subreddit": post.subreddit if post else "",
+                "score": post.score if post else 0,
+                "num_comments": post.num_comments if post else 0,
                 "analyses": [],
             }
         threads_map[thread_key]["analyses"].append(entry)
@@ -1533,10 +1920,12 @@ def get_pipeline_results(run_id: int):
     return {"threads": threads, "meta": meta, "count": len(threads)}
 
 
-def _extract_meta(analysis_type: str, result: dict,
+def _extract_meta(analysis_type: str, result,
                   sentiments: list, entities_seen: dict,
                   topics_seen: dict, dimension_agg: dict):
     """Extract meta-analysis data from a single result dict."""
+    if not isinstance(result, dict):
+        return
     if analysis_type == "sentiment":
         # New schema: items array with source_type
         items = result.get("items") or []
@@ -1616,14 +2005,14 @@ def _extract_meta(analysis_type: str, result: dict,
 # -------------------------------------------------------
 # Data explorer
 # -------------------------------------------------------
-def _compute_item_stage(url: str, fetched: bool, filter_map: dict, scraped_set: set) -> str:
+def _compute_item_stage(url: str, fetched_set: set, index_map: dict, scraped_set: set) -> str:
     """Return per-item pipeline stage: discovered → fetched → irrelevant/relevant → scraped."""
     if url in scraped_set:
         return "scraped"
-    f = filter_map.get(url)
+    f = index_map.get(url)
     if f is not None:
-        return "relevant" if f.get("relevant") else "irrelevant"
-    if fetched:
+        return "relevant" if f.get("keep") else "irrelevant"
+    if url in fetched_set:
         return "fetched"
     return "discovered"
 
@@ -1647,15 +2036,29 @@ def get_discovered_items(
 
     items = read_jsonl(discovered_file)
 
-    # Build filter & scraped lookup maps
-    filter_map = {r["url"]: r for r in read_jsonl(base / "filtered.jsonl")}
-    scraped_set = {r["url"] for r in read_jsonl(base / "scraped_urls.jsonl")}
+    # Build lookup maps from separate pipeline files
+    fetched_file = base / "fetched.jsonl"
+    fetched_items = read_jsonl(fetched_file) if fetched_file.exists() else []
+    fetched_set = {it["url"] for it in fetched_items}
+    fetched_map = {it["url"]: it for it in fetched_items}
 
-    # Enrich each item with stage
+    index_file = base / "filter_index.jsonl"
+    index_items = read_jsonl(index_file) if index_file.exists() else []
+    index_map = {r["url"]: r for r in index_items}
+
+    scraped_file = base / "scraped.jsonl"
+    scraped_set = {r["url"] for r in read_jsonl(scraped_file)} if scraped_file.exists() else set()
+
+    # Enrich each item with stage + fetched data
     for it in items:
-        it["stage"] = _compute_item_stage(
-            it.get("url", ""), it.get("preview_fetched", False), filter_map, scraped_set
-        )
+        url = it.get("url", "")
+        it["stage"] = _compute_item_stage(url, fetched_set, index_map, scraped_set)
+        # Merge fetched enrichment data for display
+        ft = fetched_map.get(url)
+        if ft:
+            for key in ("body", "snippet", "author", "comments", "full_fetched"):
+                if key in ft and key not in it:
+                    it[key] = ft[key]
 
     # Stage counts (before filtering, for the UI badges)
     stage_counts = {}
@@ -1695,10 +2098,9 @@ def get_discovered_items(
     # Build response
     result = []
     for it in page_items:
-        f = filter_map.get(it.get("url", ""), {})
-        # Derive top_comments from structured comments, fall back to legacy field
+        f = index_map.get(it.get("url", ""), {})
         comments_list = it.get("comments", [])
-        top_comments = [c.get("body", "") for c in comments_list[:20] if c.get("body")] if comments_list else it.get("top_comments", [])
+        top_comments = [c.get("body", "") for c in comments_list[:20] if c.get("body")] if comments_list else []
         result.append({
             "url": it.get("url", ""),
             "title": it.get("title", ""),
@@ -1709,12 +2111,12 @@ def get_discovered_items(
             "num_comments": it.get("num_comments", 0),
             "subreddit": it.get("subreddit", ""),
             "source_created_date": it.get("source_created_date"),
-            "preview_fetched": it.get("preview_fetched", False),
+            "preview_fetched": it.get("url", "") in fetched_set,
             "full_fetched": it.get("full_fetched", False),
-            "comments_complete": it.get("comments_complete", False),
+            "comments_complete": it.get("full_fetched", False),
             "num_comments_fetched": it.get("num_comments_fetched", 0),
             "stage": it["stage"],
-            "relevance_score": f.get("relevance_score"),
+            "relevance_score": f.get("confidence"),
             "relevance_reason": f.get("reason"),
         })
 
@@ -1763,7 +2165,7 @@ async def stream_job_logs(job_id: str):
             if idle_count > 0 and idle_count % 10 == 0:
                 manifest = read_manifest(job_id, proj_id)
                 status = manifest.get("status", "") if manifest else ""
-                if status in ("done", "failed", "discovered", "previewed", "filtered", "approved"):
+                if status in ("done", "failed", "discovered", "fetched", "filtered", "scraped"):
                     # Send final status and close
                     yield f"data: [JOB {status.upper()}]\n\n"
                     break
@@ -1840,11 +2242,11 @@ def _run_discover(job_id: str, source_type: str, config: dict, project_id: int =
 
 
 def _run_preview(job_id: str, project_id: int = None):
-    """Background task: fetch first page of each thread."""
+    """Background task: fetch content of each discovered thread."""
     from ...scraping.base import get_cancel_event, clear_cancel_event, CancelledError
     jlog = _get_job_logger(job_id, project_id)
     jlog.info("Starting fetch phase — downloading full post body and top comments for each thread...")
-    _update_job_db(job_id, status="previewing", phase="preview")
+    _update_job_db(job_id, status="fetching", phase="fetch")
     cancel_evt = get_cancel_event(job_id)
 
     try:
@@ -1854,15 +2256,15 @@ def _run_preview(job_id: str, project_id: int = None):
         rate = config.get("rate_limit", 2.5)
         scraper = RedditScraper(rate_limit_seconds=rate, max_workers=workers,
                                 cancel_event=cancel_evt)
-        previewed = scraper.preview_threads(job_id=job_id, max_comments=config.get("max_comments", 10),
+        fetched = scraper.preview_threads(job_id=job_id, max_comments=config.get("max_comments", 10),
                                             project_id=project_id,
                                             fetch_top_n=config.get("fetch_top_n", 0),
                                             fetch_full=config.get("fetch_full", False))
-        jlog.info(f"Fetch complete: {previewed} threads fetched")
-        _update_job_db(job_id, status="previewed", phase="filter")
+        jlog.info(f"Fetch complete: {fetched} threads fetched")
+        _update_job_db(job_id, status="fetched", phase="filter")
     except CancelledError:
         jlog.info("Fetch cancelled by user — progress saved, you can resume later")
-        _update_job_db(job_id, status="discovered")
+        _update_job_db(job_id, status="discovered", error_message="")
     except Exception as e:
         jlog.error(f"Fetch failed: {e}")
         _update_job_db(job_id, status="failed", error_message=str(e))
@@ -1871,11 +2273,11 @@ def _run_preview(job_id: str, project_id: int = None):
         _cleanup_job_logger(job_id)
 
 
-def _run_filter(job_id: str, project_id: int):
-    """Background task: run LLM relevance filter."""
+def _run_filter(job_id: str, project_id: int, fresh: bool = False):
+    """Background task: run relevance filter (keyword/LLM/combined)."""
     from ...scraping.base import get_cancel_event, clear_cancel_event, CancelledError
     jlog = _get_job_logger(job_id, project_id)
-    jlog.info("Starting LLM filter phase...")
+    jlog.info(f"Starting filter phase (fresh={fresh})...")
     _update_job_db(job_id, status="filtering", phase="filter")
     cancel_evt = get_cancel_event(job_id)
 
@@ -1888,12 +2290,15 @@ def _run_filter(job_id: str, project_id: int):
             relevance_prompt=config.get("filter_prompt", ""),
             threshold=config.get("relevance_threshold", 0.5),
             extra_topics=config.get("filter_topics", []),
+            filter_mode=config.get("filter_mode", "llm"),
+            filter_keywords=config.get("filter_keywords", []),
+            fresh=fresh,
         )
         jlog.info(f"Filter complete: {relevant} relevant threads")
-        _update_job_db(job_id, total_relevant=relevant, status="filtered", phase="review")
+        _update_job_db(job_id, total_relevant=relevant, status="filtered", phase="scrape")
     except CancelledError:
         jlog.info("Filter cancelled by user")
-        _update_job_db(job_id, status="previewed")
+        _update_job_db(job_id, status="fetched")
     except Exception as e:
         jlog.error(f"Filter failed: {e}")
         _update_job_db(job_id, status="failed", error_message=str(e))
@@ -1903,10 +2308,10 @@ def _run_filter(job_id: str, project_id: int):
 
 
 def _run_scrape(job_id: str, project_id: int = None):
-    """Background task: scrape full content of approved threads."""
+    """Background task: scrape incremental comments for incomplete threads."""
     from ...scraping.base import get_cancel_event, clear_cancel_event, CancelledError
     jlog = _get_job_logger(job_id, project_id)
-    jlog.info("Starting full scrape phase...")
+    jlog.info("Starting incremental scrape phase...")
     _update_job_db(job_id, status="scraping", phase="scrape")
     cancel_evt = get_cancel_event(job_id)
 
@@ -1918,8 +2323,8 @@ def _run_scrape(job_id: str, project_id: int = None):
         scraper = RedditScraper(rate_limit_seconds=rate, max_workers=workers,
                                 cancel_event=cancel_evt)
         scraped = scraper.scrape_full(job_id=job_id, project_id=project_id)
-        jlog.info(f"Scrape complete: {scraped} posts saved to DB")
-        _update_job_db(job_id, total_scraped=scraped, status="done", phase="done")
+        jlog.info(f"Scrape complete: {scraped} total kept items")
+        _update_job_db(job_id, total_scraped=scraped, status="scraped", phase="combine")
     except CancelledError:
         jlog.info("Scrape cancelled by user — progress saved, you can resume later")
         _update_job_db(job_id, status="filtered")
@@ -1931,10 +2336,39 @@ def _run_scrape(job_id: str, project_id: int = None):
         _cleanup_job_logger(job_id)
 
 
-def _run_full_pipeline(job_id: str, source_type: str, config: dict, project_id: int):
-    """Run discover → fetch → filter → scrape sequentially."""
+def _run_combine(job_id: str, project_id: int = None):
+    """Background task: combine filtered data into raw files + DB."""
+    from ...scraping.base import get_cancel_event, clear_cancel_event, CancelledError
     jlog = _get_job_logger(job_id, project_id)
-    jlog.info("Starting full pipeline (discover → fetch → filter → scrape)...")
+    jlog.info("Starting combine phase — merging data into DB + raw files...")
+    _update_job_db(job_id, status="combining", phase="combine")
+    cancel_evt = get_cancel_event(job_id)
+
+    try:
+        config = _load_job_config(job_id)
+        from ...scraping.reddit import RedditScraper
+        scraper = RedditScraper(cancel_event=cancel_evt)
+        combined = scraper.combine(
+            job_id=job_id, project_id=project_id,
+            confidence_threshold=config.get("relevance_threshold", 0.5),
+        )
+        jlog.info(f"Combine complete: {combined} posts written to DB")
+        _update_job_db(job_id, total_scraped=combined, status="done", phase="done")
+    except CancelledError:
+        jlog.info("Combine cancelled by user")
+        _update_job_db(job_id, status="scraped")
+    except Exception as e:
+        jlog.error(f"Combine failed: {e}")
+        _update_job_db(job_id, status="failed", error_message=str(e))
+    finally:
+        clear_cancel_event(job_id)
+        _cleanup_job_logger(job_id)
+
+
+def _run_full_pipeline(job_id: str, source_type: str, config: dict, project_id: int):
+    """Run discover → fetch → filter → scrape → combine sequentially."""
+    jlog = _get_job_logger(job_id, project_id)
+    jlog.info("Starting full pipeline (discover → fetch → filter → scrape → combine)...")
 
     _run_discover(job_id, source_type, config, project_id)
     manifest = read_manifest(job_id, project_id)
@@ -1952,6 +2386,11 @@ def _run_full_pipeline(job_id: str, source_type: str, config: dict, project_id: 
         return
 
     _run_scrape(job_id, project_id)
+    manifest = read_manifest(job_id, project_id)
+    if manifest and manifest.get("status") == "error":
+        return
+
+    _run_combine(job_id, project_id)
     jlog.info("Full pipeline complete.")
 
 
@@ -2109,6 +2548,7 @@ def _run_combined_analysis(
     classic_steps: list[str], use_llm_topics: bool,
     use_preview: bool, tag_filter: list[int],
     has_pipeline: bool, has_classic: bool,
+    sample_size: int = 0, continue_run_id: int = 0,
 ):
     """Background task: run modular pipeline then classic analysis as one AnalysisRun."""
     from ...db.models import AnalysisRun
@@ -2130,7 +2570,7 @@ def _run_combined_analysis(
     try:
         # Phase 1: modular pipeline (skip_run_update so it doesn't set done/failed on the shared run)
         if has_pipeline:
-            _run_modular_pipeline(project_id, run_id, use_preview, tag_filter, skip_run_update=True)
+            _run_modular_pipeline(project_id, run_id, use_preview, tag_filter, skip_run_update=True, sample_size=sample_size, continue_run_id=continue_run_id)
             # Check if pipeline failed
             pipeline_status_file = DATA_DIR / "logs" / f"pipeline_{project_id}_status.json"
             if pipeline_status_file.exists():
@@ -2155,7 +2595,7 @@ def _run_combined_analysis(
         _update_combined_run("failed", str(e))
 
 
-def _run_modular_pipeline(project_id: int, run_id: int, use_preview: bool = False, tag_filter: list[int] = None, skip_run_update: bool = False):
+def _run_modular_pipeline(project_id: int, run_id: int, use_preview: bool = False, tag_filter: list[int] = None, skip_run_update: bool = False, sample_size: int = 0, continue_run_id: int = 0):
     """Background task: run the modular analysis pipeline."""
     import logging as _logging
     from ...db.models import (
@@ -2235,14 +2675,13 @@ def _run_modular_pipeline(project_id: int, run_id: int, use_preview: bool = Fals
         # Load threads - either from DB (scraped) or from preview files (fetched)
         threads = []
         if use_preview:
-            # Load from discovered.jsonl across all project jobs
-            plog.info("Using preview (fetched) data from staging files...")
+            # Load from fetched.jsonl across all project jobs
+            plog.info("Using fetched data from staging files...")
             for job in project.scrape_jobs:
-                discovered_file = staging_path(job.id, project_id) / "discovered.jsonl"
-                if not discovered_file.exists():
+                fetched_file = staging_path(job.id, project_id) / "fetched.jsonl"
+                if not fetched_file.exists():
                     continue
-                items = read_jsonl(discovered_file)
-                fetched = [it for it in items if it.get("preview_fetched")]
+                fetched = read_jsonl(fetched_file)
                 plog.info(f"  Job {job.id}: {len(fetched)} fetched items")
                 for it in fetched:
                     # Load structured comments (always available from fetch)
@@ -2361,6 +2800,29 @@ def _run_modular_pipeline(project_id: int, run_id: int, use_preview: bool = Fals
                     threads = [t for t in threads if int(t.thread_id) in allowed_ids]
                     plog.info(f"Tag filter: {before} → {len(threads)} threads ({len(tag_filter)} tags)")
             tag_session.close()
+
+        # --- Continue mode: exclude threads already analyzed in a previous run ---
+        if continue_run_id:
+            already_analyzed = set()
+            cont_session = get_session()
+            rows = cont_session.query(ThreadAnalysisResult.raw_post_id, ThreadAnalysisResult.source_url).filter_by(
+                analysis_run_id=continue_run_id
+            ).all()
+            for row in rows:
+                if row.raw_post_id:
+                    already_analyzed.add(str(row.raw_post_id))
+                if row.source_url:
+                    already_analyzed.add(row.source_url)
+            cont_session.close()
+            before = len(threads)
+            threads = [t for t in threads if t.thread_id not in already_analyzed and t.source_url not in already_analyzed]
+            plog.info(f"Continue from run {continue_run_id}: {before} → {len(threads)} threads (skipped {before - len(threads)} already analyzed)")
+
+        # --- Sample mode: randomly pick N threads ---
+        if sample_size > 0 and len(threads) > sample_size:
+            import random
+            threads = random.sample(threads, sample_size)
+            plog.info(f"Sampled {sample_size} threads from available pool")
 
         if not threads:
             raise RuntimeError("No posts found" + (" in preview data" if use_preview else " for this project"))
@@ -2511,16 +2973,22 @@ class MetaRequest(BaseModel):
     run_id: int
 
 
-def _collect_run_results(run_id: int) -> list[dict]:
-    """Load all ThreadAnalysisResult rows for a run, parsed."""
+def _collect_run_results(run_id: int, analysis_types: list[str] | None = None) -> list[dict]:
+    """Load ThreadAnalysisResult rows for a run, parsed.
+    If analysis_types is given, only load those types (much faster for large runs)."""
     from ...db.models import ThreadAnalysisResult
     session = get_session()
-    rows = session.query(ThreadAnalysisResult).filter_by(analysis_run_id=run_id).all()
+    q = session.query(ThreadAnalysisResult).filter_by(analysis_run_id=run_id)
+    if analysis_types:
+        q = q.filter(ThreadAnalysisResult.analysis_type.in_(analysis_types))
+    rows = q.all()
     results = []
     for r in rows:
         try:
             rd = json_mod.loads(r.result_json) if r.result_json and r.result_json.strip() else {}
         except Exception:
+            rd = {}
+        if not isinstance(rd, dict):
             rd = {}
         results.append({
             "source_url": r.source_url,
@@ -2531,6 +2999,164 @@ def _collect_run_results(run_id: int) -> list[dict]:
         })
     session.close()
     return results
+
+
+# ------------------------------------------------------------------
+#  Meta-Analysis Prompt Registry
+# ------------------------------------------------------------------
+
+META_PROMPT_DEFAULTS: dict[str, dict] = {
+    "summarize": {
+        "label": "Cross-Thread Summarization",
+        "prompts": {
+            "system": "You are an expert analyst. Summarize findings concisely.",
+        },
+    },
+    "comparison": {
+        "label": "Comparison Context",
+        "prompts": {
+            "system": "You are an expert analyst. Produce concise comparison summaries.",
+        },
+    },
+    "tag_consolidate": {
+        "label": "Tag Consolidation",
+        "prompts": {
+            "system": "You are a taxonomy expert. Consolidate tag lists into clean, well-organized categories.",
+        },
+    },
+    "keyword_cleanup": {
+        "label": "Keyword / Phrase Cleanup",
+        "prompts": {
+            "system": "You are a data quality expert. Clean up keyword extraction results by removing noise.",
+        },
+    },
+    "sentiment_cluster": {
+        "label": "Sentiment Clustering",
+        "prompts": {
+            "stage1_system": "You are a thematic clustering expert. Return only JSON.",
+            "stage2_system": (
+                "You write direct, concise sentiment summaries. "
+                "Never start with 'This cluster' or 'This group'. Go straight to the substance."
+            ),
+        },
+    },
+    "comention_pairs": {
+        "label": "Co-Mention Pair Comparison",
+        "prompts": {
+            "system": (
+                "You are an expert analyst comparing how two entities are discussed "
+                "together in social media. Be direct, specific, and concise."
+            ),
+        },
+    },
+    "dimension_cells": {
+        "label": "Dimension Cell Summaries",
+        "prompts": {
+            "system": (
+                "You summarize dimension analysis cells in max 3 bullet points. "
+                "Be crisp. Each bullet: 1 sentence max. Cite [post:ID] references."
+            ),
+        },
+    },
+    "dimension_cell_tags": {
+        "label": "Dimension Cell Tags",
+        "prompts": {
+            "system": (
+                "You are a tagging assistant. For each post excerpt, assign 1-3 short "
+                "topic tags (2-4 words each) that describe the specific issue or theme "
+                "the post raises about the entity in the given dimension. "
+                "Tags should be entity-specific -- focus on what the post says about "
+                "THIS entity, even if other entities are mentioned. "
+                "Return a JSON array of objects."
+            ),
+        },
+    },
+}
+
+
+def _get_meta_prompt(project_id: int, meta_type: str, prompt_key: str) -> str:
+    """Return the prompt override for a meta-analysis type/slot, or the default."""
+    from ...db.models import Project
+    session = get_session()
+    try:
+        project = session.query(Project).get(project_id)
+        if project and project.meta_prompts:
+            try:
+                overrides = json_mod.loads(project.meta_prompts)
+            except Exception:
+                overrides = {}
+            val = overrides.get(meta_type, {}).get(prompt_key, "").strip()
+            if val:
+                return val
+    finally:
+        session.close()
+    return META_PROMPT_DEFAULTS.get(meta_type, {}).get("prompts", {}).get(prompt_key, "")
+
+
+@router.get("/meta-analysis/prompts/{project_id}")
+def get_meta_prompts(project_id: int):
+    """Return default + overridden prompts for all meta-analysis types."""
+    from ...db.models import Project
+    session = get_session()
+    try:
+        project = session.query(Project).get(project_id)
+        overrides = {}
+        if project and project.meta_prompts:
+            try:
+                overrides = json_mod.loads(project.meta_prompts)
+            except Exception:
+                overrides = {}
+    finally:
+        session.close()
+
+    result = {}
+    for meta_type, info in META_PROMPT_DEFAULTS.items():
+        slots = {}
+        for key, default_val in info["prompts"].items():
+            override_val = overrides.get(meta_type, {}).get(key, "").strip()
+            slots[key] = {
+                "default": default_val,
+                "override": override_val,
+                "active": override_val if override_val else default_val,
+            }
+        result[meta_type] = {"label": info["label"], "prompts": slots}
+    return result
+
+
+@router.put("/meta-analysis/prompts/{project_id}")
+def save_meta_prompts(project_id: int, body: dict):
+    """Save meta-analysis prompt overrides. Body: {meta_type: {slot: text}}."""
+    from ...db.models import Project
+    session = get_session()
+    try:
+        project = session.query(Project).get(project_id)
+        if not project:
+            raise HTTPException(404, "Project not found")
+        # Validate keys
+        clean = {}
+        for meta_type, slots in body.items():
+            if meta_type not in META_PROMPT_DEFAULTS:
+                continue
+            valid_slots = META_PROMPT_DEFAULTS[meta_type]["prompts"]
+            slot_data = {}
+            for key, val in slots.items():
+                if key in valid_slots and isinstance(val, str):
+                    stripped = val.strip()
+                    # Only store non-empty overrides that differ from default
+                    if stripped and stripped != valid_slots[key]:
+                        slot_data[key] = stripped
+            if slot_data:
+                clean[meta_type] = slot_data
+        project.meta_prompts = json_mod.dumps(clean, ensure_ascii=False)
+        session.commit()
+        return {"saved": True, "overrides": clean}
+    except HTTPException:
+        raise
+    except Exception as e:
+        session.rollback()
+        raise HTTPException(500, str(e))
+    finally:
+        session.close()
 
 
 @router.post("/meta-analysis/summarize")
@@ -2568,10 +3194,11 @@ def meta_summarize(req: MetaRequest):
             prompt_parts.append(s + "\n")
         prompt_parts.append("\n")
 
+    sys_prompt = _get_meta_prompt(req.project_id, "summarize", "system")
     client = get_client(azure_api_5_4_mini)
     model = azure_api_5_4_mini["deployment"]
     raw = run_gpt(client, model, [
-        {"role": "system", "content": "You are an expert analyst. Summarize findings concisely."},
+        {"role": "system", "content": sys_prompt},
         {"role": "user", "content": "\n".join(prompt_parts)},
     ], response_type="json", max_tokens=4096)
 
@@ -2593,7 +3220,7 @@ def meta_comparison_context(req: MetaRequest):
     from ...llm.gpt_config import azure_api_5_4_mini
     from ...llm.gpt_tools import get_client, run_gpt, parse_json_string
 
-    results = _collect_run_results(req.run_id)
+    results = _collect_run_results(req.run_id, analysis_types=["pairwise_comparison"])
     # Collect pairwise comparisons
     comparisons = []
     for r in results:
@@ -2628,10 +3255,11 @@ def meta_comparison_context(req: MetaRequest):
                             f"Winner: {winner} ({a_wins} vs {b_wins})\n"
                             f"Evidence samples: {'; '.join(evidence[:5])}\n\n")
 
+    sys_prompt = _get_meta_prompt(req.project_id, "comparison", "system")
     client = get_client(azure_api_5_4_mini)
     model = azure_api_5_4_mini["deployment"]
     raw = run_gpt(client, model, [
-        {"role": "system", "content": "You are an expert analyst. Produce concise comparison summaries."},
+        {"role": "system", "content": sys_prompt},
         {"role": "user", "content": "\n".join(prompt_parts)},
     ], response_type="json", max_tokens=4096)
 
@@ -2649,7 +3277,7 @@ def meta_comparison_context(req: MetaRequest):
 @router.post("/meta-analysis/tag-frequency")
 def meta_tag_frequency(req: MetaRequest):
     """Step 1: Build a frequency table of all topic tags in the run."""
-    results = _collect_run_results(req.run_id)
+    results = _collect_run_results(req.run_id, analysis_types=["sentiment", "topic_tagging"])
 
     tag_counts: dict[str, int] = {}
     for r in results:
@@ -2669,11 +3297,17 @@ def meta_tag_frequency(req: MetaRequest):
                     tag_counts[t] = tag_counts.get(t, 0) + 1
 
     freq = sorted(tag_counts.items(), key=lambda x: -x[1])
-    return {
+    result = {
         "total_unique": len(freq),
         "total_mentions": sum(c for _, c in freq),
         "frequency": [{"tag": t, "count": c} for t, c in freq],
     }
+    # Cache to disk
+    out_dir = DATA_DIR / "logs" / "meta_analysis" / str(req.run_id)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "tag_frequency.json").write_text(
+        json_mod.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    return result
 
 
 class TagConsolidateRequest(MetaRequest):
@@ -2684,8 +3318,8 @@ class TagConsolidateRequest(MetaRequest):
 
 @router.post("/meta-analysis/tag-consolidate")
 def meta_tag_consolidate(req: TagConsolidateRequest):
-    """Step 2: LLM suggests consolidated categories and maps each current tag to one.
-    Requires the frequency table from step 1."""
+    """Step 2: LLM suggests consolidated categories from the frequency table.
+    Returns categories only — mapping is done in step 3 (tag-map)."""
     from ...llm.gpt_config import azure_api_5_4_mini
     from ...llm.gpt_tools import get_client, run_gpt, parse_json_string
 
@@ -2693,78 +3327,192 @@ def meta_tag_consolidate(req: TagConsolidateRequest):
     if not freq:
         return {"error": "No frequency data provided. Run tag-frequency first."}
 
+    sys_prompt = _get_meta_prompt(req.project_id, "tag_consolidate", "system")
+    client = get_client(azure_api_5_4_mini)
+    model = azure_api_5_4_mini["deployment"]
+
     freq_lines = "\n".join(f"  {item['tag']}: {item['count']} mentions" for item in freq)
-    prompt = (
+
+    cat_prompt = (
         "You are a taxonomy expert consolidating topic tags from social media analysis.\n\n"
         f"Below is a frequency table of {len(freq)} tags:\n{freq_lines}\n\n"
-        f"Consolidate these into approximately {req.target_categories} high-level categories.\n"
+        f"Create approximately {req.target_categories} high-level categories that could cover ALL these tags.\n"
         "Guidelines:\n"
         "- Each category name should be short, clear, snake_case\n"
         "- Merge near-duplicates and synonyms into one category\n"
-        "- Very rare tags (1-2 mentions) can be grouped under a relevant broader category\n"
+        "- Very rare tags can be grouped under a relevant broader category\n"
         "- Keep important high-frequency tags as their own category when they are distinct\n"
-        "- Every original tag must map to exactly one new category\n"
+        "- Include an 'other' category for tags that don't fit anywhere else\n"
     )
     if req.context_hint:
-        prompt += f"- Domain context: {req.context_hint}\n"
-    prompt += (
-        "\nReturn JSON:\n"
-        "{\n"
-        '  "categories": [\n'
-        '    {"name": "category_name", "description": "what this category covers"}\n'
-        "  ],\n"
-        '  "mappings": [\n'
-        '    {"original": "old_tag", "new_category": "category_name"}\n'
-        "  ]\n"
+        cat_prompt += f"- Domain context: {req.context_hint}\n"
+    cat_prompt += (
+        "\nReturn JSON:\n{\n"
+        '  "categories": [{"name": "category_name", "description": "what this category covers"}]\n'
         "}\n"
-        "Include ALL original tags in mappings."
     )
+    raw = run_gpt(client, model, [
+        {"role": "system", "content": sys_prompt},
+        {"role": "user", "content": cat_prompt},
+    ], response_type="json", max_tokens=4096)
+    parsed = parse_json_string(raw, client, model) if raw else {}
+    categories = parsed.get("categories", []) if isinstance(parsed, dict) else []
+
+    result = {
+        "categories": categories,
+        "new_category_count": len(categories),
+        "original_tag_count": len(freq),
+    }
+    # Cache to disk
+    out_dir = DATA_DIR / "logs" / "meta_analysis" / str(req.run_id)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "tag_categories.json").write_text(
+        json_mod.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    return result
+
+
+# --- Step 3: Tag mapping (async with progress) ---
+_tag_map_progress: dict[int, dict] = {}  # run_id -> {state, done, total, mappings, categories}
+
+
+class TagMapRequest(MetaRequest):
+    frequency: list[dict] = Field(default_factory=list, description="[{tag, count}] from step 1")
+    categories: list[dict] = Field(default_factory=list, description="[{name, description}] from step 2")
+
+
+@router.post("/meta-analysis/tag-map")
+def meta_tag_map(req: TagMapRequest, background_tasks: BackgroundTasks):
+    """Step 3: Map all tags to categories in batched LLM calls (runs in background)."""
+    if not req.categories:
+        return {"error": "No categories provided. Run tag-consolidate first."}
+    if not req.frequency:
+        return {"error": "No frequency data provided."}
+
+    all_tags = [item["tag"] for item in req.frequency]
+    _tag_map_progress[req.run_id] = {
+        "state": "running", "done": 0, "total": len(all_tags),
+        "mappings": [], "categories": req.categories,
+    }
+    background_tasks.add_task(
+        _run_tag_mapping, req.run_id, req.project_id,
+        all_tags, req.categories, req.frequency,
+    )
+    return {"state": "running", "total": len(all_tags)}
+
+
+@router.get("/meta-analysis/tag-map-progress/{run_id}")
+def tag_map_progress(run_id: int):
+    """Poll mapping progress."""
+    return _tag_map_progress.get(run_id, {"state": "idle", "done": 0, "total": 0})
+
+
+@router.get("/meta-analysis/tag-consolidation-cache/{run_id}")
+def tag_consolidation_cache(run_id: int):
+    """Load cached results from previous steps 1-3 (if any exist on disk)."""
+    cache_dir = DATA_DIR / "logs" / "meta_analysis" / str(run_id)
+    result: dict = {}
+    for key, fname in [("frequency", "tag_frequency.json"),
+                       ("categories", "tag_categories.json"),
+                       ("mappings", "tag_consolidation.json")]:
+        fpath = cache_dir / fname
+        if fpath.exists():
+            try:
+                result[key] = json_mod.loads(fpath.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+    return result
+
+
+def _run_tag_mapping(run_id: int, project_id: int, all_tags: list[str],
+                     categories: list[dict], frequency: list[dict]):
+    """Background task: map tags to categories in batches."""
+    from ...llm.gpt_config import azure_api_5_4_mini
+    from ...llm.gpt_tools import get_client, run_gpt, parse_json_string
 
     client = get_client(azure_api_5_4_mini)
     model = azure_api_5_4_mini["deployment"]
-    raw = run_gpt(client, model, [
-        {"role": "system", "content": "You are a taxonomy expert. Consolidate tag lists into clean, well-organized categories."},
-        {"role": "user", "content": prompt},
-    ], response_type="json", max_tokens=4096)
+    cat_names = [c["name"] for c in categories]
+    cat_list_str = ", ".join(cat_names)
 
-    parsed = parse_json_string(raw, client, model) if raw else {}
-    categories = parsed.get("categories", []) if isinstance(parsed, dict) else []
-    mappings = parsed.get("mappings", []) if isinstance(parsed, dict) else []
+    MAPPING_BATCH = 150
+    mappings = []
+    progress = _tag_map_progress[run_id]
+
+    for i in range(0, len(all_tags), MAPPING_BATCH):
+        batch_tags = all_tags[i:i + MAPPING_BATCH]
+        tag_list_str = "\n".join(f"  - {t}" for t in batch_tags)
+        map_prompt = (
+            f"Map each tag below to exactly one of these categories: {cat_list_str}\n\n"
+            f"Tags to map:\n{tag_list_str}\n\n"
+            'Return JSON:\n{"mappings": [{"original": "tag_name", "new_category": "category_name"}]}\n'
+            "Include ALL tags. Use ONLY the category names listed above."
+        )
+        try:
+            raw_map = run_gpt(client, model, [
+                {"role": "system", "content": "You are a taxonomy expert. Map each tag to the best matching category."},
+                {"role": "user", "content": map_prompt},
+            ], response_type="json", max_tokens=max(20000, len(batch_tags) * 60))
+            parsed_map = parse_json_string(raw_map, client, model) if raw_map else {}
+            batch_mappings = parsed_map.get("mappings", []) if isinstance(parsed_map, dict) else []
+            mappings.extend(batch_mappings)
+        except Exception as e:
+            import logging
+            logging.getLogger(__name__).error(f"Tag mapping batch error: {e}")
+        progress["done"] = min(i + MAPPING_BATCH, len(all_tags))
+        progress["mappings"] = mappings
+
+    # Catch any tags the LLM missed — assign to 'other'
+    mapped_tags = {m.get("original") for m in mappings}
+    other_cat = next((c["name"] for c in categories if "other" in c["name"].lower()), cat_names[-1])
+    for tag in all_tags:
+        if tag not in mapped_tags:
+            mappings.append({"original": tag, "new_category": other_cat})
 
     # Save to disk
-    out_dir = DATA_DIR / "logs" / "meta_analysis" / str(req.run_id)
+    out_dir = DATA_DIR / "logs" / "meta_analysis" / str(run_id)
     out_dir.mkdir(parents=True, exist_ok=True)
     out_file = out_dir / "tag_consolidation.json"
     payload = {
         "categories": categories,
         "mappings": mappings,
-        "target_categories": req.target_categories,
-        "original_tag_count": len(freq),
+        "target_categories": len(categories),
+        "original_tag_count": len(all_tags),
         "new_category_count": len(categories),
-        "run_id": req.run_id,
+        "run_id": run_id,
     }
     out_file.write_text(json_mod.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    return {
-        **payload,
-        "saved_as": f"meta_analysis/{req.run_id}/tag_consolidation.json",
-    }
+    progress["state"] = "done"
+    progress["mappings"] = mappings
 
 
 class TagApplyRequest(MetaRequest):
-    mappings: list[dict] = Field(..., description="[{original, new_category}] — mapping from step 2")
+    mappings: list[dict] = Field(default_factory=list, description="[{original, new_category}] — mapping from step 3")
 
 
 @router.post("/meta-analysis/tag-apply")
 def meta_tag_apply(req: TagApplyRequest):
-    """Step 3: Apply tag consolidation mappings to ThreadAnalysisResult rows in the DB.
+    """Step 4: Apply tag consolidation mappings to ThreadAnalysisResult rows in the DB.
     Adds a 'consolidated_tag' key alongside the original 'tag' — originals are never overwritten.
     Sets has_consolidated_tags=1 on the AnalysisRun so the dashboard knows to use consolidated tags."""
     from ...db.models import ThreadAnalysisResult, AnalysisRun
 
+    # If no mappings in request, try loading from disk cache
+    raw_mappings = req.mappings
+    if not raw_mappings:
+        cache_file = DATA_DIR / "logs" / "meta_analysis" / str(req.run_id) / "tag_consolidation.json"
+        if cache_file.exists():
+            try:
+                cached = json_mod.loads(cache_file.read_text(encoding="utf-8"))
+                raw_mappings = cached.get("mappings", [])
+            except Exception:
+                pass
+    if not raw_mappings:
+        return {"error": "No mappings provided and no cached mappings found. Run steps 2-3 first."}
+
     # Build lookup: original_tag → new_category
     tag_map = {}
-    for m in req.mappings:
+    for m in raw_mappings:
         orig = m.get("original", "")
         new_cat = m.get("new_category", "")
         if orig and new_cat:
@@ -2785,23 +3533,25 @@ def meta_tag_apply(req: TagApplyRequest):
                 result = json_mod.loads(row.result_json) if row.result_json else {}
             except Exception:
                 continue
+            if not isinstance(result, dict):
+                continue
 
             changed = False
             if row.analysis_type == "topic_tagging":
-                for it in result.get("items", []):
+                for it in (result.get("items") or []):
                     old_tag = it.get("tag", "")
                     if old_tag in tag_map:
                         it["consolidated_tag"] = tag_map[old_tag]
                         changed = True
-                for fc in result.get("flagged_comments", []):
-                    orig_topics = fc.get("topics", [])
+                for fc in (result.get("flagged_comments") or []):
+                    orig_topics = fc.get("topics") or []
                     consolidated = [tag_map.get(t, t) for t in orig_topics]
                     if consolidated != orig_topics:
                         fc["consolidated_topics"] = consolidated
                         changed = True
             elif row.analysis_type == "sentiment":
-                for it in result.get("items", []):
-                    old_tags = it.get("tags", [])
+                for it in (result.get("items") or []):
+                    old_tags = it.get("tags") or []
                     consolidated = [tag_map.get(t, t) for t in old_tags]
                     if consolidated != old_tags:
                         it["consolidated_tags"] = consolidated
@@ -2848,7 +3598,7 @@ def meta_tag_cleanup(req: MetaRequest):
     from ...llm.gpt_config import azure_api_5_4_mini
     from ...llm.gpt_tools import get_client, run_gpt, parse_json_string
 
-    results = _collect_run_results(req.run_id)
+    results = _collect_run_results(req.run_id, analysis_types=["sentiment", "topic_tagging"])
 
     # Collect all tags from sentiment and topic_tagging
     all_tags = set()
@@ -3047,5 +3797,1762 @@ def meta_backfill_dates(req: MetaRequest):
                 f"{still_missing} rows could not be matched."
             ),
         }
+    finally:
+        session.close()
+
+
+@router.post("/meta-analysis/keyword-cleanup")
+def meta_keyword_cleanup(req: MetaRequest):
+    """Use LLM to filter out filler/irrelevant words and phrases from TF-IDF keywords.
+
+    Steps:
+    1. Query top words (top 80) and phrases (top 50) from the Keyword table
+    2. Send to LLM to classify each as 'keep' or 'remove' with reason
+    3. Mark removed keywords in the DB (set tfidf_score = 0)
+    4. Return the classification for UI display
+    """
+    from ...llm.gpt_config import azure_api_5_4_mini
+    from ...llm.gpt_tools import get_client, run_gpt, parse_json_string
+    from ...db.models import Keyword, RawPost, Project
+    from sqlalchemy import func
+
+    session = get_session()
+    try:
+        # Get project context for domain-aware filtering
+        project = session.query(Project).get(req.project_id)
+        domain_hint = ""
+        if project:
+            domain_hint = f"The project analyzes social media discussions about {project.target_company or 'companies'}"
+            comps = project.get_competitors() if hasattr(project, 'get_competitors') else []
+            if comps:
+                domain_hint += f" and competitors: {', '.join(comps)}"
+
+        # Get the raw_post_ids in scope (either from an analysis run or whole project)
+        post_filter = Keyword.raw_post_id.in_(
+            session.query(RawPost.id).filter_by(project_id=req.project_id)
+        )
+
+        # Aggregate top words
+        top_words = (
+            session.query(
+                Keyword.word,
+                func.count().label("cnt"),
+                func.sum(Keyword.tfidf_score).label("total_score"),
+            )
+            .filter(Keyword.is_phrase == False, Keyword.word != "", post_filter)
+            .group_by(Keyword.word)
+            .order_by(func.count().desc())
+            .limit(80)
+            .all()
+        )
+
+        # Aggregate top phrases
+        top_phrases = (
+            session.query(
+                Keyword.phrase,
+                func.count().label("cnt"),
+                func.sum(Keyword.tfidf_score).label("total_score"),
+            )
+            .filter(Keyword.is_phrase == True, Keyword.phrase != "", post_filter)
+            .group_by(Keyword.phrase)
+            .order_by(func.count().desc())
+            .limit(50)
+            .all()
+        )
+
+        word_list = [{"term": w, "count": c, "score": round(float(s), 2)} for w, c, s in top_words]
+        phrase_list = [{"term": p, "count": c, "score": round(float(s), 2)} for p, c, s in top_phrases]
+
+        if not word_list and not phrase_list:
+            return {"words": [], "phrases": [], "removed_words": 0, "removed_phrases": 0}
+
+        word_lines = "\n".join(f"  {w['term']}: {w['count']} posts, TF-IDF={w['score']}" for w in word_list)
+        phrase_lines = "\n".join(f"  {p['term']}: {p['count']} posts, TF-IDF={p['score']}" for p in phrase_list)
+
+        prompt = (
+            "You are a data quality expert cleaning up TF-IDF keyword extraction results.\n"
+            f"{domain_hint}.\n\n"
+            "Below are the top extracted words and phrases. Classify each as 'keep' or 'remove'.\n\n"
+            "REMOVE if the term is:\n"
+            "- A common filler/stop word (just, got, like, want, know, getting, looking, really, etc.)\n"
+            "- A verb fragment or contraction artifact (ve, don, didn, wasn, etc.)\n"
+            "- Temporal words with no analytical value (ago, today, yesterday, month, year, etc.)\n"
+            "- Generic/vague terms that don't convey topic meaning (new, need, use, thing, way, etc.)\n"
+            "- Very short (1-2 char) noise tokens\n\n"
+            "KEEP if the term is:\n"
+            "- A named entity (company, product, brand, person)\n"
+            "- A domain-relevant concept (mortgage, credit card, fees, fraud, etc.)\n"
+            "- An actionable topic or theme (approved, denied, complaint, switching, etc.)\n"
+            "- A meaningful descriptor (expensive, reliable, terrible, etc.)\n\n"
+            f"WORDS ({len(word_list)}):\n{word_lines}\n\n"
+            f"PHRASES ({len(phrase_list)}):\n{phrase_lines}\n\n"
+            "Return JSON:\n"
+            '{"words": [{"term": "...", "action": "keep|remove", "reason": "..."}],\n'
+            ' "phrases": [{"term": "...", "action": "keep|remove", "reason": "..."}]}\n'
+            "Include ALL terms."
+        )
+
+        sys_prompt = _get_meta_prompt(req.project_id, "keyword_cleanup", "system")
+        client = get_client(azure_api_5_4_mini)
+        model = azure_api_5_4_mini["deployment"]
+        raw = run_gpt(client, model, [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": prompt},
+        ], response_type="json", max_tokens=4096)
+
+        parsed = parse_json_string(raw, client, model) if raw else {}
+        word_results = parsed.get("words", []) if isinstance(parsed, dict) else []
+        phrase_results = parsed.get("phrases", []) if isinstance(parsed, dict) else []
+
+        # Build removal sets
+        remove_words = {w["term"] for w in word_results if w.get("action") == "remove"}
+        remove_phrases = {p["term"] for p in phrase_results if p.get("action") == "remove"}
+
+        # Zero out TF-IDF scores for removed keywords (soft delete — keeps the rows)
+        removed_w = 0
+        if remove_words:
+            removed_w = (
+                session.query(Keyword)
+                .filter(Keyword.is_phrase == False, Keyword.word.in_(remove_words), post_filter)
+                .update({Keyword.tfidf_score: 0.0}, synchronize_session="fetch")
+            )
+
+        removed_p = 0
+        if remove_phrases:
+            removed_p = (
+                session.query(Keyword)
+                .filter(Keyword.is_phrase == True, Keyword.phrase.in_(remove_phrases), post_filter)
+                .update({Keyword.tfidf_score: 0.0}, synchronize_session="fetch")
+            )
+
+        session.commit()
+
+        # Save log
+        out_dir = DATA_DIR / "logs" / "meta_analysis" / str(req.run_id)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_file = out_dir / "keyword_cleanup.json"
+        out_file.write_text(json_mod.dumps({
+            "words": word_results, "phrases": phrase_results,
+            "removed_word_rows": removed_w, "removed_phrase_rows": removed_p,
+            "run_id": req.run_id,
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        return {
+            "words": word_results,
+            "phrases": phrase_results,
+            "removed_words": len(remove_words),
+            "removed_phrases": len(remove_phrases),
+            "removed_word_rows": removed_w,
+            "removed_phrase_rows": removed_p,
+            "saved_as": f"meta_analysis/{req.run_id}/keyword_cleanup.json",
+        }
+    except Exception as e:
+        session.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        session.close()
+
+
+# ------------------------------------------------------------------
+# Sentiment Clustering  (low + high, per entity, post + comment)
+# ------------------------------------------------------------------
+
+class SentimentClusterRequest(BaseModel):
+    project_id: int
+    run_id: int
+    max_items: int = 1000
+    model: str = "gpt-5.4-mini"
+    max_workers: int = 6
+
+
+_MODEL_MAP = None
+
+
+def _get_model_map():
+    global _MODEL_MAP
+    if _MODEL_MAP is None:
+        from ...llm.gpt_config import (
+            azure_api, azure_api_mini, azure_api_nano,
+            azure_api_5_mini, azure_api_5_4_mini, azure_api_5,
+        )
+        _MODEL_MAP = {
+            "gpt-4.1": azure_api,
+            "gpt-4.1-mini": azure_api_mini,
+            "gpt-4.1-nano": azure_api_nano,
+            "gpt-5-mini": azure_api_5_mini,
+            "gpt-5.4-mini": azure_api_5_4_mini,
+            "gpt-5.1": azure_api_5,
+        }
+    return _MODEL_MAP
+
+
+@router.get("/meta-analysis/available-models")
+def list_available_models():
+    """Return the list of LLM deployment names available for meta-analysis."""
+    return {"models": list(_get_model_map().keys())}
+
+
+@router.post("/meta-analysis/sentiment-cluster")
+def meta_sentiment_cluster(req: SentimentClusterRequest):
+    """Cluster extreme-sentiment items per entity into up to 10 groups + Other.
+
+    For each entity:
+      1. Collect up to `max_items` items with score < -0.3 (low) and > 0.3 (high)
+         separately for source_type=="thread" (post-level) and "comment" (comment-level).
+      2. Stage 1 — Send to LLM to propose up to 10 groupings and assign each item.
+      3. Stage 2 — For each grouping, send all its items to LLM for a 1-2 sentence reason summary.
+    Entities are processed in parallel.
+    """
+    from ...llm.gpt_tools import get_client, run_gpt, parse_json_string, parallel_run_gpt
+    from ...db.models import Project
+
+    model_map = _get_model_map()
+    api_cfg = model_map.get(req.model)
+    if not api_cfg:
+        raise HTTPException(400, f"Unknown model: {req.model}. Available: {list(model_map.keys())}")
+
+    session = get_session()
+    try:
+        project = session.query(Project).get(req.project_id)
+        if not project:
+            raise HTTPException(404, "Project not found")
+
+        # Collect entity_sentiment items for the run
+        from ...db.models import ThreadAnalysisResult
+        rows = session.query(ThreadAnalysisResult).filter_by(
+            analysis_run_id=req.run_id, analysis_type="entity_sentiment"
+        ).filter(
+            (ThreadAnalysisResult.error.is_(None)) | (ThreadAnalysisResult.error == "")
+        ).all()
+
+        # Build lookup: entity → source_type_bucket → [{score, context, source_url}]
+        entity_items = {}  # entity → { "post": [...], "comment": [...] }
+        for row in rows:
+            try:
+                result = json_mod.loads(row.result_json) if row.result_json else {}
+            except Exception:
+                continue
+            for it in result.get("items", []):
+                ent = it.get("entity", "")
+                if not ent:
+                    continue
+                st = it.get("source_type", "")
+                bucket = "post" if st == "thread" else "comment" if st == "comment" else None
+                if bucket is None:
+                    continue
+                score = it.get("score")
+                if score is None:
+                    continue
+                ctx = it.get("context", "")
+                if not ctx:
+                    continue
+                entity_items.setdefault(ent, {"post": [], "comment": []})
+                entity_items[ent][bucket].append({
+                    "score": score,
+                    "context": ctx[:300],
+                    "source_url": row.source_url,
+                })
+
+        if not entity_items:
+            return {"entities": {}, "message": "No entity sentiment items found"}
+
+        client = get_client(api_cfg)
+        model_name = api_cfg["deployment"]
+
+        # Load customisable prompts
+        s1_sys = _get_meta_prompt(req.project_id, "sentiment_cluster", "stage1_system")
+        s2_sys = _get_meta_prompt(req.project_id, "sentiment_cluster", "stage2_system")
+
+        # Process all entity/level/polarity combos in parallel
+        import concurrent.futures
+
+        all_results = {}  # entity → { post_low, post_high, comment_low, comment_high }
+
+        def _cluster_one(entity, level, polarity, items):
+            """Stage 1 + Stage 2 for one entity/level/polarity."""
+            if polarity == "low":
+                filtered = sorted([i for i in items if i["score"] < -0.3], key=lambda x: x["score"])
+            else:
+                filtered = sorted([i for i in items if i["score"] > 0.3], key=lambda x: -x["score"])
+            filtered = filtered[:req.max_items]
+            if len(filtered) < 3:
+                return {"groups": [], "item_count": len(filtered), "skipped": True}
+
+            # Stage 1: discover themes using a representative sample
+            # Sending all items overwhelms the LLM and truncates JSON output.
+            # Use up to 150 items for theme discovery, then assign all items.
+            STAGE1_SAMPLE = 150
+            sample = filtered[:STAGE1_SAMPLE]
+            polarity_label = "negative (score < -0.3)" if polarity == "low" else "positive (score > 0.3)"
+            item_lines = "\n".join(
+                f"  [{i+1}] score={it['score']:.2f} | {it['context']}"
+                for i, it in enumerate(sample)
+            )
+            stage1_prompt = (
+                f"You are analysing social media sentiment about '{entity}'.\n"
+                f"Below are {len(sample)} {polarity_label} sentiment excerpts (sampled from {len(filtered)} total) at the {level} level.\n\n"
+                f"ITEMS:\n{item_lines}\n\n"
+                "Create up to 10 thematic groupings that categorise these items by their reason for "
+                f"{'poor' if polarity == 'low' else 'positive'} sentiment. "
+                "Also include an 'Other' group for items that don't fit.\n\n"
+                "Assign EVERY item (by its number) to exactly one group.\n\n"
+                "Return JSON:\n"
+                '{"groups": [\n'
+                '  {"name": "Short Title Here", "item_ids": [1, 3, 7, ...]},\n'
+                '  ...\n'
+                ']}\n'
+                "Group names should be short noun-phrase titles (2-5 words) like 'Unexpected Interest Charges' or 'Fraud Claim Denials'. "
+                "Every item number must appear exactly once."
+            )
+
+            raw1 = run_gpt(client, model_name, [
+                {"role": "system", "content": s1_sys},
+                {"role": "user", "content": stage1_prompt},
+            ], response_type="json", max_tokens=100000)
+            parsed1 = parse_json_string(raw1, client, model_name) if raw1 else {}
+            groups = parsed1.get("groups", []) if isinstance(parsed1, dict) else []
+            if not groups:
+                return {"groups": [], "item_count": len(filtered), "skipped": False, "error": "LLM returned no groups"}
+
+            # If we sampled, assign remaining items to groups via a fast classification pass
+            if len(filtered) > len(sample):
+                remaining = filtered[STAGE1_SAMPLE:]
+                group_names = [g["name"] for g in groups]
+                ASSIGN_BATCH = 200
+                for bi in range(0, len(remaining), ASSIGN_BATCH):
+                    batch = remaining[bi:bi + ASSIGN_BATCH]
+                    batch_lines = "\n".join(
+                        f"  [{bi + STAGE1_SAMPLE + j + 1}] score={it['score']:.2f} | {it['context']}"
+                        for j, it in enumerate(batch)
+                    )
+                    assign_prompt = (
+                        f"Assign each item below to exactly one of these groups: {', '.join(group_names)}\n\n"
+                        f"ITEMS:\n{batch_lines}\n\n"
+                        'Return JSON: {{"assignments": [{{"id": 1, "group": "Group Name"}}, ...]}}\n'
+                        "Use ONLY group names from the list above."
+                    )
+                    raw_assign = run_gpt(client, model_name, [
+                        {"role": "system", "content": "You classify sentiment excerpts into predefined groups."},
+                        {"role": "user", "content": assign_prompt},
+                    ], response_type="json", max_tokens=100000)
+                    parsed_assign = parse_json_string(raw_assign, client, model_name) if raw_assign else {}
+                    assignments = parsed_assign.get("assignments", []) if isinstance(parsed_assign, dict) else []
+                    # Merge assignments into groups
+                    name_to_group = {g["name"]: g for g in groups}
+                    for a in assignments:
+                        gname = a.get("group", "")
+                        aid = a.get("id")
+                        if gname in name_to_group and aid is not None:
+                            name_to_group[gname].setdefault("item_ids", []).append(aid)
+
+            # Stage 2: summarize each group
+            stage2_messages = []
+            for g in groups:
+                ids = g.get("item_ids", [])
+                group_items = [filtered[i-1] for i in ids if 1 <= i <= len(filtered)]
+                if not group_items:
+                    stage2_messages.append(None)
+                    continue
+                excerpts = "\n".join(f"  - score={it['score']:.2f}: {it['context']}" for it in group_items[:50])
+                stage2_messages.append([
+                    {"role": "system", "content": s2_sys},
+                    {"role": "user", "content": (
+                        f"Entity: {entity}\n"
+                        f"Group: {g['name']}\n"
+                        f"Polarity: {polarity_label}\n"
+                        f"Excerpts ({len(group_items)}):\n{excerpts}\n\n"
+                        "Write exactly ONE sentence summarising what drives this sentiment. "
+                        "Be direct and specific — describe what users are experiencing or feeling, not the cluster itself. "
+                        "Example style: 'Users report high and unexpected interest charges, with promised low-rate offers turning into steep APRs and ongoing finance charges.'"
+                    )},
+                ])
+
+            summaries = parallel_run_gpt(
+                client, model_name, stage2_messages,
+                response_type="text", max_tokens=256,
+                max_workers=min(req.max_workers, len(stage2_messages)),
+            )
+
+            out_groups = []
+            for i, g in enumerate(groups):
+                ids = g.get("item_ids", [])
+                group_items = [filtered[j-1] for j in ids if 1 <= j <= len(filtered)]
+                summary_text = summaries[i] if i < len(summaries) and summaries[i] else ""
+                if isinstance(summary_text, dict) and "error" in summary_text:
+                    summary_text = ""
+                out_groups.append({
+                    "name": g["name"],
+                    "count": len(group_items),
+                    "summary": summary_text,
+                    "avg_score": round(sum(it["score"] for it in group_items) / len(group_items), 3) if group_items else 0,
+                    "sample_contexts": [it["context"] for it in group_items[:5]],
+                    "source_urls": list(set(it["source_url"] for it in group_items))[:10],
+                })
+            return {"groups": out_groups, "item_count": len(filtered), "skipped": False}
+
+        # Build work items for all entity × level × polarity combos
+        work = []
+        for entity, levels in entity_items.items():
+            for level in ["post", "comment"]:
+                for polarity in ["low", "high"]:
+                    work.append((entity, level, polarity, levels.get(level, [])))
+
+        # Run in parallel across entities (each entity/level/polarity is independent)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=req.max_workers) as executor:
+            futures = {
+                executor.submit(_cluster_one, ent, lvl, pol, items): (ent, lvl, pol)
+                for ent, lvl, pol, items in work
+            }
+            for future in concurrent.futures.as_completed(futures):
+                ent, lvl, pol = futures[future]
+                try:
+                    res = future.result()
+                except Exception as e:
+                    res = {"groups": [], "error": str(e)}
+                all_results.setdefault(ent, {})[f"{lvl}_{pol}"] = res
+
+        # Save to disk
+        out_dir = DATA_DIR / "logs" / "meta_analysis" / str(req.run_id)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_file = out_dir / "sentiment_clusters.json"
+        out_file.write_text(json_mod.dumps(all_results, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        return {
+            "entities": all_results,
+            "saved_as": f"meta_analysis/{req.run_id}/sentiment_clusters.json",
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        session.close()
+
+
+@router.get("/meta-analysis/sentiment-clusters")
+def get_sentiment_clusters(run_id: int = Query(...)):
+    """Retrieve previously computed sentiment clusters for a run."""
+    out_file = DATA_DIR / "logs" / "meta_analysis" / str(run_id) / "sentiment_clusters.json"
+    if not out_file.exists():
+        return {"entities": {}}
+    try:
+        return {"entities": json_mod.loads(out_file.read_text(encoding="utf-8"))}
+    except Exception:
+        return {"entities": {}}
+
+
+# ------------------------------------------------------------------
+#  Co-Mention Pair Sentiment Comparison
+# ------------------------------------------------------------------
+
+class CoMentionPairRequest(BaseModel):
+    project_id: int
+    run_id: int
+    max_contexts: int = 400
+    model: str = "gpt-5.4-mini"
+    max_workers: int = 6
+
+
+@router.post("/meta-analysis/comention-pairs")
+def meta_comention_pairs(req: CoMentionPairRequest):
+    """For every entity pair with >=1 co-mentions, produce an LLM comparison summary.
+
+    Steps per pair:
+      1. Collect co-mention contexts (both entity contexts + scores per thread).
+      2. If more than max_contexts, randomly sample down to max_contexts.
+      3. Send to LLM asking for a short comparative analysis of how the two entities
+         are discussed when they appear together.
+    All pairs are processed in parallel.
+    """
+    from ...llm.gpt_tools import get_client, run_gpt, parse_json_string, parallel_run_gpt
+    from ...db.models import ThreadAnalysisResult, Project
+    from collections import defaultdict
+
+    model_map = _get_model_map()
+    api_cfg = model_map.get(req.model)
+    if not api_cfg:
+        raise HTTPException(400, f"Unknown model: {req.model}. Available: {list(model_map.keys())}")
+
+    session = get_session()
+    try:
+        project = session.query(Project).get(req.project_id)
+        if not project:
+            raise HTTPException(404, "Project not found")
+
+        rows = session.query(ThreadAnalysisResult).filter_by(
+            analysis_run_id=req.run_id, analysis_type="entity_sentiment"
+        ).filter(
+            (ThreadAnalysisResult.error.is_(None)) | (ThreadAnalysisResult.error == "")
+        ).all()
+
+        # Build per-thread entity items: source_url → entity → [{score, context, source_type}]
+        thread_entities = defaultdict(lambda: defaultdict(list))
+        for row in rows:
+            try:
+                result = json_mod.loads(row.result_json) if row.result_json else {}
+            except Exception:
+                continue
+            for it in result.get("items", []):
+                ent = it.get("entity", "")
+                if not ent:
+                    continue
+                thread_entities[row.source_url][ent].append({
+                    "score": it.get("score", 0),
+                    "context": (it.get("context", ""))[:250],
+                    "source_type": it.get("source_type", ""),
+                })
+
+        # Find all entity pairs with co-mentions
+        pair_data = defaultdict(list)  # (a, b) → [{source_url, a_ctx, a_score, b_ctx, b_score}]
+        for url, ent_map in thread_entities.items():
+            entities = sorted(ent_map.keys())
+            for i in range(len(entities)):
+                for j in range(i + 1, len(entities)):
+                    a, b = entities[i], entities[j]
+                    a_items = ent_map[a]
+                    b_items = ent_map[b]
+                    best_a = max(a_items, key=lambda x: abs(x["score"])) if a_items else None
+                    best_b = max(b_items, key=lambda x: abs(x["score"])) if b_items else None
+                    if best_a and best_b:
+                        pair_data[(a, b)].append({
+                            "source_url": url,
+                            "a_score": best_a["score"],
+                            "a_context": best_a["context"],
+                            "b_score": best_b["score"],
+                            "b_context": best_b["context"],
+                        })
+
+        # Include all pairs with >=1 co-mention
+        pairs = {k: v for k, v in pair_data.items() if len(v) >= 1}
+        if not pairs:
+            return {"pairs": [], "message": "No entity pairs with co-mentions found"}
+
+        import random
+
+        client = get_client(api_cfg)
+        model_name = api_cfg["deployment"]
+        comention_sys = _get_meta_prompt(req.project_id, "comention_pairs", "system")
+
+        # Build LLM messages for all pairs
+        pair_keys = list(pairs.keys())
+        messages_list = []
+        for a, b in pair_keys:
+            co_items = pairs[(a, b)]
+            # Sample if over max_contexts
+            if len(co_items) > req.max_contexts:
+                co_items = random.sample(co_items, req.max_contexts)
+            item_lines = "\n".join(
+                f"  Thread {i+1}: {a} score={it['a_score']:.2f} \"{it['a_context']}\"  |  "
+                f"{b} score={it['b_score']:.2f} \"{it['b_context']}\""
+                for i, it in enumerate(co_items)
+            )
+            messages_list.append([
+                {"role": "system", "content": comention_sys},
+                {"role": "user", "content": (
+                    f"Below are {len(co_items)} social media threads/comments where both "
+                    f"'{a}' and '{b}' are mentioned together, with sentiment scores "
+                    f"(-1=very negative to +1=very positive) and context excerpts.\n\n"
+                    f"CO-MENTIONS:\n{item_lines}\n\n"
+                    "Provide a comparison in JSON format:\n"
+                    "{\n"
+                    f'  "entity_a": "{a}",\n'
+                    f'  "entity_b": "{b}",\n'
+                    '  "a_avg_sentiment": <float>,\n'
+                    '  "b_avg_sentiment": <float>,\n'
+                    '  "comparison": "<2-3 sentence comparison of how these entities are discussed when mentioned together>",\n'
+                    '  "key_themes": ["<theme 1>", "<theme 2>", ...],\n'
+                    '  "sentiment_winner": "<entity name with more positive sentiment, or \'tie\'>"\n'
+                    "}"
+                )},
+            ])
+
+        logger.info(f"Co-mention pairs: {len(pairs)} qualifying pairs (≥2 co-mentions), "
+                     f"{len(messages_list)} LLM calls queued")
+
+        # Run all pairs in parallel
+        raw_results = parallel_run_gpt(
+            client, model_name, messages_list,
+            response_type="json", max_tokens=1024,
+            max_workers=min(req.max_workers, len(messages_list)),
+        )
+
+        output_pairs = []
+        for i, (a, b) in enumerate(pair_keys):
+            raw = raw_results[i] if i < len(raw_results) else None
+            parsed = {}
+            if isinstance(raw, dict):
+                # parallel_run_gpt may return a dict directly (already parsed JSON) or error dict
+                if "error" not in raw:
+                    parsed = raw
+            elif isinstance(raw, str) and raw.strip():
+                parsed = parse_json_string(raw, client, model_name) or {}
+                if not isinstance(parsed, dict):
+                    parsed = {}
+            co_items = pairs[(a, b)]
+            a_scores = [it["a_score"] for it in co_items]
+            b_scores = [it["b_score"] for it in co_items]
+            output_pairs.append({
+                "entity_a": a,
+                "entity_b": b,
+                "co_mention_count": len(co_items),
+                "a_avg_score": round(sum(a_scores) / len(a_scores), 3) if a_scores else 0,
+                "b_avg_score": round(sum(b_scores) / len(b_scores), 3) if b_scores else 0,
+                "comparison": parsed.get("comparison", ""),
+                "key_themes": parsed.get("key_themes", []),
+                "sentiment_winner": parsed.get("sentiment_winner", ""),
+            })
+
+        successful = sum(1 for p in output_pairs if p["comparison"])
+        logger.info(f"Co-mention pairs: {successful}/{len(output_pairs)} pairs got LLM comparisons")
+
+        # Sort by co-mention count descending
+        output_pairs.sort(key=lambda x: -x["co_mention_count"])
+
+        # Save to disk
+        out_dir = DATA_DIR / "logs" / "meta_analysis" / str(req.run_id)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_file = out_dir / "comention_pairs.json"
+        out_file.write_text(json_mod.dumps(output_pairs, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        return {
+            "pairs": output_pairs,
+            "total_pairs": len(output_pairs),
+            "saved_as": f"meta_analysis/{req.run_id}/comention_pairs.json",
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        session.close()
+
+
+@router.get("/meta-analysis/comention-pairs")
+def get_comention_pairs(run_id: int = Query(...)):
+    """Retrieve previously computed co-mention pair comparisons."""
+    out_file = DATA_DIR / "logs" / "meta_analysis" / str(run_id) / "comention_pairs.json"
+    if not out_file.exists():
+        return {"pairs": []}
+    try:
+        return {"pairs": json_mod.loads(out_file.read_text(encoding="utf-8"))}
+    except Exception:
+        return {"pairs": []}
+
+
+# ------------------------------------------------------------------
+#  Thread Content Index (pre-warm staging cache)
+# ------------------------------------------------------------------
+
+class BuildThreadIndexRequest(BaseModel):
+    project_id: int
+
+
+@router.post("/meta-analysis/build-thread-index")
+def build_thread_index(req: BuildThreadIndexRequest):
+    """Pre-build the in-memory URL→thread index for a project's staging data."""
+    import time
+    from .analysis import _build_thread_index, _thread_content_cache, _thread_content_cache_files
+
+    session = get_session()
+    try:
+        # Clear existing cache for this project so we force a full rebuild
+        _thread_content_cache.pop(req.project_id, None)
+        _thread_content_cache_files.pop(req.project_id, None)
+
+        t0 = time.time()
+        cache = _build_thread_index(req.project_id, session)
+        elapsed = round(time.time() - t0, 2)
+
+        return {
+            "project_id": req.project_id,
+            "threads_indexed": len(cache),
+            "elapsed_seconds": elapsed,
+        }
+    finally:
+        session.close()
+
+
+@router.get("/meta-analysis/thread-index-status")
+def thread_index_status(project_id: int = Query(...)):
+    """Return current state of the in-memory thread index for a project."""
+    from .analysis import _thread_content_cache, _thread_content_cache_files
+
+    cache = _thread_content_cache.get(project_id)
+    indexed_files = _thread_content_cache_files.get(project_id, set())
+    return {
+        "project_id": project_id,
+        "indexed": cache is not None,
+        "threads_indexed": len(cache) if cache else 0,
+        "files_indexed": len(indexed_files),
+    }
+
+
+# ------------------------------------------------------------------
+#  Meta-Analysis Status (last-run timestamps)
+# ------------------------------------------------------------------
+
+@router.get("/meta-analysis/status")
+def meta_analysis_status(run_id: int = Query(...)):
+    """Return last-run timestamps for each meta-analysis type."""
+    out_dir = DATA_DIR / "logs" / "meta_analysis" / str(run_id)
+    file_map = {
+        "summarize": "summary_v2.json",
+        "comparison": "comparison_context_v2.json",
+        "tag_consolidation": "tag_apply_log.json",
+        "keyword_cleanup": "keyword_cleanup.json",
+        "sentiment_clusters": "sentiment_clusters.json",
+        "comention_pairs": "comention_pairs.json",
+        "dimension_cells": "dimension_cells.json",
+        "dimension_cell_tags": "dimension_cell_tags.json",
+        "dimension_consolidation": "dimension_apply_log.json",
+    }
+    result = {}
+    for key, filename in file_map.items():
+        f = out_dir / filename
+        if f.exists():
+            try:
+                mtime = f.stat().st_mtime
+                result[key] = datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat()
+            except Exception:
+                result[key] = None
+        else:
+            result[key] = None
+    return result
+
+
+# ------------------------------------------------------------------
+#  Dimension Cell Meta-Analysis (batch)
+# ------------------------------------------------------------------
+
+class DimensionCellMetaRequest(BaseModel):
+    project_id: int
+    run_id: int
+    model: str = "gpt-5.4-mini"
+    max_workers: int = 6
+
+
+def _iter_dim_entries(dim: dict):
+    """Yield (entity, score, evidence) from a dimension entry (both schemas)."""
+    ent = dim.get("entity")
+    if ent:
+        sc = dim.get("entity_score")
+        if sc is None:
+            sc = dim.get("entity_scores", {}).get(ent)
+        if sc is not None:
+            yield (ent, float(sc), dim.get("evidence", ""))
+        return
+    es = dim.get("entity_scores", {})
+    evidence = dim.get("evidence", "")
+    for ent_name, sc in es.items():
+        if sc is not None:
+            yield (ent_name, float(sc), evidence)
+
+
+@router.post("/meta-analysis/dimension-cells")
+def meta_dimension_cells(req: DimensionCellMetaRequest):
+    """Pre-generate crisp AI summaries for every dimension × entity cell.
+
+    For each cell, collects evidence excerpts and produces a 2-3 bullet-point
+    summary calling out key positive/negative drivers with post references.
+    Results are saved to disk for instant retrieval.
+    """
+    from ...llm.gpt_tools import get_client, parallel_run_gpt, parse_json_string
+    from ...db.models import ThreadAnalysisResult, Project
+
+    model_map = _get_model_map()
+    api_cfg = model_map.get(req.model, model_map.get("gpt-5.4-mini"))
+    client = get_client(api_cfg)
+    model_name = api_cfg["deployment"]
+
+    session = get_session()
+    try:
+        # Resolve configured entities
+        project = session.query(Project).get(req.project_id)
+        target = project.target_company or "" if project else ""
+        competitors = project.get_competitors() if project else []
+        configured = []
+        if target:
+            configured.append(target)
+        for c in competitors:
+            if c and c not in configured:
+                configured.append(c)
+        configured_set = set(configured) if configured else None
+
+        # Load dimension rows
+        rows = session.query(ThreadAnalysisResult).filter_by(
+            analysis_run_id=req.run_id, analysis_type="dimension",
+        ).filter(
+            (ThreadAnalysisResult.error.is_(None)) | (ThreadAnalysisResult.error == ""),
+            ThreadAnalysisResult.result_json.isnot(None),
+        ).all()
+
+        # Collect: (dim_name, entity) -> list of {score, evidence, url_id}
+        cell_data: dict[tuple[str, str], list[dict]] = {}
+        for row in rows:
+            try:
+                result = json_mod.loads(row.result_json)
+            except Exception:
+                continue
+            url_id = row.source_url.rstrip("/").split("/")[-1] if row.source_url else ""
+            for dim in result.get("dimensions", []):
+                name = dim.get("name", "")
+                if not name:
+                    continue
+                for ent, sc, ev in _iter_dim_entries(dim):
+                    if sc == 0 or not ev:
+                        continue
+                    if configured_set and ent not in configured_set:
+                        continue
+                    cell_data.setdefault((name, ent), []).append({
+                        "score": sc, "evidence": ev[:250], "url_id": url_id,
+                    })
+
+        if not cell_data:
+            return {"cells": [], "total": 0}
+
+        # Build parallel LLM messages — one per cell
+        dim_cell_sys = _get_meta_prompt(req.project_id, "dimension_cells", "system")
+        cell_keys = list(cell_data.keys())
+        messages_list = []
+        for dim_name, ent in cell_keys:
+            items = cell_data[(dim_name, ent)]
+            pos = sum(1 for it in items if it["score"] > 0)
+            neg = sum(1 for it in items if it["score"] < 0)
+            neu = len(items) - pos - neg
+            # Take up to 60 excerpts
+            sample = items[:60]
+            lines = "\n".join(
+                f"[{it['score']:+.1f}] [post:{it['url_id']}] {it['evidence']}"
+                for it in sample
+            )
+            messages_list.append([
+                {"role": "system", "content": dim_cell_sys},
+                {"role": "user", "content": (
+                    f"Dimension: {dim_name} | Entity: {ent} | "
+                    f"Stats: {pos} positive, {neg} negative, {neu} neutral (n={len(items)})\n\n"
+                    f"Evidence:\n{lines}\n\n"
+                    "Return JSON:\n"
+                    "{\n"
+                    '  "positive_drivers": "<1 sentence: what people praise, cite post IDs>",\n'
+                    '  "negative_drivers": "<1 sentence: what people complain about, cite post IDs>",\n'
+                    '  "pattern": "<1 sentence: notable pattern or overall takeaway>"\n'
+                    "}\n"
+                    "If no positive/negative data, use \"N/A\"."
+                )},
+            ])
+
+        logger.info(f"Dimension cells: {len(messages_list)} cells queued for LLM")
+
+        raw_results = parallel_run_gpt(
+            client, model_name, messages_list,
+            response_type="json", max_tokens=512,
+            max_workers=min(req.max_workers, len(messages_list)),
+        )
+
+        output = []
+        for i, (dim_name, ent) in enumerate(cell_keys):
+            raw = raw_results[i] if i < len(raw_results) else None
+            parsed = {}
+            if isinstance(raw, dict) and "error" not in raw:
+                parsed = raw
+            elif isinstance(raw, str) and raw.strip():
+                parsed = parse_json_string(raw, client, model_name) or {}
+                if not isinstance(parsed, dict):
+                    parsed = {}
+            items = cell_data[(dim_name, ent)]
+            pos = sum(1 for it in items if it["score"] > 0)
+            neg = sum(1 for it in items if it["score"] < 0)
+            output.append({
+                "dimension": dim_name,
+                "entity": ent,
+                "n": len(items),
+                "positive": pos,
+                "negative": neg,
+                "neutral": len(items) - pos - neg,
+                "positive_drivers": parsed.get("positive_drivers", ""),
+                "negative_drivers": parsed.get("negative_drivers", ""),
+                "pattern": parsed.get("pattern", ""),
+            })
+
+        successful = sum(1 for c in output if c["positive_drivers"] or c["negative_drivers"])
+        logger.info(f"Dimension cells: {successful}/{len(output)} cells got LLM summaries")
+
+        # Save
+        out_dir = DATA_DIR / "logs" / "meta_analysis" / str(req.run_id)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_file = out_dir / "dimension_cells.json"
+        out_file.write_text(
+            json_mod.dumps(output, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+        return {
+            "cells": output,
+            "total": len(output),
+            "saved_as": f"meta_analysis/{req.run_id}/dimension_cells.json",
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        session.close()
+
+
+@router.get("/meta-analysis/dimension-cells")
+def get_dimension_cells(run_id: int = Query(...)):
+    """Read previously saved dimension cell summaries."""
+    out_file = DATA_DIR / "logs" / "meta_analysis" / str(run_id) / "dimension_cells.json"
+    if not out_file.exists():
+        return {"cells": []}
+    return {"cells": json_mod.loads(out_file.read_text(encoding="utf-8"))}
+
+
+# ------------------------------------------------------------------
+#  Dimension Name Consolidation (fix typos, map to canonical names)
+# ------------------------------------------------------------------
+
+class DimConsolidateRequest(BaseModel):
+    project_id: int
+    run_id: int
+    model: str = "gpt-5.4-mini"
+    canonical_dimensions: list[str] = Field(default_factory=list,
+        description="User-specified canonical dimension names (e.g. ['Onboarding', 'Servicing', 'Retention and Value'])")
+
+
+@router.post("/meta-analysis/dimension-consolidate")
+def meta_dimension_consolidate(req: DimConsolidateRequest):
+    """Step 1: Scan dimension results, collect unique names, LLM maps them to canonical names.
+
+    Canonical dimension names are provided by the user in the request.
+    Returns mappings + caches to disk.
+    """
+    from ...llm.gpt_tools import get_client, run_gpt, parse_json_string
+    from ...db.models import ThreadAnalysisResult
+
+    canonical_dims = [d.strip() for d in req.canonical_dimensions if d.strip()]
+    if not canonical_dims:
+        return {"error": "Please provide at least one canonical dimension name."}
+
+    model_map = _get_model_map()
+    api_cfg = model_map.get(req.model, model_map.get("gpt-5.4-mini"))
+    client = get_client(api_cfg)
+    model_name = api_cfg["deployment"]
+
+    session = get_session()
+    try:
+        # 1. Scan all dimension results to collect unique dimension names + counts
+        rows = session.query(ThreadAnalysisResult).filter_by(
+            analysis_run_id=req.run_id, analysis_type="dimension",
+        ).filter(
+            (ThreadAnalysisResult.error.is_(None)) | (ThreadAnalysisResult.error == ""),
+            ThreadAnalysisResult.result_json.isnot(None),
+        ).all()
+
+        dim_counts = {}  # name -> count
+        for row in rows:
+            try:
+                result = json_mod.loads(row.result_json) if row.result_json else {}
+            except Exception:
+                continue
+            if not isinstance(result, dict):
+                continue
+            for dim in (result.get("dimensions") or []):
+                if not isinstance(dim, dict):
+                    continue
+                name = dim.get("name", "")
+                if name:
+                    dim_counts[name] = dim_counts.get(name, 0) + 1
+
+        if not dim_counts:
+            return {"error": "No dimension entries found in analysis results."}
+
+        # 2. Build LLM prompt to map each found name → canonical or OMIT
+        freq_lines = "\n".join(
+            f"  - \"{name}\" ({count} occurrences)"
+            for name, count in sorted(dim_counts.items(), key=lambda x: -x[1])
+        )
+        canonical_list = "\n".join(f"  - \"{d}\"" for d in canonical_dims)
+
+        map_prompt = (
+            f"You are cleaning up dimension analysis results.\n\n"
+            f"The project defines these canonical dimension names:\n{canonical_list}\n\n"
+            f"The LLM analysis produced the following dimension names (with occurrence counts):\n"
+            f"{freq_lines}\n\n"
+            f"Many of these are typos, misspellings, or variations of the canonical names "
+            f"(e.g., 'Retentionship and Value', 'Retenton and Value' → 'Retention and Value').\n"
+            f"Some may be irrelevant dimensions not in the canonical list.\n\n"
+            f"For each found dimension name, map it to:\n"
+            f"- The correct canonical name if it's a typo/variant (even if in a different language)\n"
+            f"- \"OMIT\" if it doesn't match any canonical dimension and should be excluded\n\n"
+            f"IMPORTANT: Canonical names that appear exactly in the found list should still be mapped to themselves.\n\n"
+            f'Return JSON:\n'
+            f'{{"mappings": [{{"original": "found_name", "canonical": "canonical_name_or_OMIT"}}]}}\n'
+            f"Include ALL found dimension names in the output."
+        )
+
+        raw = run_gpt(client, model_name, [
+            {"role": "system", "content": "You are a data cleanup expert. Map messy dimension names to canonical names."},
+            {"role": "user", "content": map_prompt},
+        ], response_type="json", max_tokens=8192)
+        parsed = parse_json_string(raw, client, model_name) if raw else {}
+        mappings = parsed.get("mappings", []) if isinstance(parsed, dict) else []
+
+        # Ensure every found name is in the mappings
+        mapped_originals = {m.get("original") for m in mappings}
+        for name in dim_counts:
+            if name not in mapped_originals:
+                # Try exact match to canonical
+                if name in canonical_dims:
+                    mappings.append({"original": name, "canonical": name})
+                else:
+                    mappings.append({"original": name, "canonical": "OMIT"})
+
+        # Augment with counts
+        for m in mappings:
+            m["count"] = dim_counts.get(m.get("original", ""), 0)
+
+        result = {
+            "canonical_dimensions": canonical_dims,
+            "found_dimensions": len(dim_counts),
+            "total_entries": sum(dim_counts.values()),
+            "mappings": mappings,
+            "omitted": sum(1 for m in mappings if m.get("canonical") == "OMIT"),
+            "run_id": req.run_id,
+        }
+
+        # Cache to disk
+        out_dir = DATA_DIR / "logs" / "meta_analysis" / str(req.run_id)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "dimension_consolidation.json").write_text(
+            json_mod.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+        return result
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        session.close()
+
+
+@router.get("/meta-analysis/dimension-consolidation-cache/{run_id}")
+def dimension_consolidation_cache(run_id: int):
+    """Load cached dimension consolidation mappings (if any)."""
+    cache_file = DATA_DIR / "logs" / "meta_analysis" / str(run_id) / "dimension_consolidation.json"
+    if cache_file.exists():
+        try:
+            return json_mod.loads(cache_file.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {}
+
+
+class DimApplyRequest(BaseModel):
+    project_id: int
+    run_id: int
+    mappings: list[dict] = Field(default_factory=list,
+        description='[{original, canonical}] — from consolidation step. canonical="OMIT" to drop.')
+
+
+@router.post("/meta-analysis/dimension-apply")
+def meta_dimension_apply(req: DimApplyRequest):
+    """Apply dimension name consolidation to ThreadAnalysisResult rows.
+
+    Adds 'consolidated_name' to each dimension entry.
+    Entries mapped to 'OMIT' get consolidated_name="" so aggregation skips them.
+    Sets has_consolidated_dims=1 on the AnalysisRun.
+    Original dimension names are NEVER overwritten.
+    """
+    from ...db.models import ThreadAnalysisResult, AnalysisRun
+
+    # Load mappings from request or disk cache
+    raw_mappings = req.mappings
+    if not raw_mappings:
+        cache_file = DATA_DIR / "logs" / "meta_analysis" / str(req.run_id) / "dimension_consolidation.json"
+        if cache_file.exists():
+            try:
+                cached = json_mod.loads(cache_file.read_text(encoding="utf-8"))
+                raw_mappings = cached.get("mappings", [])
+            except Exception:
+                pass
+    if not raw_mappings:
+        return {"error": "No mappings provided and no cached mappings found."}
+
+    # Build lookup: original_name → canonical_name (or "" for OMIT)
+    dim_map = {}
+    for m in raw_mappings:
+        orig = m.get("original", "")
+        canon = m.get("canonical", "")
+        if orig:
+            dim_map[orig] = "" if canon == "OMIT" else canon
+
+    if not dim_map:
+        return {"error": "No valid mappings provided."}
+
+    session = get_session()
+    try:
+        rows = session.query(ThreadAnalysisResult).filter_by(
+            analysis_run_id=req.run_id, analysis_type="dimension",
+        ).filter(
+            (ThreadAnalysisResult.error.is_(None)) | (ThreadAnalysisResult.error == ""),
+            ThreadAnalysisResult.result_json.isnot(None),
+        ).all()
+
+        updated = 0
+        entries_mapped = 0
+        entries_omitted = 0
+        for row in rows:
+            try:
+                result = json_mod.loads(row.result_json) if row.result_json else {}
+            except Exception:
+                continue
+            if not isinstance(result, dict):
+                continue
+
+            changed = False
+            for dim in (result.get("dimensions") or []):
+                name = dim.get("name", "")
+                if name in dim_map:
+                    dim["consolidated_name"] = dim_map[name]
+                    changed = True
+                    if dim_map[name]:
+                        entries_mapped += 1
+                    else:
+                        entries_omitted += 1
+
+            if changed:
+                row.result_json = json_mod.dumps(result, ensure_ascii=False)
+                updated += 1
+
+        # Set the flag on the AnalysisRun
+        run = session.query(AnalysisRun).get(req.run_id)
+        if run:
+            run.has_consolidated_dims = 1
+
+        session.commit()
+
+        # Save apply log
+        out_dir = DATA_DIR / "logs" / "meta_analysis" / str(req.run_id)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        log_data = {
+            "mappings_applied": len(dim_map),
+            "rows_updated": updated,
+            "total_rows": len(rows),
+            "entries_mapped": entries_mapped,
+            "entries_omitted": entries_omitted,
+            "run_id": req.run_id,
+        }
+        (out_dir / "dimension_apply_log.json").write_text(
+            json_mod.dumps(log_data, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+        return log_data
+    except Exception as e:
+        session.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        session.close()
+
+
+# ---------- Heatmap cell insights meta-analysis (batch for target entity) ----------
+
+class HeatmapCellBatchRequest(BaseModel):
+    project_id: int
+    run_id: int
+    model: str = "gpt-5.4-mini"
+    x_mode: str = "consolidated_tags"
+    max_workers: int = 6
+
+
+@router.post("/meta-analysis/heatmap-cells")
+def meta_heatmap_cells(req: HeatmapCellBatchRequest):
+    """Pre-generate AI insights for every entity × topic cell in the heatmap.
+
+    Collects entity_sentiment + topic data, builds one LLM call per cell,
+    runs in parallel, and saves to heatmap_cell_insights.json.
+    """
+    from ...llm.gpt_tools import get_client, parallel_run_gpt, parse_json_string
+    from ...db.models import ThreadAnalysisResult, Project, RawPost, Keyword
+    from ...api.routes.analysis import (
+        _heatmap_cell_key, _load_heatmap_cell_cache, _save_heatmap_cell_cache,
+    )
+    import datetime as _dt
+
+    model_map = _get_model_map()
+    api_cfg = model_map.get(req.model, model_map.get("gpt-5.4-mini"))
+    client = get_client(api_cfg)
+    deployment = api_cfg["deployment"]
+
+    session = get_session()
+    try:
+        project = session.query(Project).get(req.project_id)
+        target = (project.target_company or "").strip() if project else ""
+
+        # Build entity list: target + all competitors
+        entity_list = []
+        if target:
+            entity_list.append(target)
+        if project:
+            for c in project.get_competitors():
+                if c and c not in entity_list:
+                    entity_list.append(c)
+        if not entity_list:
+            raise HTTPException(400, "No entities configured")
+
+        # 1. Collect entity_sentiment scores for ALL entities
+        es_rows = session.query(ThreadAnalysisResult).filter_by(
+            analysis_run_id=req.run_id, analysis_type="entity_sentiment"
+        ).filter(
+            (ThreadAnalysisResult.error.is_(None)) | (ThreadAnalysisResult.error == "")
+        ).all()
+
+        entity_set = set(entity_list)
+        # url_scores[entity][url] = [{"score", "evidence"}]
+        url_scores_by_entity: dict[str, dict[str, list[dict]]] = {e: {} for e in entity_list}
+        for row in es_rows:
+            try:
+                result = json_mod.loads(row.result_json) if row.result_json else {}
+            except Exception:
+                continue
+            for it in result.get("items") or []:
+                ent = it.get("entity", "")
+                if ent not in entity_set:
+                    continue
+                sc = it.get("score")
+                if sc is not None:
+                    url_scores_by_entity[ent].setdefault(row.source_url, []).append({
+                        "score": sc,
+                        "evidence": it.get("evidence", "")[:300],
+                    })
+
+        # 2. Map URLs to topic labels
+        use_consolidated = req.x_mode == "consolidated_tags"
+        url_labels: dict[str, set] = {}
+        if req.x_mode in ("consolidated_tags", "topics"):
+            tt_rows = session.query(ThreadAnalysisResult).filter_by(
+                analysis_run_id=req.run_id, analysis_type="topic_tagging"
+            ).filter(
+                (ThreadAnalysisResult.error.is_(None)) | (ThreadAnalysisResult.error == "")
+            ).all()
+            for row in tt_rows:
+                try:
+                    res = json_mod.loads(row.result_json) if row.result_json else {}
+                except Exception:
+                    continue
+                for it in res.get("items") or []:
+                    tag = (it.get("consolidated_tag") if use_consolidated else None) or it.get("tag", "")
+                    if tag:
+                        url_labels.setdefault(row.source_url, set()).add(tag)
+                for fc in res.get("flagged_comments") or []:
+                    topics = (fc.get("consolidated_topics") if use_consolidated else None) or fc.get("topics") or []
+                    for t in topics:
+                        url_labels.setdefault(row.source_url, set()).add(t)
+        else:
+            is_phrase = req.x_mode == "phrases"
+            all_urls = set()
+            for ent_urls in url_scores_by_entity.values():
+                all_urls.update(ent_urls.keys())
+            if all_urls:
+                rp_rows = session.query(RawPost.id, RawPost.source_url).filter(
+                    RawPost.source_url.in_(list(all_urls))
+                ).all()
+                pid_to_url = {pid: surl for pid, surl in rp_rows}
+                all_pids = set(pid_to_url.keys())
+                if all_pids:
+                    if is_phrase:
+                        kw_rows = session.query(Keyword.raw_post_id, Keyword.phrase).filter(
+                            Keyword.is_phrase == True, Keyword.phrase != "",
+                            Keyword.raw_post_id.in_(list(all_pids)),
+                            Keyword.tfidf_score > 0,
+                        ).all()
+                        for pid, phrase in kw_rows:
+                            surl = pid_to_url.get(pid)
+                            if surl:
+                                url_labels.setdefault(surl, set()).add(phrase)
+                    else:
+                        kw_rows = session.query(Keyword.raw_post_id, Keyword.word).filter(
+                            Keyword.is_phrase == False, Keyword.word != "",
+                            Keyword.raw_post_id.in_(list(all_pids)),
+                            Keyword.tfidf_score > 0,
+                        ).all()
+                        for pid, word in kw_rows:
+                            surl = pid_to_url.get(pid)
+                            if surl:
+                                url_labels.setdefault(surl, set()).add(word)
+
+        # 3. Build cell evidence: (entity, topic) -> [evidence items]
+        cell_evidence: dict[tuple[str, str], list[dict]] = {}
+        for entity in entity_list:
+            url_scores = url_scores_by_entity.get(entity, {})
+            for url, scores in url_scores.items():
+                labels = url_labels.get(url, set())
+                url_id = url.rstrip("/").split("/")[-1]
+                for label in labels:
+                    cell_evidence.setdefault((entity, label), [])
+                    for s in scores:
+                        cell_evidence[(entity, label)].append({
+                            "score": s["score"],
+                            "evidence": s["evidence"],
+                            "url_id": url_id,
+                        })
+
+        if not cell_evidence:
+            return {"total": 0, "new": 0, "cached": 0, "message": "No matching topic data"}
+
+        # 4. Check cache, skip already-generated
+        cache = _load_heatmap_cell_cache(req.run_id)
+        cells_to_run = []  # [(entity, topic)]
+        for (entity, topic) in cell_evidence:
+            key = _heatmap_cell_key(entity, topic)
+            if key not in cache:
+                cells_to_run.append((entity, topic))
+
+        cached_count = len(cell_evidence) - len(cells_to_run)
+        if not cells_to_run:
+            return {"total": len(cell_evidence), "new": 0, "cached": cached_count}
+
+        # 5. Build LLM calls
+        sys_prompt = (
+            "You are a social media analyst. Summarize a heatmap cell (entity × topic) "
+            "from Reddit posts. Be crisp and specific.\n"
+            "Return JSON with keys:\n"
+            '  "positive_drivers": "1-2 sentences on what people praise, cite [post:ID]",\n'
+            '  "negative_drivers": "1-2 sentences on what people complain about, cite [post:ID]",\n'
+            '  "pattern": "1 sentence overall takeaway",\n'
+            '  "key_quotes": ["up to 3 short representative quotes with [post:ID]"]\n'
+            'If no positive or negative, use "N/A".'
+        )
+
+        messages_list = []
+        for entity, topic in cells_to_run:
+            items = cell_evidence[(entity, topic)]
+            pos = sum(1 for e in items if e["score"] > 0)
+            neg = sum(1 for e in items if e["score"] < 0)
+            neu = len(items) - pos - neg
+            sample = items[:60]
+            lines = "\n".join(
+                f"[{e['score']:+.1f}] [post:{e['url_id']}] {e['evidence']}"
+                for e in sample
+            )
+            messages_list.append([
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": (
+                    f"Entity: {entity} | Topic: {topic}\n"
+                    f"Stats: {pos} positive, {neg} negative, {neu} neutral (n={len(items)})\n\n"
+                    f"Evidence:\n{lines}"
+                )},
+            ])
+
+        logger.info(f"Heatmap cells: {len(messages_list)} cells queued for LLM ({len(entity_list)} entities)")
+        for idx, (ent, top) in enumerate(cells_to_run):
+            ev_count = len(cell_evidence[(ent, top)])
+            print(f"  [{idx+1}/{len(cells_to_run)}] {ent} × {top}  ({ev_count} evidence items)")
+
+        raw_results = parallel_run_gpt(
+            client, deployment, messages_list,
+            response_type="json", max_tokens=600,
+            max_workers=min(req.max_workers, len(messages_list)),
+        )
+
+        print(f"LLM calls complete. Parsing {len(raw_results)} results...")
+
+        now = _dt.datetime.utcnow().isoformat()
+        new_count = 0
+        for i, (entity, topic) in enumerate(cells_to_run):
+            raw = raw_results[i] if i < len(raw_results) else None
+            parsed = {}
+            if isinstance(raw, dict) and "error" not in raw:
+                parsed = raw
+            elif isinstance(raw, str) and raw.strip():
+                parsed = parse_json_string(raw, client, deployment) or {}
+                if not isinstance(parsed, dict):
+                    parsed = {}
+
+            items = cell_evidence[(entity, topic)]
+            pos = sum(1 for e in items if e["score"] > 0)
+            neg = sum(1 for e in items if e["score"] < 0)
+
+            key = _heatmap_cell_key(entity, topic)
+            cache[key] = {
+                "key": key,
+                "entity": entity,
+                "topic": topic,
+                "post_count": len(set(e["url_id"] for e in items)),
+                "evidence_count": len(items),
+                "positive": pos,
+                "negative": neg,
+                "neutral": len(items) - pos - neg,
+                "positive_drivers": parsed.get("positive_drivers", ""),
+                "negative_drivers": parsed.get("negative_drivers", ""),
+                "pattern": parsed.get("pattern", ""),
+                "key_quotes": parsed.get("key_quotes", []),
+                "model": req.model,
+                "created_at": now,
+                "batch": True,
+            }
+            if parsed.get("positive_drivers") or parsed.get("negative_drivers"):
+                new_count += 1
+            print(f"  ✓ [{i+1}/{len(cells_to_run)}] {entity} × {topic} — {'+' if parsed.get('positive_drivers') else '✗'}pos {'+' if parsed.get('negative_drivers') else '✗'}neg")
+
+        _save_heatmap_cell_cache(req.run_id, cache)
+        print(f"\nHeatmap AI complete: {new_count} new, {cached_count} cached, {len(cell_evidence)} total")
+
+        return {"total": len(cell_evidence), "new": new_count, "cached": cached_count}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception("Heatmap cell batch failed")
+        raise HTTPException(500, str(e))
+    finally:
+        session.close()
+
+
+# ---------- Dimension cell tags meta-analysis ----------
+
+class DimensionCellTagsRequest(BaseModel):
+    project_id: int
+    run_id: int
+    model: str = "gpt-5.4-mini"
+    max_workers: int = 6
+
+
+@router.post("/meta-analysis/dimension-cell-tags")
+def meta_dimension_cell_tags(req: DimensionCellTagsRequest):
+    """For every dimension x entity cell, tag each thread with 1-3 short topic labels.
+
+    Saved to disk for instant retrieval.  The frontend uses these tags
+    as filterable facets inside the drill-down drawer.
+    """
+    from ...llm.gpt_tools import get_client, parallel_run_gpt, parse_json_string
+    from ...db.models import ThreadAnalysisResult, Project
+
+    model_map = _get_model_map()
+    api_cfg = model_map.get(req.model, model_map.get("gpt-5.4-mini"))
+    client = get_client(api_cfg)
+    model_name = api_cfg["deployment"]
+
+    session = get_session()
+    try:
+        # Resolve configured entities
+        project = session.query(Project).get(req.project_id)
+        target = project.target_company or "" if project else ""
+        competitors = project.get_competitors() if project else []
+        configured = []
+        if target:
+            configured.append(target)
+        for c in competitors:
+            if c and c not in configured:
+                configured.append(c)
+        configured_set = set(configured) if configured else None
+
+        # Load dimension rows
+        rows = session.query(ThreadAnalysisResult).filter_by(
+            analysis_run_id=req.run_id, analysis_type="dimension",
+        ).filter(
+            (ThreadAnalysisResult.error.is_(None)) | (ThreadAnalysisResult.error == ""),
+            ThreadAnalysisResult.result_json.isnot(None),
+        ).all()
+
+        # Collect: (dim_name, entity) -> list of {score, evidence, url_id, source_url}
+        cell_data: dict[tuple[str, str], list[dict]] = {}
+        for row in rows:
+            try:
+                result = json_mod.loads(row.result_json)
+            except Exception:
+                continue
+            url_id = row.source_url.rstrip("/").split("/")[-1] if row.source_url else ""
+            for dim in result.get("dimensions", []):
+                name = dim.get("name", "")
+                if not name:
+                    continue
+                for ent, sc, ev in _iter_dim_entries(dim):
+                    if sc == 0 or not ev:
+                        continue
+                    if configured_set and ent not in configured_set:
+                        continue
+                    cell_data.setdefault((name, ent), []).append({
+                        "score": sc,
+                        "evidence": ev[:300],
+                        "url_id": url_id,
+                        "source_url": row.source_url,
+                    })
+
+        if not cell_data:
+            return {"cells": [], "total": 0}
+
+        # Build parallel LLM messages -- one per cell
+        dim_tag_sys = _get_meta_prompt(req.project_id, "dimension_cell_tags", "system")
+        cell_keys = list(cell_data.keys())
+        messages_list = []
+        for dim_name, ent in cell_keys:
+            items = cell_data[(dim_name, ent)]
+            sample = items[:80]
+            lines = "\n".join(
+                f"[{it['score']:+.1f}] [post:{it['url_id']}] {it['evidence']}"
+                for it in sample
+            )
+            messages_list.append([
+                {"role": "system", "content": dim_tag_sys},
+                {"role": "user", "content": (
+                    f"Dimension: {dim_name} | Entity: {ent}\n\n"
+                    f"Posts:\n{lines}\n\n"
+                    "Return JSON array:\n"
+                    "[\n"
+                    '  {"post_id": "<url_id>", "tags": ["tag1", "tag2"]},\n'
+                    "  ...\n"
+                    "]\n"
+                    "Rules:\n"
+                    "- Tags should be lowercase, 2-4 words\n"
+                    "- Focus on concrete themes (e.g. 'mobile app issues', 'fee complaints', 'helpful staff')\n"
+                    "- Only tag about the entity's role/performance, not general topics\n"
+                    "- Include ALL posts from the list above"
+                )},
+            ])
+
+        logger.info(f"Dimension cell tags: {len(messages_list)} cells queued for LLM")
+
+        raw_results = parallel_run_gpt(
+            client, model_name, messages_list,
+            response_type="json", max_tokens=4096,
+            max_workers=min(req.max_workers, len(messages_list)),
+        )
+
+        output = []
+        for i, (dim_name, ent) in enumerate(cell_keys):
+            raw = raw_results[i] if i < len(raw_results) else None
+            parsed = []
+            if isinstance(raw, list):
+                parsed = raw
+            elif isinstance(raw, str) and raw.strip():
+                p = parse_json_string(raw, client, model_name)
+                if isinstance(p, list):
+                    parsed = p
+            elif isinstance(raw, dict) and "error" not in raw:
+                # Sometimes the LLM wraps in an object
+                for key in ("tags", "posts", "results", "items"):
+                    if isinstance(raw.get(key), list):
+                        parsed = raw[key]
+                        break
+
+            # Build per-thread tag map
+            thread_tags: dict[str, list[str]] = {}
+            all_tags: set[str] = set()
+            for entry in parsed:
+                if not isinstance(entry, dict):
+                    continue
+                pid = str(entry.get("post_id", ""))
+                tags = entry.get("tags", [])
+                if pid and isinstance(tags, list):
+                    clean = [t.strip().lower() for t in tags if isinstance(t, str) and t.strip()]
+                    thread_tags[pid] = clean
+                    all_tags.update(clean)
+
+            output.append({
+                "dimension": dim_name,
+                "entity": ent,
+                "thread_tags": thread_tags,
+                "all_tags": sorted(all_tags),
+                "n_tagged": len(thread_tags),
+                "n_total": len(cell_data[(dim_name, ent)]),
+            })
+
+        successful = sum(1 for c in output if c["n_tagged"] > 0)
+        logger.info(f"Dimension cell tags: {successful}/{len(output)} cells tagged")
+
+        # Save
+        out_dir = DATA_DIR / "logs" / "meta_analysis" / str(req.run_id)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_file = out_dir / "dimension_cell_tags.json"
+        out_file.write_text(
+            json_mod.dumps(output, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+        return {
+            "cells": output,
+            "total": len(output),
+            "saved_as": f"meta_analysis/{req.run_id}/dimension_cell_tags.json",
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        session.close()
+
+
+@router.get("/meta-analysis/dimension-cell-tags")
+def get_dimension_cell_tags(run_id: int = Query(...)):
+    """Read previously saved dimension cell tags."""
+    out_file = DATA_DIR / "logs" / "meta_analysis" / str(run_id) / "dimension_cell_tags.json"
+    if not out_file.exists():
+        return {"cells": []}
+    return {"cells": json_mod.loads(out_file.read_text(encoding="utf-8"))}
+
+
+# ---------------------------------------------------------------------------
+# Batch: Target vs all competitors on every dimension
+# ---------------------------------------------------------------------------
+
+class DimensionPairBatchRequest(BaseModel):
+    project_id: int
+    run_id: int
+    model: str = "gpt-5.4-mini"
+    max_workers: int = 4
+
+
+@router.post("/meta-analysis/dimension-pair-batch")
+def meta_dimension_pair_batch(req: DimensionPairBatchRequest):
+    """Pre-run entity pair comparisons: target vs every competitor for each dimension.
+
+    Results are stored in the same file as ad-hoc comparisons so the frontend
+    can display them seamlessly.
+    """
+    from ...llm.gpt_tools import get_client, parallel_run_gpt
+    from ...db.models import ThreadAnalysisResult, Project
+    from ...api.routes.analysis import (
+        _iter_dimension_entries, _dim_pair_key, _load_dim_pair_cache, _save_dim_pair_cache,
+    )
+    from datetime import datetime, timezone
+
+    model_map = _get_model_map()
+    api_cfg = model_map.get(req.model, model_map.get("gpt-5.4-mini"))
+    client = get_client(api_cfg)
+    model_name = api_cfg["deployment"]
+
+    session = get_session()
+    try:
+        project = session.query(Project).get(req.project_id)
+        if not project or not project.target_company:
+            raise HTTPException(status_code=400, detail="Project has no target company")
+        target = project.target_company
+        competitors = project.get_competitors()
+        if not competitors:
+            raise HTTPException(status_code=400, detail="No competitors configured")
+
+        # Load dimension data
+        rows = session.query(ThreadAnalysisResult).filter_by(
+            analysis_run_id=req.run_id, analysis_type="dimension",
+        ).filter(
+            (ThreadAnalysisResult.error.is_(None)) | (ThreadAnalysisResult.error == ""),
+            ThreadAnalysisResult.result_json.isnot(None),
+        ).all()
+
+        # Collect evidence: (dimension, entity) -> [snippets]
+        evidence_map = {}  # (dim_name, entity) -> list[str]
+        dim_names = set()
+        for row in rows:
+            try:
+                result = json_mod.loads(row.result_json)
+            except Exception:
+                continue
+            url_id = row.source_url.rstrip("/").split("/")[-1] if row.source_url else ""
+            for dim in result.get("dimensions", []):
+                name = dim.get("name", "")
+                if not name:
+                    continue
+                dim_names.add(name)
+                ev_text = dim.get("evidence", "")
+                for ent, sc, _e in _iter_dimension_entries(dim):
+                    if sc == 0:
+                        continue
+                    if ent == target or ent in competitors:
+                        evidence_map.setdefault((name, ent), []).append(
+                            f"[post:{url_id}] (score {sc:+.1f}) {ev_text[:300]}"
+                        )
+
+        # Load existing cache (skip already-computed pairs)
+        cache = _load_dim_pair_cache(req.run_id)
+
+        # Build jobs: target vs each competitor for each dimension
+        jobs = []
+        for dim_name in sorted(dim_names):
+            for comp in competitors:
+                key = _dim_pair_key(dim_name, target, comp)
+                if key in cache:
+                    continue  # already done
+                ev_a = evidence_map.get((dim_name, target), [])
+                ev_b = evidence_map.get((dim_name, comp), [])
+                if not ev_a and not ev_b:
+                    continue
+                jobs.append({
+                    "key": key,
+                    "dimension": dim_name,
+                    "entity_a": target,
+                    "entity_b": comp,
+                    "ev_a": ev_a,
+                    "ev_b": ev_b,
+                })
+
+        if not jobs:
+            return {"total": 0, "new": 0, "cached": len(cache), "message": "All pairs already computed"}
+
+        logger.info(f"Dimension pair batch: {len(jobs)} pairs to compute")
+
+        system_prompt = (
+            "You are a senior analyst writing a succinct comparison of two entities "
+            "on a specific dimension from social media sentiment data.\n"
+            "Rules:\n"
+            "- Use markdown formatting with ##/### headers and bullet points\n"
+            "- Be concise: 150-250 words total\n"
+            "- Start with a one-sentence verdict\n"
+            "- Then list 2-4 key differentiators as bullets\n"
+            "- Note nuances where one entity is better on some aspects but not others\n"
+            "- Cite [post:ID] sparingly — only the most illustrative examples\n"
+            f"Target company: {target}"
+        )
+
+        messages_list = []
+        for job in jobs:
+            user = (
+                f"Compare **{job['entity_a']}** vs **{job['entity_b']}** on "
+                f"the dimension **{job['dimension']}**.\n\n"
+                f"--- Evidence for {job['entity_a']} ({len(job['ev_a'])} excerpts) ---\n"
+                + "\n".join(job["ev_a"][:120]) + "\n\n"
+                f"--- Evidence for {job['entity_b']} ({len(job['ev_b'])} excerpts) ---\n"
+                + "\n".join(job["ev_b"][:120])
+            )
+            messages_list.append([
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user},
+            ])
+
+        raw_results = parallel_run_gpt(
+            client, model_name, messages_list,
+            response_type="text", max_tokens=1024,
+            max_workers=min(req.max_workers, len(messages_list)),
+        )
+
+        now = datetime.now(timezone.utc).isoformat()
+        new_count = 0
+        for i, job in enumerate(jobs):
+            answer = raw_results[i] if i < len(raw_results) else "Error: no response"
+            if isinstance(answer, dict) and "error" in answer:
+                answer = f"Error: {answer.get('error', 'unknown')}"
+            cache[job["key"]] = {
+                "key": job["key"],
+                "dimension": job["dimension"],
+                "entity_a": job["entity_a"],
+                "entity_b": job["entity_b"],
+                "evidence_count_a": len(job["ev_a"]),
+                "evidence_count_b": len(job["ev_b"]),
+                "answer": answer,
+                "model": req.model,
+                "custom_prompt": "",
+                "created_at": now,
+                "cached": False,
+                "batch": True,
+            }
+            new_count += 1
+
+        _save_dim_pair_cache(req.run_id, cache)
+        logger.info(f"Dimension pair batch: {new_count} new comparisons saved")
+
+        return {"total": len(cache), "new": new_count, "cached": len(cache) - new_count}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
     finally:
         session.close()

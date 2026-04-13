@@ -13,7 +13,7 @@ from urllib.parse import quote
 
 from bs4 import BeautifulSoup
 
-from .base import BaseScraper
+from .base import BaseScraper, CancelledError
 from .schemas import DiscoveredLink, ScrapedPost, ScrapedComment, RelevanceResult
 from ..db.store import (
     staging_path, read_jsonl, append_jsonl, write_jsonl,
@@ -375,191 +375,315 @@ class RedditScraper(BaseScraper):
                         return True
         return False
 
+    @staticmethod
+    def _collect_more_ids(children: list) -> list[str]:
+        """Recursively collect all comment IDs from 'more' stubs in a comment tree."""
+        more_ids = []
+        for child in children:
+            if child.get("kind") == "more":
+                ids = child.get("data", {}).get("children", [])
+                if ids:
+                    more_ids.extend(ids)
+            elif child.get("kind") == "t1":
+                replies = child.get("data", {}).get("replies")
+                if isinstance(replies, dict):
+                    reply_children = replies.get("data", {}).get("children", [])
+                    more_ids.extend(RedditScraper._collect_more_ids(reply_children))
+        return more_ids
+
+    def _expand_more_comments(self, link_id: str, more_ids: list[str],
+                              max_iterations: int = 20,
+                              batch_size: int = 100) -> list[ScrapedComment]:
+        """Iteratively expand 'more' comment stubs via /api/morechildren.
+
+        Fetches comment IDs in batches. If the response contains additional
+        'more' stubs, those are queued for subsequent iterations until all
+        reachable comments are fetched.
+
+        Returns a flat list of ScrapedComment objects.
+        """
+        expanded = []
+        pending_ids = list(more_ids)
+        seen_ids = set()  # avoid re-fetching same IDs
+
+        for iteration in range(max_iterations):
+            if not pending_ids:
+                break
+            # De-dup against already-seen
+            pending_ids = [cid for cid in pending_ids if cid not in seen_ids]
+            if not pending_ids:
+                break
+            seen_ids.update(pending_ids)
+
+            new_more_ids = []
+            total_batches = (len(pending_ids) + batch_size - 1) // batch_size
+            iter_count = 0
+
+            for batch_num in range(total_batches):
+                self._check_cancelled()
+                batch = pending_ids[batch_num * batch_size:(batch_num + 1) * batch_size]
+                try:
+                    resp = self._get(
+                        "https://www.reddit.com/api/morechildren.json",
+                        params={
+                            "api_type": "json",
+                            "link_id": link_id,
+                            "children": ",".join(batch),
+                            "raw_json": 1,
+                            "limit_children": "false",
+                        },
+                    )
+                    mdata = resp.json()
+                    things = mdata.get("json", {}).get("data", {}).get("things", [])
+                    for thing in things:
+                        if thing.get("kind") == "t1":
+                            cdata = thing.get("data", {})
+                            expanded.append(ScrapedComment(
+                                comment_id=cdata.get("id", ""),
+                                parent_id=cdata.get("parent_id", ""),
+                                author=cdata.get("author", ""),
+                                body=cdata.get("body", ""),
+                                score=cdata.get("score", 0),
+                                depth=cdata.get("depth", 0),
+                                created_date=datetime.fromtimestamp(
+                                    cdata.get("created_utc", 0), tz=timezone.utc
+                                ) if cdata.get("created_utc") else None,
+                            ))
+                            iter_count += 1
+                        elif thing.get("kind") == "more":
+                            sub_ids = thing.get("data", {}).get("children", [])
+                            if sub_ids:
+                                new_more_ids.extend(sub_ids)
+                except CancelledError:
+                    raise
+                except Exception as e:
+                    logger.warning(f"morechildren batch failed: {e}")
+
+            logger.debug(f"morechildren iteration {iteration + 1}: "
+                         f"{iter_count} comments, {len(new_more_ids)} new stubs")
+            pending_ids = new_more_ids
+
+        return expanded
+
     def preview_threads(self, job_id: str, max_comments: int = 10,
                         project_id: int = None, fetch_top_n: int = 0,
                         fetch_full: bool = False,
                         **kwargs) -> int:
         """
-        Fetch each discovered thread with limit=500 to get the post body and
-        as many comments as possible in one API call.  Comments are always
-        parsed into full structured objects (no truncation).
+        Fetch each discovered thread and write results to fetched.jsonl.
+        Discovered.jsonl is read-only — never mutated by this phase.
 
         If all comments fit in the response (no 'more' nodes), the thread is
         marked ``full_fetched=True`` so the scrape phase can skip it.
 
-        fetch_top_n: if > 0, only fetch the top N discovered items by score
-                     (items already fetched in a previous run are always kept).
-        fetch_full: if True, use no limit at all (Reddit default, may return
-                    fewer top-level branches).  Otherwise limit=500.
+        fetch_top_n: if > 0, only fetch the top N discovered items by score.
+        fetch_full: if True, use no limit at all.  Otherwise limit=500.
         """
-        discovered_file = staging_path(job_id, project_id) / "discovered.jsonl"
-        items = read_jsonl(discovered_file)
+        sdir = staging_path(job_id, project_id)
+        discovered_file = sdir / "discovered.jsonl"
+        fetched_file = sdir / "fetched.jsonl"
 
-        if not items:
+        discovered = read_jsonl(discovered_file)
+        if not discovered:
             return 0
 
-        # When fetch_top_n is set, select only the top-scoring items to fetch
-        if fetch_top_n and fetch_top_n > 0:
-            # Sort indices by score descending, pick top N that are not yet fetched
-            unfetched = [(i, item.get("score", 0)) for i, item in enumerate(items)
-                         if not item.get("preview_fetched")]
-            unfetched.sort(key=lambda x: x[1], reverse=True)
-            top_set = {i for i, _ in unfetched[:fetch_top_n]}
-            pending_indices = [i for i, _ in unfetched[:fetch_top_n]]
-            already_done = sum(1 for item in items if item.get("preview_fetched"))
-            total = already_done + len(pending_indices)
-            logger.info(f"fetch_top_n={fetch_top_n}: selected {len(pending_indices)} "
-                        f"highest-scoring threads to fetch (of {len(items)} discovered)")
-        else:
-            total = len(items)
-            pending_indices = []
-            for idx, item in enumerate(items):
-                if not item.get("preview_fetched"):
-                    pending_indices.append(idx)
-            already_done = total - len(pending_indices)
-        if not pending_indices:
-            return total
+        # Already-fetched URLs (resume from previous runs)
+        existing_fetched = read_jsonl(fetched_file) if fetched_file.exists() else []
+        fetched_urls = {it["url"] for it in existing_fetched}
+        already_done = len(existing_fetched)
 
-        logger.info(f"Fetching {len(pending_indices)} threads with limit=500 "
+        # Legacy support: if fetched.jsonl doesn't exist, check for inline
+        # fetch data in discovered.jsonl (old pipeline format where fetch
+        # mutated discovered items in-place). Seed fetched.jsonl from them
+        # so we don't re-download 19k+ threads.
+        if not fetched_file.exists() or already_done == 0:
+            legacy_fetched = [it for it in discovered
+                              if it.get("preview_fetched") or it.get("body") or it.get("comments")]
+            if legacy_fetched and len(legacy_fetched) > already_done:
+                logger.info(f"Migrating {len(legacy_fetched)} legacy inline-fetched items "
+                            f"to fetched.jsonl for resume support...")
+                for item in legacy_fetched:
+                    if item["url"] not in fetched_urls:
+                        append_jsonl(fetched_file, item)
+                        fetched_urls.add(item["url"])
+                already_done = len(fetched_urls)
+                # Update manifest so UI reflects correct count
+                manifest = read_manifest(job_id, project_id) or {}
+                manifest["total_fetched"] = already_done
+                write_manifest(job_id, manifest, project_id)
+                logger.info(f"Migration complete: {already_done} items in fetched.jsonl")
+
+        # Build pending list — discovered items not yet in fetched.jsonl
+        pending = [it for it in discovered if it["url"] not in fetched_urls]
+
+        # When fetch_top_n is set, select only the top-scoring items
+        if fetch_top_n and fetch_top_n > 0:
+            pending.sort(key=lambda x: x.get("score", 0), reverse=True)
+            pending = pending[:fetch_top_n]
+            logger.info(f"fetch_top_n={fetch_top_n}: selected {len(pending)} "
+                        f"highest-scoring threads to fetch (of {len(discovered)} discovered)")
+
+        total = already_done + len(pending)
+        if not pending:
+            return already_done
+
+        logger.info(f"Fetching {len(pending)} threads with limit=500 "
                      f"({already_done} already fetched, {self.max_workers} workers)...")
 
         # Build request specs for _get_many
         requests_spec = []
-        for idx in pending_indices:
-            item = items[idx]
+        for i, item in enumerate(pending):
             json_url = item["url"].rstrip("/") + ".json"
-            params = {"raw_json": 1, "limit": 500}
-            requests_spec.append({
-                "index": idx,
-                "url": json_url,
-                "params": params,
-            })
+            params = {"raw_json": 1}
+            if not fetch_full:
+                params["limit"] = 500
+            requests_spec.append({"index": i, "url": json_url, "params": params})
 
-        # Thread-safe progress counter + periodic disk flush
+        # Thread-safe buffer for new fetched items
         fetched_count = [already_done]
-        _unsaved = [0]  # items changed since last flush
+        _buffer = []
         count_lock = threading.Lock()
 
-        def _flush_progress(done):
-            """Save items to disk and update manifest."""
-            write_jsonl(discovered_file, items)
+        def _flush_buffer(buf, done):
+            """Append buffered items to fetched.jsonl and update manifest."""
+            for item in buf:
+                append_jsonl(fetched_file, item)
             manifest = read_manifest(job_id, project_id) or {}
-            manifest["total_previewed"] = done
-            manifest["preview_progress"] = f"{done}/{total}"
+            manifest["total_fetched"] = done
+            manifest["fetch_progress"] = f"{done}/{total}"
             write_manifest(job_id, manifest, project_id)
-            _unsaved[0] = 0
 
         def on_result(idx, resp, err):
-            with count_lock:
-                fetched_count[0] += 1
-                _unsaved[0] += 1
-                done = fetched_count[0]
-                unsaved = _unsaved[0]
-
             if err:
-                logger.warning(f"Fetch failed for {items[idx].get('url', '?')}: {err}")
-                # Do NOT mark as fetched — leave for retry on next run
-            else:
-                try:
-                    data = resp.json()
-                    if isinstance(data, list) and len(data) >= 1:
-                        post_data = data[0]["data"]["children"][0]["data"]
-                        items[idx]["body"] = post_data.get("selftext", "")
-                        items[idx]["snippet"] = (post_data.get("title", "") + " " + post_data.get("selftext", ""))[:500]
-                        items[idx]["author"] = post_data.get("author", "")
-                        items[idx]["score"] = post_data.get("score", items[idx].get("score", 0))
-                        items[idx]["source_created_utc"] = post_data.get("created_utc", 0)
-                        # Always update source_created_date from the authoritative API timestamp
-                        if post_data.get("created_utc"):
-                            items[idx]["source_created_date"] = datetime.fromtimestamp(
-                                post_data["created_utc"], tz=timezone.utc
-                            ).isoformat()
-                        items[idx]["source_id"] = post_data.get("id", "")
-
-                        # Always parse the full comment tree
-                        comment_children = data[1]["data"].get("children", []) if len(data) > 1 else []
-                        all_comments = self._parse_comment_tree(comment_children)
-                        items[idx]["comments"] = [c.model_dump(mode="json") for c in all_comments]
-                        items[idx]["num_comments_fetched"] = len(all_comments)
-
-                        # Check if all comments were returned (no 'more' nodes)
-                        has_more = self._has_more_comments(comment_children)
-                        items[idx]["full_fetched"] = not has_more
-                        if not has_more:
-                            items[idx]["comments_complete"] = True
-
-                    items[idx]["preview_fetched"] = True
-                except Exception as parse_err:
-                    logger.warning(f"Parse failed for {items[idx].get('url', '?')}: {parse_err}")
-                    # Do NOT mark as fetched — leave for retry
-
-            # Save to disk every 10 items
-            if unsaved >= 10 or done == total:
+                logger.warning(f"Fetch failed for {pending[idx].get('url', '?')}: {err}")
+                # Skip — URL stays out of fetched.jsonl, will be retried on next resume
                 with count_lock:
-                    _flush_progress(done)
-                logger.info(f"Fetched {done}/{total} threads ({done*100//total}%) — saved to disk")
+                    fetched_count[0] += 1  # count towards progress even if failed
+                return
+
+            try:
+                data = resp.json()
+                enriched = dict(pending[idx])  # copy discovered fields
+
+                if isinstance(data, list) and len(data) >= 1:
+                    post_data = data[0]["data"]["children"][0]["data"]
+                    enriched["body"] = post_data.get("selftext", "")
+                    enriched["snippet"] = (post_data.get("title", "") + " " + post_data.get("selftext", ""))[:500]
+                    enriched["author"] = post_data.get("author", "")
+                    enriched["score"] = post_data.get("score", enriched.get("score", 0))
+                    enriched["source_created_utc"] = post_data.get("created_utc", 0)
+                    if post_data.get("created_utc"):
+                        enriched["source_created_date"] = datetime.fromtimestamp(
+                            post_data["created_utc"], tz=timezone.utc
+                        ).isoformat()
+                    enriched["source_id"] = post_data.get("id", "")
+
+                    comment_children = data[1]["data"].get("children", []) if len(data) > 1 else []
+                    all_comments = self._parse_comment_tree(comment_children)
+
+                    # When fetch_full, expand 'more' stubs so scrape phase can be skipped
+                    if fetch_full:
+                        more_ids = self._collect_more_ids(comment_children)
+                        if more_ids:
+                            link_id = "t3_" + post_data.get("id", "")
+                            expanded = self._expand_more_comments(link_id, more_ids)
+                            if expanded:
+                                all_comments.extend(expanded)
+
+                    enriched["comments"] = [c.model_dump(mode="json") for c in all_comments]
+                    enriched["num_comments_fetched"] = len(all_comments)
+                    enriched["full_fetched"] = True if fetch_full else not self._has_more_comments(comment_children)
+
+                should_flush = False
+                to_write = None
+                with count_lock:
+                    fetched_count[0] += 1
+                    _buffer.append(enriched)
+                    done = fetched_count[0]
+                    if len(_buffer) >= 10 or done == total:
+                        to_write = list(_buffer)
+                        _buffer.clear()
+                        should_flush = True
+
+                if should_flush:
+                    _flush_buffer(to_write, done)
+                    logger.info(f"Fetched {done}/{total} threads ({done*100//total}%) — saved to disk")
+
+            except Exception as parse_err:
+                logger.warning(f"Parse failed for {pending[idx].get('url', '?')}: {parse_err}")
+                with count_lock:
+                    fetched_count[0] += 1
 
         try:
             self._get_many(requests_spec, on_result=on_result, desc="threads")
         except Exception:
-            # On cancel or error, flush whatever we have
-            done = fetched_count[0]
-            if _unsaved[0] > 0:
-                _flush_progress(done)
-                logger.info(f"Interrupted — saved {done}/{total} fetched threads to disk")
+            with count_lock:
+                remaining = list(_buffer)
+                _buffer.clear()
+                done = fetched_count[0]
+            if remaining:
+                _flush_buffer(remaining, done)
+            logger.info(f"Interrupted — saved {done}/{total} fetched threads to disk")
             raise
 
-        # Final write (in case last batch wasn't a multiple of 10)
-        write_jsonl(discovered_file, items)
+        # Final flush
+        with count_lock:
+            remaining = list(_buffer)
+            _buffer.clear()
+            done = fetched_count[0]
+        if remaining:
+            _flush_buffer(remaining, done)
 
-        previewed = sum(1 for it in items if it.get("preview_fetched"))
+        final_count = len(read_jsonl(fetched_file)) if fetched_file.exists() else 0
+        errored = total - final_count
+        if errored > 0:
+            logger.warning(f"Fetch complete with {errored} failed items (will be retried on next resume)")
         manifest = read_manifest(job_id, project_id) or {}
-        manifest["status"] = "previewed"
+        manifest["status"] = "fetched"
         manifest["phase"] = "filter"
-        manifest["total_previewed"] = previewed
+        manifest["total_fetched"] = final_count
         write_manifest(job_id, manifest, project_id)
 
-        logger.info(f"Fetch complete: {previewed} threads enriched.")
-        return previewed
+        logger.info(f"Fetch complete: {final_count} threads enriched.")
+        return final_count
 
     # -------------------------------------------------------
-    # Phase B: LLM Relevance Filter
+    # Phase B: Filter (keyword / LLM / combined)
     # -------------------------------------------------------
-    def filter_relevant(self, job_id: str, project_id: int,
-                        relevance_prompt: str = "", threshold: float = 0.5,
-                        extra_topics: list[str] = None,
-                        **kwargs) -> int:
-        """
-        Filter discovered links using LLM. Reads discovered.jsonl,
-        writes filtered.jsonl with relevant=True/False.
-        """
+
+    @staticmethod
+    def _filter_by_keywords(items: list[dict], keywords: list[str]) -> list[dict]:
+        """Filter items by keyword matching. Returns result dicts."""
+        results = []
+        kw_lower = [kw.lower() for kw in keywords if kw.strip()]
+        for item in items:
+            text = f"{item.get('title', '')} {item.get('body', '')} {item.get('snippet', '')}".lower()
+            # Also include top comments text for keyword matching
+            for c in item.get("comments", [])[:30]:
+                body = c.get("body", "") if isinstance(c, dict) else str(c)
+                text += " " + body.lower()
+            matches = [kw for kw in kw_lower if kw in text]
+            results.append({
+                "keep": len(matches) > 0,
+                "confidence": 1.0 if matches else 0.0,
+                "method": "keyword",
+                "reason": f"Matched: {', '.join(matches)}" if matches else "No keyword matches",
+                "keyword_matches": matches,
+            })
+        return results
+
+    @staticmethod
+    def _filter_by_llm(items: list[dict], relevance_prompt: str,
+                       extra_topics: list[str] | None, threshold: float) -> list[dict]:
+        """Filter items using LLM. Returns result dicts with confidence scores."""
         from ..llm.gpt_config import azure_api_nano
         from ..llm.gpt_tools import get_client, parallel_run_gpt, parse_json_string
-
-        manifest = read_manifest(job_id, project_id)
-        discovered = read_jsonl(staging_path(job_id, project_id) / "discovered.jsonl")
-        filtered_file = staging_path(job_id, project_id) / "filtered.jsonl"
-
-        # Load already-filtered URLs to support resume
-        already_filtered = {r["url"] for r in read_jsonl(filtered_file)}
-        to_filter = [d for d in discovered if d["url"] not in already_filtered]
-
-        if not to_filter:
-            manifest["status"] = "filtered"
-            manifest["phase"] = "scrape"
-            write_manifest(job_id, manifest, project_id)
-            all_filtered = read_jsonl(filtered_file)
-            return sum(1 for r in all_filtered if r.get("relevant"))
 
         client = get_client(azure_api_nano)
         model = azure_api_nano["deployment"]
 
-        # Build system prompt for relevance filtering
-        # Priority: explicit relevance_prompt param > auto-generated from extra_topics
-        # relevance_prompt comes from job config (set in Data Sources or overridden in Pipeline)
         if relevance_prompt:
             system_prompt = relevance_prompt
-            # Append topic context if extra_topics provided alongside custom prompt
             if extra_topics:
                 system_prompt += (
                     f"\nTopics/aspects of interest:\n"
@@ -572,7 +696,6 @@ class RedditScraper(BaseScraper):
                     f"\nTopics/aspects of interest:\n"
                     f"- {', '.join(extra_topics)}\n"
                 )
-
             system_prompt = (
                 "You are a relevance classifier. Given a Reddit post title, snippet, and "
                 "optionally preview body and top comments, determine if the discussion is "
@@ -584,16 +707,13 @@ class RedditScraper(BaseScraper):
                 "Respond with JSON: {\"relevant\": true/false, \"score\": 0.0-1.0, \"reason\": \"...\"}"
             )
 
-        # Build message batches (include all available fetched data)
-        logger.info(f"Filtering {len(to_filter)} threads ({len(already_filtered)} already filtered)...")
         messages_list = []
-        for item in to_filter:
-            user_parts = [f"Title: {item['title']}"]
+        for item in items:
+            user_parts = [f"Title: {item.get('title', '')}"]
             if item.get("body"):
                 user_parts.append(f"Body: {item['body']}")
             elif item.get("snippet"):
                 user_parts.append(f"Snippet: {item['snippet']}")
-            # Use structured comments if available, fall back to legacy top_comments
             comments = item.get("comments", [])
             if comments:
                 cmt_lines = []
@@ -603,21 +723,18 @@ class RedditScraper(BaseScraper):
                         cmt_lines.append(f"- {body}")
                 if cmt_lines:
                     user_parts.append(f"Comments ({len(cmt_lines)}):\n" + "\n".join(cmt_lines))
-            elif item.get("top_comments"):
-                top_cmt_text = "\n".join(f"- {c}" for c in item["top_comments"][:10])
-                user_parts.append(f"Top comments:\n{top_cmt_text}")
             messages_list.append([
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": "\n".join(user_parts)}
             ])
 
-        results = parallel_run_gpt(
+        raw_results = parallel_run_gpt(
             client=client, model_name=model, messages_list=messages_list,
             response_type="json", max_tokens=150, max_workers=8
         )
 
-        relevant_count = 0
-        for item, result in zip(to_filter, results):
+        results = []
+        for item, result in zip(items, raw_results):
             try:
                 parsed = parse_json_string(result) if isinstance(result, str) else result
                 is_relevant = parsed.get("relevant", False) if isinstance(parsed, dict) else False
@@ -628,114 +745,450 @@ class RedditScraper(BaseScraper):
                 score = 0.0
                 reason = "parse_error"
 
-            rel = RelevanceResult(
-                url=item["url"], title=item["title"],
-                snippet=item.get("snippet", ""),
-                relevant=is_relevant and score >= threshold,
-                relevance_score=score, reason=reason
-            )
-            append_jsonl(filtered_file, rel.model_dump(mode="json"))
-            if rel.relevant:
+            results.append({
+                "keep": is_relevant and score >= threshold,
+                "confidence": score,
+                "method": "llm",
+                "reason": reason,
+                "keyword_matches": [],
+            })
+        return results
+
+    def _filter_combined(self, items: list[dict], keywords: list[str],
+                         relevance_prompt: str, extra_topics: list[str] | None,
+                         threshold: float) -> list[dict]:
+        """Combined filter: keyword pre-filter then LLM on matches."""
+        kw_results = self._filter_by_keywords(items, keywords)
+
+        # Items that matched keywords get LLM scoring
+        kw_matched_indices = [i for i, r in enumerate(kw_results) if r["keep"]]
+        kw_matched_items = [items[i] for i in kw_matched_indices]
+
+        if kw_matched_items:
+            llm_results = self._filter_by_llm(kw_matched_items, relevance_prompt,
+                                              extra_topics, threshold)
+        else:
+            llm_results = []
+
+        final = []
+        llm_idx = 0
+        for i, item in enumerate(items):
+            kw = kw_results[i]
+            if i in kw_matched_indices:
+                llm = llm_results[llm_idx]
+                llm_idx += 1
+                final.append({
+                    "keep": llm["keep"],
+                    "confidence": llm["confidence"],
+                    "method": "combined",
+                    "reason": llm["reason"],
+                    "keyword_matches": kw["keyword_matches"],
+                })
+            else:
+                final.append({
+                    "keep": False,
+                    "confidence": 0.0,
+                    "method": "combined",
+                    "reason": "No keyword matches",
+                    "keyword_matches": [],
+                })
+        return final
+
+    def filter_relevant(self, job_id: str, project_id: int,
+                        relevance_prompt: str = "", threshold: float = 0.5,
+                        extra_topics: list[str] = None,
+                        filter_mode: str = "llm",
+                        filter_keywords: list[str] = None,
+                        fresh: bool = False,
+                        **kwargs) -> int:
+        """
+        Filter fetched threads. Reads fetched.jsonl, writes filter_index.jsonl.
+        filter_mode: 'keyword', 'llm', or 'combined'.
+        fresh: if True, archive current index and start from scratch.
+        Each entry has: url, title, keep, confidence, method, reason, keyword_matches.
+        """
+        sdir = staging_path(job_id, project_id)
+        fetched_file = sdir / "fetched.jsonl"
+        index_file = sdir / "filter_index.jsonl"
+        meta_file = sdir / "filter_index.meta.json"
+
+        manifest = read_manifest(job_id, project_id)
+        fetched = read_jsonl(fetched_file)
+
+        # --- Fresh mode: archive current index before starting over ---
+        if fresh and index_file.exists():
+            self._archive_filter_index(sdir)
+
+        # Build filter settings metadata
+        filter_meta = {
+            "mode": filter_mode,
+            "threshold": threshold,
+            "keywords": filter_keywords or [],
+            "prompt": relevance_prompt[:500] if relevance_prompt else "",
+            "topics": extra_topics or [],
+            "started_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+        # Already-filtered URLs (resume support — empty set if fresh)
+        existing_index = read_jsonl(index_file) if index_file.exists() else []
+        already_filtered = {r["url"] for r in existing_index}
+        to_filter = [f for f in fetched if f["url"] not in already_filtered]
+
+        if not to_filter:
+            filter_meta["completed_at"] = datetime.now(timezone.utc).isoformat()
+            filter_meta["total_items"] = len(existing_index)
+            filter_meta["total_kept"] = sum(1 for r in existing_index if r.get("keep"))
+            self._write_filter_meta(meta_file, filter_meta)
+            manifest["status"] = "filtered"
+            manifest["phase"] = "scrape"
+            write_manifest(job_id, manifest, project_id)
+            return filter_meta["total_kept"]
+
+        logger.info(f"Filtering {len(to_filter)} threads (mode={filter_mode}, "
+                     f"{len(already_filtered)} already filtered)...")
+
+        if filter_mode == "keyword":
+            results = self._filter_by_keywords(to_filter, filter_keywords or [])
+        elif filter_mode == "combined":
+            results = self._filter_combined(to_filter, filter_keywords or [],
+                                            relevance_prompt, extra_topics, threshold)
+        else:  # default: llm
+            results = self._filter_by_llm(to_filter, relevance_prompt,
+                                          extra_topics, threshold)
+
+        relevant_count = 0
+        for item, result in zip(to_filter, results):
+            entry = {
+                "url": item["url"],
+                "title": item.get("title", ""),
+                "snippet": item.get("snippet", ""),
+                "keep": result["keep"],
+                "confidence": result["confidence"],
+                "method": result["method"],
+                "reason": result.get("reason", ""),
+                "keyword_matches": result.get("keyword_matches", []),
+            }
+            append_jsonl(index_file, entry)
+            if result["keep"]:
                 relevant_count += 1
+
+        # Recount total kept including previously filtered
+        all_index = read_jsonl(index_file)
+        total_kept = sum(1 for r in all_index if r.get("keep"))
+
+        # Write metadata
+        filter_meta["completed_at"] = datetime.now(timezone.utc).isoformat()
+        filter_meta["total_items"] = len(all_index)
+        filter_meta["total_kept"] = total_kept
+        self._write_filter_meta(meta_file, filter_meta)
 
         manifest["status"] = "filtered"
         manifest["phase"] = "scrape"
-        manifest["total_relevant"] = relevant_count + sum(
-            1 for r in read_jsonl(filtered_file) if r.get("relevant") and r["url"] in already_filtered
-        )
+        manifest["total_relevant"] = total_kept
         write_manifest(job_id, manifest, project_id)
-        return manifest["total_relevant"]
+        logger.info(f"Filter complete: {total_kept} relevant threads "
+                     f"(mode={filter_mode}, threshold={threshold})")
+        return total_kept
+
+    @staticmethod
+    def _write_filter_meta(meta_file, meta: dict):
+        """Write filter run metadata to JSON file."""
+        meta_file.parent.mkdir(parents=True, exist_ok=True)
+        meta_file.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    @staticmethod
+    def _archive_filter_index(sdir):
+        """Archive the current filter_index.jsonl + meta into filter_archive/."""
+        import shutil
+        index_file = sdir / "filter_index.jsonl"
+        meta_file = sdir / "filter_index.meta.json"
+        if not index_file.exists():
+            return None
+
+        archive_dir = sdir / "filter_archive"
+        archive_dir.mkdir(parents=True, exist_ok=True)
+
+        run_id = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        # Avoid collision
+        dest = archive_dir / f"{run_id}.jsonl"
+        suffix = 1
+        while dest.exists():
+            dest = archive_dir / f"{run_id}_{suffix}.jsonl"
+            suffix += 1
+        run_id = dest.stem  # update if suffix was added
+
+        shutil.copy2(index_file, dest)
+        if meta_file.exists():
+            shutil.copy2(meta_file, archive_dir / f"{run_id}.meta.json")
+
+        # Remove active index so fresh run starts clean
+        index_file.unlink()
+        if meta_file.exists():
+            meta_file.unlink()
+
+        logger.info(f"Archived filter index as {run_id}")
+        return run_id
 
     # -------------------------------------------------------
-    # Phase C: Full Scrape (concurrent)
+    # Phase C: Scrape (incremental comments for incomplete threads)
     # -------------------------------------------------------
     def scrape_full(self, job_id: str, project_id: int = None, **kwargs) -> int:
-        """Scrape full thread content for relevant items and register in DB.
-        Progress is saved incrementally (every 10 items) for resume support.
-        Items already full_fetched during the fetch phase are written directly
-        to DB without re-downloading."""
-        from ..db.models import get_session, RawPost, ScrapeJob
+        """Re-fetch threads that were not fully obtained during fetch phase.
+        Only downloads incremental comments for threads with full_fetched=False.
+        Writes results to scraped.jsonl. Does NOT write to DB (that's combine's job)."""
+
+        sdir = staging_path(job_id, project_id)
+        index_file = sdir / "filter_index.jsonl"
+        fetched_file = sdir / "fetched.jsonl"
+        scraped_file = sdir / "scraped.jsonl"
 
         manifest = read_manifest(job_id, project_id)
-        filtered = read_jsonl(staging_path(job_id, project_id) / "filtered.jsonl")
-        relevant = [r for r in filtered if r.get("relevant")]
+        index = read_jsonl(index_file) if index_file.exists() else []
+        fetched = read_jsonl(fetched_file) if fetched_file.exists() else []
 
-        scraped_file = staging_path(job_id, project_id) / "scraped_urls.jsonl"
-        already_scraped = {r["url"] for r in read_jsonl(scraped_file)}
+        # Build URL -> fetched item map
+        fetched_map = {it["url"]: it for it in fetched}
 
-        # Separate pending from already done
-        pending = [r for r in relevant if r["url"] not in already_scraped]
-        already_count = len(relevant) - len(pending)
-        total = len(relevant)
+        # Items that passed filter (keep=True or user_override=True)
+        kept_urls = set()
+        for entry in index:
+            if entry.get("user_override") is True or entry.get("keep"):
+                kept_urls.add(entry["url"])
 
-        if not pending:
-            manifest["status"] = "done"
-            manifest["total_scraped"] = total
+        # Already-scraped URLs
+        existing_scraped = read_jsonl(scraped_file) if scraped_file.exists() else []
+        scraped_urls = {it["url"] for it in existing_scraped}
+
+        # Find threads that need incremental comment fetch (kept + not full_fetched + not already scraped)
+        needs_scrape = []
+        for url in kept_urls:
+            if url in scraped_urls:
+                continue
+            ft = fetched_map.get(url)
+            if ft and not ft.get("full_fetched"):
+                needs_scrape.append(ft)
+
+        already_count = len(existing_scraped)
+        total_kept = len(kept_urls)
+
+        if not needs_scrape:
+            manifest["status"] = "scraped"
+            manifest["phase"] = "combine"
+            manifest["total_scraped"] = total_kept
             write_manifest(job_id, manifest, project_id)
-            return total
+            logger.info(f"No threads need incremental scrape ({total_kept} kept, "
+                        f"{total_kept - len([u for u in kept_urls if not fetched_map.get(u, {}).get('full_fetched')])} already full)")
+            return total_kept
 
-        # Build lookup of full_fetched items from discovered.jsonl
-        discovered = read_jsonl(staging_path(job_id, project_id) / "discovered.jsonl")
-        full_fetched_map = {it["url"]: it for it in discovered if it.get("full_fetched")}
+        logger.info(f"Scraping incremental comments for {len(needs_scrape)} threads "
+                     f"({already_count} already scraped, {self.max_workers} workers)...")
 
-        # Split pending into pre-fetched (no download needed) and needs-fetch
-        prefetched = [r for r in pending if r["url"] in full_fetched_map]
-        needs_fetch = [r for r in pending if r["url"] not in full_fetched_map]
+        # Build requests (limit=500 to maximize initial comments)
+        requests_spec = []
+        for i, item in enumerate(needs_scrape):
+            json_url = item["url"].rstrip("/") + ".json"
+            requests_spec.append({"index": i, "url": json_url, "params": {"raw_json": 1, "limit": 500}})
 
-        if prefetched:
-            logger.info(f"{len(prefetched)} threads already fully fetched — writing to DB directly")
+        # Thread-safe collection
+        scrape_count = [already_count]
+        _buffer = []
+        count_lock = threading.Lock()
 
-        logger.info(f"Scraping {len(needs_fetch)} threads with {self.max_workers} workers "
-                     f"({already_count} already scraped, {len(prefetched)} pre-fetched, {total} total)...")
+        def _flush_buffer(buf, done):
+            for item in buf:
+                append_jsonl(scraped_file, item)
+            manifest_upd = read_manifest(job_id, project_id) or {}
+            manifest_upd["total_scraped"] = done + (total_kept - len(needs_scrape))
+            write_manifest(job_id, manifest_upd, project_id)
 
-        # --- Write pre-fetched items to DB first (no network needed) ---
+        def on_result(idx, resp, err):
+            if err:
+                logger.error(f"Failed to scrape {needs_scrape[idx]['url']}: {err}")
+                with count_lock:
+                    scrape_count[0] += 1
+                return
+            try:
+                data = resp.json()
+                if not isinstance(data, list) or len(data) < 1:
+                    with count_lock:
+                        scrape_count[0] += 1
+                    return
+                post_data = data[0]["data"]["children"][0]["data"]
+                comment_children = data[1]["data"].get("children", []) if len(data) > 1 else []
+                all_comments = self._parse_comment_tree(comment_children)
+
+                # Expand 'more' comment stubs via /api/morechildren
+                more_ids = self._collect_more_ids(comment_children)
+                if more_ids:
+                    link_id = "t3_" + post_data.get("id", "")
+                    expanded = self._expand_more_comments(link_id, more_ids)
+                    if expanded:
+                        logger.debug(f"Expanded {len(expanded)} additional comments "
+                                     f"for {needs_scrape[idx]['url']}")
+                        all_comments.extend(expanded)
+
+                scraped_item = {
+                    "url": needs_scrape[idx]["url"],
+                    "source_id": post_data.get("id", needs_scrape[idx].get("source_id", "")),
+                    "body": post_data.get("selftext", ""),
+                    "comments": [c.model_dump(mode="json") for c in all_comments],
+                    "num_comments_fetched": len(all_comments),
+                    "full_fetched": True,  # we've expanded all reachable stubs
+                }
+
+                should_flush = False
+                to_write = None
+                with count_lock:
+                    _buffer.append(scraped_item)
+                    scrape_count[0] += 1
+                    if len(_buffer) >= 10 or scrape_count[0] == already_count + len(needs_scrape):
+                        to_write = list(_buffer)
+                        _buffer.clear()
+                        should_flush = True
+
+                if should_flush:
+                    _flush_buffer(to_write, scrape_count[0])
+                    logger.info(f"Scrape progress: {scrape_count[0]}/{already_count + len(needs_scrape)}")
+
+            except Exception as e:
+                logger.error(f"Parse failed for {needs_scrape[idx]['url']}: {e}")
+                with count_lock:
+                    scrape_count[0] += 1
+
+        try:
+            self._get_many(requests_spec, on_result=on_result, desc="threads")
+        except Exception:
+            with count_lock:
+                remaining = list(_buffer)
+                _buffer.clear()
+            if remaining:
+                _flush_buffer(remaining, scrape_count[0])
+            logger.info(f"Scrape interrupted — saved progress")
+            raise
+
+        # Final flush
+        with count_lock:
+            remaining = list(_buffer)
+            _buffer.clear()
+        if remaining:
+            _flush_buffer(remaining, scrape_count[0])
+
+        manifest["status"] = "scraped"
+        manifest["phase"] = "combine"
+        manifest["total_scraped"] = total_kept
+        write_manifest(job_id, manifest, project_id)
+        logger.info(f"Scrape complete: {len(needs_scrape)} threads re-fetched for full comments.")
+        return total_kept
+
+    # -------------------------------------------------------
+    # Phase D: Combine (merge all data → raw files + DB)
+    # -------------------------------------------------------
+    def combine(self, job_id: str, project_id: int = None,
+                confidence_threshold: float = 0.5, **kwargs) -> int:
+        """Final combine step: merge filtered+fetched+scraped data into
+        raw output files and the RawPost database table.
+
+        confidence_threshold: items with confidence < threshold (and no
+        user_override=True) are excluded from the final output.
+        """
+        from ..db.models import get_session, RawPost
+
+        sdir = staging_path(job_id, project_id)
+        index_file = sdir / "filter_index.jsonl"
+        fetched_file = sdir / "fetched.jsonl"
+        scraped_file = sdir / "scraped.jsonl"
+
+        manifest = read_manifest(job_id, project_id)
+        index = read_jsonl(index_file) if index_file.exists() else []
+        fetched = read_jsonl(fetched_file) if fetched_file.exists() else []
+        scraped = read_jsonl(scraped_file) if scraped_file.exists() else []
+
+        fetched_map = {it["url"]: it for it in fetched}
+        scraped_map = {it["url"]: it for it in scraped}
+
+        # Apply threshold + user overrides to determine final kept items
+        kept_urls = set()
+        for entry in index:
+            override = entry.get("user_override")
+            if override is True:
+                kept_urls.add(entry["url"])
+            elif override is False:
+                continue
+            elif entry.get("keep") and entry.get("confidence", 0) >= confidence_threshold:
+                kept_urls.add(entry["url"])
+
+        logger.info(f"Combining {len(kept_urls)} items into DB + raw files "
+                     f"(threshold={confidence_threshold})...")
+
         session = get_session()
-        count = already_count
+        count = 0
         batch = 0
 
-        for item in prefetched:
-            disc = full_fetched_map[item["url"]]
+        for url in kept_urls:
+            ft = fetched_map.get(url)
+            if not ft:
+                continue
+
+            # Merge comments from fetched + scraped (union by comment_id, no duplicates)
+            sc = scraped_map.get(url)
+            comments_by_id = {}
+            for c in ft.get("comments", []):
+                cid = c.get("comment_id", "")
+                if cid:
+                    comments_by_id[cid] = c
+            if sc:
+                for c in sc.get("comments", []):
+                    cid = c.get("comment_id", "")
+                    if cid:
+                        comments_by_id[cid] = c  # scraped version preferred
+            comments_data = list(comments_by_id.values())
+            is_full = (sc and sc.get("full_fetched")) or ft.get("full_fetched")
+
+            sub = ft.get("subreddit", "unknown")
+            source_id = ft.get("source_id", "")
+            dest = raw_path("reddit", "thread", source_id or sub, project_id=project_id)
+
+            # Build ScrapedPost
+            comments = []
+            for c in comments_data:
+                comments.append(ScrapedComment(**c))
+
+            created = None
+            if ft.get("source_created_utc"):
+                try:
+                    created = datetime.fromtimestamp(ft["source_created_utc"], tz=timezone.utc)
+                except (ValueError, TypeError, OSError):
+                    pass
+            elif ft.get("source_created_date"):
+                try:
+                    created = datetime.fromisoformat(str(ft["source_created_date"]))
+                except (ValueError, TypeError):
+                    pass
+
+            post = ScrapedPost(
+                source_type="reddit", source_url=url, source_id=source_id,
+                scrape_status="full" if is_full else "partial",
+                title=ft.get("title", ""),
+                body=(sc.get("body") if sc and sc.get("body") else ft.get("body", "")),
+                snippet=ft.get("snippet", ""),
+                author=ft.get("author", ""),
+                score=ft.get("score", 0),
+                num_comments=ft.get("num_comments", 0),
+                subreddit=sub, source_created_date=created,
+                comments=comments,
+            )
+            append_jsonl(dest / "posts.jsonl", post.model_dump(mode="json"))
+
             try:
-                url = item["url"]
-                sub = disc.get("subreddit", "unknown")
-                source_id = disc.get("source_id", "")
-                dest = raw_path("reddit", "thread", source_id or sub, project_id=project_id)
-
-                # Reconstruct ScrapedPost from the stored discovered data
-                comments = []
-                for c in disc.get("comments", []):
-                    comments.append(ScrapedComment(**c))
-                created = None
-                if disc.get("source_created_utc"):
-                    created = datetime.fromtimestamp(disc["source_created_utc"], tz=timezone.utc)
-                elif disc.get("source_created_date"):
-                    try:
-                        created = datetime.fromisoformat(str(disc["source_created_date"]))
-                    except (ValueError, TypeError):
-                        pass
-
-                post = ScrapedPost(
-                    source_type="reddit", source_url=url, source_id=source_id,
-                    scrape_status="full",
-                    title=disc.get("title", ""), body=disc.get("body", ""),
-                    snippet=disc.get("snippet", ""),
-                    author=disc.get("author", ""),
-                    score=disc.get("score", 0),
-                    num_comments=disc.get("num_comments", 0),
-                    subreddit=sub, source_created_date=created,
-                    comments=comments,
-                )
-                append_jsonl(dest / "posts.jsonl", post.model_dump(mode="json"))
-
                 existing = session.query(RawPost).filter_by(source_url=url).first()
                 if existing:
-                    existing.scrape_status = "full"
+                    existing.scrape_status = post.scrape_status
                     existing.file_path = str(dest / "posts.jsonl")
                     existing.snippet = post.snippet
                 else:
                     db_post = RawPost(
                         scrape_job_id=job_id, source_type="reddit",
-                        source_url=url, scrape_status="full",
+                        source_url=url, scrape_status=post.scrape_status,
                         file_path=str(dest / "posts.jsonl"),
                         title=post.title, snippet=post.snippet,
                         author=post.author, source_created_date=created,
@@ -744,121 +1197,23 @@ class RedditScraper(BaseScraper):
                     )
                     session.add(db_post)
 
-                append_jsonl(scraped_file, {"url": url, "source_id": source_id})
                 count += 1
                 batch += 1
                 if batch >= 10:
                     session.commit()
-                    manifest["total_scraped"] = count
-                    write_manifest(job_id, manifest, project_id)
                     batch = 0
             except Exception as e:
-                logger.error(f"DB write failed for pre-fetched {item['url']}: {e}")
+                logger.error(f"DB write failed for {url}: {e}")
 
         if batch > 0:
             session.commit()
-            manifest["total_scraped"] = count
-            write_manifest(job_id, manifest, project_id)
-            batch = 0
-        if prefetched:
-            logger.info(f"Wrote {len(prefetched)} pre-fetched threads to DB (total: {count}/{total})")
-
-        # --- Network-fetch remaining threads ---
-        if not needs_fetch:
-            session.close()
-            manifest["status"] = "done"
-            manifest["total_scraped"] = count
-            write_manifest(job_id, manifest, project_id)
-            return count
-
-        # Build request specs
-        requests_spec = []
-        for i, item in enumerate(needs_fetch):
-            json_url = item["url"].rstrip("/") + ".json"
-            requests_spec.append({
-                "index": i,
-                "url": json_url,
-                "params": {"raw_json": 1},
-            })
-
-        # Collect scraped posts thread-safely
-        scraped_posts = [None] * len(needs_fetch)
-        scrape_count = [count]
-        count_lock = threading.Lock()
-
-        def on_result(idx, resp, err):
-            if err:
-                logger.error(f"Failed to scrape {needs_fetch[idx]['url']}: {err}")
-                return
-            try:
-                data = resp.json()
-                post = self._parse_thread_json(needs_fetch[idx]["url"], data)
-                if post:
-                    scraped_posts[idx] = post
-                    with count_lock:
-                        scrape_count[0] += 1
-                        done = scrape_count[0]
-                    if done % 10 == 0 or done == total:
-                        logger.info(f"Scrape progress: {done}/{total} ({done*100//total}%)")
-            except Exception as parse_err:
-                logger.error(f"Parse failed for {needs_fetch[idx]['url']}: {parse_err}")
-
-        try:
-            self._get_many(requests_spec, on_result=on_result, desc="threads")
-        except Exception:
-            logger.info(f"Scrape interrupted — saving {scrape_count[0]}/{total} to DB...")
-
-        # DB writes (sequential) — commit every 10 for resume safety
-        batch = 0
-        for i, post in enumerate(scraped_posts):
-            if post is None:
-                continue
-            try:
-                sub = post.subreddit or "unknown"
-                dest = raw_path("reddit", "thread", post.source_id or sub, project_id=project_id)
-                append_jsonl(dest / "posts.jsonl", post.model_dump(mode="json"))
-
-                existing = session.query(RawPost).filter_by(source_url=post.source_url).first()
-                if existing:
-                    existing.scrape_status = "full"
-                    existing.file_path = str(dest / "posts.jsonl")
-                    existing.snippet = post.snippet
-                else:
-                    db_post = RawPost(
-                        scrape_job_id=job_id,
-                        source_type="reddit",
-                        source_url=post.source_url,
-                        scrape_status="full",
-                        file_path=str(dest / "posts.jsonl"),
-                        title=post.title,
-                        snippet=post.snippet,
-                        author=post.author,
-                        source_created_date=post.source_created_date,
-                        score=post.score,
-                        num_comments=post.num_comments,
-                        subreddit=post.subreddit,
-                    )
-                    session.add(db_post)
-
-                append_jsonl(scraped_file, {"url": needs_fetch[i]["url"], "source_id": post.source_id})
-                count += 1
-                batch += 1
-
-                # Commit every 10 items for resume safety
-                if batch >= 10:
-                    session.commit()
-                    manifest["total_scraped"] = count
-                    write_manifest(job_id, manifest, project_id)
-                    batch = 0
-            except Exception as e:
-                logger.error(f"DB write failed for {needs_fetch[i]['url']}: {e}")
-
-        session.commit()
         session.close()
 
         manifest["status"] = "done"
-        manifest["total_scraped"] = count
+        manifest["phase"] = "done"
+        manifest["total_combined"] = count
         write_manifest(job_id, manifest, project_id)
+        logger.info(f"Combine complete: {count} posts written to DB + raw files.")
         return count
 
     def _scrape_thread(self, url: str) -> ScrapedPost | None:

@@ -46,7 +46,7 @@ def _get_llm_config(model: str):
 
 def _tag_block(tag: str, content: str) -> str:
     content = (content or "").strip()
-    return f"<{tag}>\\n{content}\\n</{tag}>"
+    return f"<{tag}>\n{content}\n</{tag}>"
 
 def _prompt_identification(spec: AnalysisSpec, ctx: dict) -> str:
     entities = spec.config.get("entities") or _all_entities(ctx)
@@ -67,10 +67,7 @@ def _prompt_identification(spec: AnalysisSpec, ctx: dict) -> str:
         f'{", ".join(entities)}.\n'
         f'{topic_instruction}'
         f'Return an array of items under key "{spec.id}".\n'
-        f'Each item is an object with these fields:\n'
-        f'  - **source_type**: one of "thread", "poster", "comment"\n'
-        f'  - **comment_id**: the comment_id string (only for source_type "comment", empty otherwise)\n'
-        f'  - **author**: the author name\n'
+        f'Each item has these **additional** fields (beyond the shared source fields):\n'
         f'  - **entities**: list of {{name, type (target/competitor/other), mentions, confidence}}\n'
         f'  - **topics**: list of topic strings discussed at this level\n'
         f'  - **entity_topics**: map of entity name to list of topics they are associated with '
@@ -107,10 +104,7 @@ def _prompt_sentiment(spec: AnalysisSpec, ctx: dict) -> str:
     return (
         f'## {spec.id}: Sentiment Analysis\n'
         f'Return an array of sentiment items under key "{spec.id}".\n'
-        f'Each item is an object with these fields:\n'
-        f'  - **source_type**: one of "thread", "poster", "comment"\n'
-        f'  - **comment_id**: the comment_id string (only for source_type "comment", empty otherwise)\n'
-        f'  - **author**: the author name\n'
+        f'Each item has these **additional** fields (beyond the shared source fields):\n'
         f'  - **label**: positive / negative / neutral / mixed\n'
         f'  - **score**: -1.0 to 1.0\n'
         f'  - **emotions**: list of emotion words\n'
@@ -148,10 +142,7 @@ def _prompt_entity_sentiment(spec: AnalysisSpec, ctx: dict) -> str:
         f'For each entity mentioned ({", ".join(entities)}), determine the sentiment '
         f'expressed toward that entity.\n'
         f'Return an array of items under key "{spec.id}".\n'
-        f'Each item is an object with these fields:\n'
-        f'  - **source_type**: one of "thread", "poster", "comment"\n'
-        f'  - **comment_id**: the comment_id string (only for source_type "comment", empty otherwise)\n'
-        f'  - **author**: the author name\n'
+        f'Each item has these **additional** fields (beyond the shared source fields):\n'
         f'  - **entity**: the entity name\n'
         f'  - **sentiment**: positive / negative / neutral / mixed\n'
         f'  - **score**: -1.0 to 1.0\n'
@@ -183,10 +174,7 @@ def _prompt_pairwise(spec: AnalysisSpec, ctx: dict) -> str:
         f'Identify any direct comparisons between these pairs:\n{pair_block}\n'
         f'Dimensions to look for:\n{dim_block}\n'
         f'If <DIMENSIONS> is (auto), infer dimensions from the discussion.\n'
-        f'Return a list under "comparisons" where each item has:\n'
-        f'  - **source_type**: one of "thread", "poster", "comment"\n'
-        f'  - **comment_id**: comment_id only when source_type is "comment" (empty otherwise)\n'
-        f'  - **author**: author name\n'
+        f'Return a list under "comparisons" where each item has the shared source fields plus:\n'
         f'  - **entity_a**, **entity_b**, **dimension**\n'
         f'  - **winner**: entity name or "tie"\n'
         f'  - **evidence**\n'
@@ -235,21 +223,34 @@ def _prompt_dimension(spec: AnalysisSpec, ctx: dict) -> str:
     dim_edit_block = _tag_block("DIMENSIONS", "\n".join(edit_lines) if edit_lines else "(none specified)")
     return (
         f'## {spec.id}: Dimension Analysis\n'
-        f'Score the thread on each strategic dimension below (0 to 5 scale).\n'
-        f'Entities of interest: {", ".join(entities)}.\n'
+        f'Score the thread on each strategic dimension below.\n'
+        f'Entities of interest: {", ".join(entities)}.\n\n'
         f'Dimensions (editable):\n{dim_edit_block}\n'
-        f'Expanded dimension details:\n{dim_prompt_block}\n'
-        f'For each dimension return:\n'
-        f'  - **name**, **question**, **score** (0-5), **evidence**\n'
+        f'Expanded dimension details:\n{dim_prompt_block}\n\n'
+        f'For each dimension that is relevant, return one entry per source item '
+        f'(the thread itself, the poster, and/or individual comments).\n'
+        f'The same post may touch multiple dimensions, and different entities '
+        f'may appear in different dimensions.\n\n'
+        f'Each entry has the shared source fields plus:\n'
+        f'  - **name**: dimension name\n'
+        f'  - **question**: the dimension question\n'
+        f'  - **evidence**: brief supporting text (1-2 sentences)\n'
+        f'  - **entity_scores**: map of entity name → score. '
+        f'Score scale: -1 (strong negative), -0.5 (negative), 0 (neutral), 0.5 (positive), 1 (strong positive). '
+        f'Only include entities actually discussed/relevant in that item. Examples:\n'
+        f'    {{"entity_scores": {{"Wells Fargo": -1, "Chase": 0.5}}}}\n'
+        f'    {{"entity_scores": {{"Huntington": 0.5}}}}\n'
+        f'    {{"entity_scores": {{}}}}\n'
         f'Dimension tag catalog (editable):\n{dim_tags_block}\n'
         f'{tag_instruction}'
-        f'  - **entity_scores**: map of entity name to score (0-5). '
-        f'ONLY include entities that are actually discussed or relevant to this dimension '
-        f'in this thread. If an entity is not mentioned or not relevant, '
-        f'set its value to null or omit it entirely. Do NOT assign default scores '
-        f'to entities that are not discussed.\n'
-        f'If the thread has no content relevant to ANY of these dimensions, set "{spec.id}" to null.\n'
-        f'Output key: "{spec.id}" with sub-key: dimensions (list).'
+        f'\nCRITICAL RULES:\n'
+        f'- Each entry is ONE source item (thread/poster/comment) on ONE dimension.\n'
+        f'- Include separate entries for distinct items discussing the same dimension.\n'
+        f'- Only include entries where the content is genuinely relevant to that dimension.\n'
+        f'- If a specific comment has no relevant signal for any dimension, omit it entirely.\n'
+        f'- If the thread has no content relevant to ANY configured dimension, '
+        f'set "{spec.id}" to null.\n'
+        f'\nOutput key: "{spec.id}" with sub-key: dimensions (list).'
     )
 
 
@@ -268,9 +269,7 @@ def _prompt_topic_tagging(spec: AnalysisSpec, ctx: dict) -> str:
         f'Entities of interest: {", ".join(entities)}.\n'
         f'Return TWO arrays under key "{spec.id}":\n\n'
         f'### 1. "items" — topic tags at thread and poster level\n'
-        f'Each item is an object with these fields:\n'
-        f'  - **source_type**: one of "thread", "poster"\n'
-        f'  - **author**: the author name\n'
+        f'Each item has the shared source fields (source_type is "thread" or "poster" only here) plus:\n'
         f'  - **entity**: the entity associated with this topic (leave empty if general)\n'
         f'  - **tag**: the topic tag\n'
         f'  - **confidence**: 0.0 to 1.0\n'
@@ -382,21 +381,66 @@ def _build_system_prompt(
     if guidance:
         guidance_block = f"\n\nADDITIONAL GUIDANCE FROM THE USER:\n{guidance}\n"
 
+    # Build a concrete example of the expected output shape
+    example_keys = []
+    for s in specs:
+        if s.type == AnalysisType.PAIRWISE_COMPARISON:
+            example_keys.append(f'  "{s.id}": {{"comparisons": [...]}}')
+        elif s.type == AnalysisType.DIMENSION:
+            example_keys.append(f'  "{s.id}": {{"dimensions": [...]}}')
+        elif s.type == AnalysisType.TOPIC_TAGGING:
+            example_keys.append(f'  "{s.id}": {{"items": [...], "flagged_comments": [...]}}')
+        else:
+            example_keys.append(f'  "{s.id}": {{"items": [...]}}')
+    output_example = "{\n" + ",\n".join(example_keys) + "\n}"
+
     return (
-        "You are an expert analyst. For the Reddit thread provided, perform ALL "
-        "of the following analyses and return a single JSON object.\n\n"
-        "CRITICAL: The output MUST be a valid JSON object with these top-level keys: "
-        f"{', '.join(spec_ids)}. Each key contains the results for that analysis.\n\n"
-        "IMPORTANT: If a thread is NOT RELEVANT to a particular analysis (e.g. no entities "
-        "are mentioned for identification, no comparisons exist for pairwise), set that "
-        "key to null instead of fabricating results.\n\n"
-        "COMMENT-LEVEL RESULTS: Where an analysis asks for comment-level output, "
-        "ONLY include comments that are actually relevant to that analysis. "
-        "Do NOT include entries for irrelevant or trivial comments. "
-        "Reference comments by their comment_id as shown in the input.\n\n"
+        "You are a rigorous expert analyst specializing in social media discourse analysis. "
+        "You will receive a Reddit thread (original post + comments) and must perform "
+        f"{len(specs)} distinct analyses, returning ALL results in a single JSON object.\n\n"
+
+        "# OUTPUT FORMAT\n"
+        f"Return a valid JSON object with exactly these top-level keys: {', '.join(spec_ids)}.\n"
+        f"Expected structure:\n```\n{output_example}\n```\n"
+        "Each key maps to the results for that analysis. "
+        "Set a key to **null** if the thread is genuinely not relevant to that analysis "
+        "(e.g. no entities mentioned, no comparisons made). "
+        "Do NOT fabricate results to fill in keys — null is the correct answer when content is irrelevant.\n\n"
+
+        "# SHARED CONVENTIONS FOR ALL ANALYSES\n"
+        "Most analyses return arrays of items. Each item MUST include these shared fields:\n"
+        "  - **source_type**: one of \"thread\", \"poster\", \"comment\"\n"
+        "  - **comment_id**: the comment_id string from the input (ONLY for source_type \"comment\"; empty string otherwise)\n"
+        "  - **author**: the author name (empty string for \"thread\" items)\n\n"
+        "Source-type rules:\n"
+        "  - **\"thread\"** = an aggregate view across the entire discussion\n"
+        "  - **\"poster\"** = the original post author (OP). Combine the OP's main post AND any "
+        "OP follow-up comments into a single \"poster\" item (identify OP by matching the POST AUTHOR)\n"
+        "  - **\"comment\"** = a single comment. Always include the comment_id from the input. "
+        "Only include comments that are **actually relevant** to that analysis — skip trivial, "
+        "irrelevant, or short agreement comments unless they carry notable signal.\n\n"
+
+        "# QUALITY STANDARDS\n"
+        "- Be thorough: extract all genuinely present signals. Do not skip relevant content.\n"
+        "- Be precise: use exact entity names as given, exact comment_ids from input.\n"
+        "- Be evidence-based: ground every score and label in the actual text.\n"
+        "- Balanced depth: give each analysis appropriate attention even in a combined call. "
+        "Do not rush later analyses.\n"
+        "- **Subreddit context**: The SUBREDDIT field tells you which community the thread "
+        "was posted in. Use this as strong contextual signal — e.g. a post in r/WellsFargo "
+        "discussing credit card fees is about Wells Fargo even if the bank name is never "
+        "mentioned. Similarly, brand-specific subreddits imply the entity for entity "
+        "identification, sentiment, and dimension scoring. However, do not force a connection "
+        "if the post is clearly off-topic or spam.\n"
+        "- **Score/upvotes**: The SCORE field on the post and [score:N] on each comment "
+        "indicate community engagement (upvotes minus downvotes). Higher scores suggest "
+        "the community resonates with the content. Use this as context when assessing "
+        "overall thread-level sentiment and when deciding which comments have notable signal.\n\n"
+
+        f"# ANALYSES ({len(specs)} total)\n\n"
         + "\n\n".join(analysis_blocks)
         + guidance_block
-        + "\n\nRespond with ONLY the JSON object. No markdown, no explanation."
+        + "\n\nRespond with ONLY the JSON object. No markdown fences, no explanation, no preamble."
     )
 
 
@@ -480,74 +524,67 @@ class BuiltinLLMPipeline(PipelineBase):
         max_workers: int = 8,
         output_dir: Path | None = None,
     ) -> dict[str, dict[int, dict]]:
-        """Run prefilters on all threads. Returns {filter_id: {thread_idx: {passed, reason, score}}}."""
-        from ...llm.gpt_tools import get_client, parallel_run_gpt, parse_json_string
+        """Run prefilters on all threads using existing tag results.
+        Returns {filter_id: {thread_idx: {passed, reason, score}}}."""
+        from ...db.models import get_session, ThreadTag
 
         if not prefilters:
             return {}
 
         results: dict[str, dict[int, dict]] = {}
+        session = get_session()
 
-        for pf in prefilters:
-            config = _get_llm_config(pf.model)
-            client = get_client(config)
+        try:
+            for pf in prefilters:
+                if not pf.tag_ids:
+                    # No tags configured — all threads pass
+                    logger.info(f"Prefilter '{pf.id}': no tags configured, all threads pass")
+                    results[pf.id] = {i: {"passed": True, "reason": "no tags configured", "score": 1.0}
+                                       for i in range(len(threads))}
+                    continue
 
-            system_prompt = (
-                f"{pf.prompt}\n\n"
-                "Respond with JSON: {\"pass\": true/false, \"score\": 0.0-1.0, \"reason\": \"brief explanation\"}\n"
-                "Return pass=true if the thread matches this filter, false otherwise."
-            )
+                # Build lookup: for each tag_id, get set of thread identifiers that pass the threshold
+                # Threads can be identified by raw_post_id (DB mode) or source_url (preview mode)
+                tag_matched: dict[int, set] = {}  # tag_id -> set of thread_id strings
+                for tid in pf.tag_ids:
+                    rows = session.query(ThreadTag).filter(
+                        ThreadTag.tag_definition_id == tid,
+                        ThreadTag.score >= pf.threshold,
+                    ).all()
+                    matched_ids = set()
+                    for row in rows:
+                        if row.raw_post_id:
+                            matched_ids.add(str(row.raw_post_id))
+                        if row.source_url:
+                            matched_ids.add(row.source_url)
+                    tag_matched[tid] = matched_ids
 
-            messages_list = []
-            for thread in threads:
-                thread_text = _build_thread_text(thread)
-                messages_list.append([
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": thread_text},
-                ])
+                pf_results: dict[int, dict] = {}
+                for i, thread in enumerate(threads):
+                    # Check if thread matches based on match_mode
+                    checks = []
+                    for tid in pf.tag_ids:
+                        hit = (thread.thread_id in tag_matched[tid] or
+                               thread.source_url in tag_matched[tid])
+                        checks.append(hit)
 
-            logger.info(f"Prefilter '{pf.id}' ({pf.model}): {len(threads)} threads")
+                    if pf.match_mode == "all":
+                        passed = all(checks)
+                    else:  # "any"
+                        passed = any(checks)
 
-            llm_results = parallel_run_gpt(
-                client, config["deployment"], messages_list,
-                response_type="json", max_workers=max_workers, max_tokens=150,
-            )
+                    pf_results[i] = {
+                        "passed": passed,
+                        "reason": f"tags({'all' if pf.match_mode == 'all' else 'any'}): {sum(checks)}/{len(checks)} matched",
+                        "score": 1.0 if passed else 0.0,
+                    }
 
-            # Persist raw prefilter responses
-            if output_dir:
-                pf_file = output_dir / f"prefilter_{pf.id}.jsonl"
-                try:
-                    with open(pf_file, "w", encoding="utf-8") as f:
-                        for idx, raw in enumerate(llm_results):
-                            f.write(json.dumps({
-                                "thread_id": threads[idx].thread_id,
-                                "filter_id": pf.id,
-                                "raw_response": raw,
-                                "ts": datetime.now(timezone.utc).isoformat(),
-                            }, ensure_ascii=False) + "\n")
-                except Exception as e:
-                    logger.error(f"Failed to persist prefilter results: {e}")
-
-            pf_results: dict[int, dict] = {}
-            for i, raw in enumerate(llm_results):
-                try:
-                    parsed = parse_json_string(raw, client, config["deployment"]) if isinstance(raw, str) else raw
-                    if isinstance(parsed, dict):
-                        passed = bool(parsed.get("pass", False))
-                        score = float(parsed.get("score", 0.0))
-                        reason = parsed.get("reason", "")
-                        # Apply threshold
-                        if score < pf.threshold:
-                            passed = False
-                        pf_results[i] = {"passed": passed, "reason": reason, "score": score}
-                    else:
-                        pf_results[i] = {"passed": False, "reason": "unexpected response type", "score": 0.0}
-                except Exception as e:
-                    pf_results[i] = {"passed": False, "reason": f"parse error: {e}", "score": 0.0}
-
-            passed_count = sum(1 for r in pf_results.values() if r["passed"])
-            logger.info(f"Prefilter '{pf.id}': {passed_count}/{len(threads)} threads passed")
-            results[pf.id] = pf_results
+                passed_count = sum(1 for r in pf_results.values() if r["passed"])
+                logger.info(f"Prefilter '{pf.id}' (tags {pf.tag_ids}, mode={pf.match_mode}): "
+                            f"{passed_count}/{len(threads)} threads passed")
+                results[pf.id] = pf_results
+        finally:
+            session.close()
 
         return results
 
@@ -573,28 +610,26 @@ class BuiltinLLMPipeline(PipelineBase):
         # ── Load cached responses for resume ──
         response_cache = _load_cached_responses(output_dir)
 
-        # ── Run prefilters ──
+        # ── Run prefilters (global — filter threads before any analysis) ──
         prefilter_map: dict[str, dict[int, dict]] = {}  # filter_id -> {thread_idx -> result}
         if prefilters:
-            # Only run prefilters that are actually referenced by enabled specs
-            used_filter_ids = {s.prefilter for s in specs if s.prefilter}
-            active_prefilters = [pf for pf in prefilters if pf.id in used_filter_ids]
-            if active_prefilters:
-                prefilter_map = self.run_prefilters(
-                    threads, active_prefilters, max_workers=max_workers, output_dir=output_dir,
-                )
-                # Store prefilter results on ThreadOutput
-                for pf_id, pf_results in prefilter_map.items():
-                    for idx, res in pf_results.items():
-                        results[idx].prefilter_results[pf_id] = PrefilterResult(**res)
+            prefilter_map = self.run_prefilters(
+                threads, prefilters, max_workers=max_workers, output_dir=output_dir,
+            )
+            # Store prefilter results on ThreadOutput
+            for pf_id, pf_results in prefilter_map.items():
+                for idx, res in pf_results.items():
+                    results[idx].prefilter_results[pf_id] = PrefilterResult(**res)
 
-        def _thread_passes_prefilter(thread_idx: int, spec: AnalysisSpec) -> bool:
-            """Check if a thread passes the prefilter required by a spec."""
-            if not spec.prefilter:
-                return True  # no prefilter required
-            pf_results = prefilter_map.get(spec.prefilter, {})
-            res = pf_results.get(thread_idx)
-            return res["passed"] if res else True  # pass if prefilter wasn't run
+        def _thread_passes_prefilters(thread_idx: int) -> bool:
+            """Check if a thread passes ALL configured prefilters."""
+            if not prefilter_map:
+                return True
+            for pf_id, pf_results in prefilter_map.items():
+                res = pf_results.get(thread_idx)
+                if res and not res["passed"]:
+                    return False
+            return True
 
         # Process each LLM group separately (different models possible)
         grouped_ids = {sid for g in groups for sid in g.analyses}
@@ -621,11 +656,10 @@ class BuiltinLLMPipeline(PipelineBase):
             config = _get_llm_config(group.model)
             client = get_client(config)
 
-            # Determine which threads need to be sent for this group.
-            # A thread is sent if at least one spec in the group needs it.
+            # Determine which threads to send (global prefilter)
             thread_indices = []  # indices into the original threads list
             for i in range(len(threads)):
-                if any(_thread_passes_prefilter(i, s) for s in group_specs):
+                if _thread_passes_prefilters(i):
                     thread_indices.append(i)
 
             if not thread_indices:
@@ -636,6 +670,8 @@ class BuiltinLLMPipeline(PipelineBase):
                 continue
 
             system_prompt = _build_system_prompt(group_specs, ctx)
+            # Scale max_tokens: 4096 base + 2048 per additional analysis
+            group_max_tokens = 4096 + max(0, len(group_specs) - 1) * 2048
 
             # ── Split thread_indices into cached (resume) vs. new ──
             cached_indices = []
@@ -659,7 +695,7 @@ class BuiltinLLMPipeline(PipelineBase):
                 raw = response_cache[(threads[orig_idx].thread_id, group.id)]
                 self._parse_and_store(
                     raw, orig_idx, group_specs, spec_map,
-                    _thread_passes_prefilter, results, client, config,
+                    results, client, config,
                 )
                 completed[0] += 1
                 if on_progress:
@@ -682,7 +718,7 @@ class BuiltinLLMPipeline(PipelineBase):
 
                 llm_results = parallel_run_gpt(
                     client, config["deployment"], messages_list,
-                    response_type="json", max_workers=max_workers, max_tokens=4096,
+                    response_type="json", max_workers=max_workers, max_tokens=group_max_tokens,
                 )
 
                 # ── Persist raw responses immediately after this chunk ──
@@ -709,7 +745,7 @@ class BuiltinLLMPipeline(PipelineBase):
                     orig_idx = chunk[idx]
                     self._parse_and_store(
                         raw, orig_idx, group_specs, spec_map,
-                        _thread_passes_prefilter, results, client, config,
+                        results, client, config,
                     )
                     completed[0] += 1
                     if on_progress:
@@ -720,22 +756,32 @@ class BuiltinLLMPipeline(PipelineBase):
     @staticmethod
     def _parse_and_store(
         raw, orig_idx, group_specs, spec_map,
-        prefilter_check, results, client, config,
+        results, client, config,
     ):
         """Parse a single raw LLM response and store into results."""
         from ...llm.gpt_tools import parse_json_string
 
         if not raw:
             for s in group_specs:
-                results[orig_idx].errors[s.id] = "LLM returned empty response"
+                results[orig_idx].errors[s.id] = "LLM returned empty response (likely content-filtered)"
             return
+
+        # Detect error payloads returned by run_gpt on API failures
+        try:
+            _quick = json.loads(raw) if isinstance(raw, str) else None
+            if isinstance(_quick, dict) and "error" in _quick and len(_quick) == 1:
+                err_msg = str(_quick["error"])[:300]
+                label = "Content-filtered" if "content management policy" in err_msg.lower() or "content filter" in err_msg.lower() else "LLM error"
+                for s in group_specs:
+                    results[orig_idx].errors[s.id] = f"{label}: {err_msg}"
+                return
+        except (json.JSONDecodeError, TypeError):
+            pass
+
         try:
             parsed = parse_json_string(raw, client, config["deployment"])
             if isinstance(parsed, dict):
                 for key, value in parsed.items():
-                    spec = spec_map.get(key)
-                    if spec and not prefilter_check(orig_idx, spec):
-                        continue
                     results[orig_idx].results[key] = value
             else:
                 for s in group_specs:
@@ -757,6 +803,7 @@ class BuiltinLLMPipeline(PipelineBase):
         config = _get_llm_config(model)
         client = get_client(config)
         system_prompt = _build_system_prompt(specs, ctx)
+        call_max_tokens = 4096 + max(0, len(specs) - 1) * 2048
 
         messages = [
             {"role": "system", "content": system_prompt},
@@ -765,10 +812,18 @@ class BuiltinLLMPipeline(PipelineBase):
 
         raw = run_gpt(
             client, config["deployment"], messages,
-            response_type="json", max_tokens=4096,
+            response_type="json", max_tokens=call_max_tokens,
         )
         if not raw:
-            raise RuntimeError("LLM returned empty response")
+            raise RuntimeError("LLM returned empty response (likely content-filtered)")
+
+        # Detect error payloads from run_gpt
+        try:
+            _quick = json.loads(raw) if isinstance(raw, str) else None
+            if isinstance(_quick, dict) and "error" in _quick and len(_quick) == 1:
+                raise RuntimeError(f"LLM API error: {str(_quick['error'])[:300]}")
+        except (json.JSONDecodeError, TypeError):
+            pass
 
         parsed = parse_json_string(raw, client, config["deployment"])
         if not isinstance(parsed, dict):

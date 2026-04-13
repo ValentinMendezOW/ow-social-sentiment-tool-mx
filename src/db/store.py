@@ -5,8 +5,12 @@ Manages JSONL files organized by source location under data/raw/.
 import os
 import json
 import hashlib
+import logging
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+
+_store_logger = logging.getLogger(__name__)
 
 DATA_DIR = Path(__file__).parent.parent.parent / "data"
 RAW_DIR = DATA_DIR / "raw"
@@ -61,27 +65,70 @@ def append_jsonl(filepath: Path, record: dict):
     filepath.parent.mkdir(parents=True, exist_ok=True)
     with open(filepath, "a", encoding="utf-8") as f:
         f.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
 
 
-def read_jsonl(filepath: Path) -> list[dict]:
-    """Read all records from a JSONL file."""
+def read_jsonl(filepath: Path, quarantine: bool = True) -> list[dict]:
+    """Read all records from a JSONL file, quarantining corrupted lines.
+
+    Corrupt lines are moved to a sibling file named <stem>_corrupted.jsonl
+    so they can be inspected later without losing data.
+    """
     if not filepath.exists():
         return []
     records = []
+    corrupt_lines = []
     with open(filepath, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                records.append(json.loads(line))
+        for lineno, line in enumerate(f, 1):
+            raw = line.rstrip("\n\r")
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            try:
+                records.append(json.loads(stripped))
+            except json.JSONDecodeError:
+                corrupt_lines.append(raw)
+                _store_logger.warning("read_jsonl: corrupt line %d in %s", lineno, filepath.name)
+
+    if corrupt_lines and quarantine:
+        quarantine_path = filepath.with_name(filepath.stem + "_corrupted.jsonl")
+        with open(quarantine_path, "a", encoding="utf-8") as qf:
+            for raw_line in corrupt_lines:
+                qf.write(raw_line + "\n")
+            qf.flush()
+            os.fsync(qf.fileno())
+        _store_logger.warning(
+            "read_jsonl: %d corrupt line(s) quarantined to %s (%d valid records kept)",
+            len(corrupt_lines), quarantine_path.name, len(records),
+        )
     return records
 
 
 def write_jsonl(filepath: Path, records: list[dict]):
-    """Write records to a JSONL file (overwrite)."""
+    """Write records to a JSONL file atomically (temp file + rename).
+
+    If the process is interrupted mid-write, the original file is preserved.
+    """
     filepath.parent.mkdir(parents=True, exist_ok=True)
-    with open(filepath, "w", encoding="utf-8") as f:
-        for record in records:
-            f.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+    # Write to a temp file in the same directory, then rename (atomic on same filesystem)
+    fd, tmp_path = tempfile.mkstemp(dir=filepath.parent, suffix=".tmp", prefix=filepath.stem + "_")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            for record in records:
+                f.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        # Atomic replace — old file is only removed after new one is in place
+        tmp = Path(tmp_path)
+        tmp.replace(filepath)
+    except BaseException:
+        # Clean up temp file on failure; original file is untouched
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def text_hash(text: str) -> str:

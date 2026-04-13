@@ -51,15 +51,15 @@ def main():
     logger.info(f"Settings: full={args.full}, top_n={args.top_n}, workers={args.workers}, rate={args.rate}s")
 
     # Update DB status
-    job.status = "previewing"
-    job.phase = "preview"
+    job.status = "fetching"
+    job.phase = "fetch"
     session.commit()
     session.close()
 
     # Update manifest status so the API can detect detached progress after restarts.
     manifest = read_manifest(args.job_id, project_id) or {}
-    manifest["status"] = "previewing"
-    manifest["phase"] = "preview"
+    manifest["status"] = "fetching"
+    manifest["phase"] = "fetch"
     if "total_discovered" not in manifest:
         manifest["total_discovered"] = 0
     manifest["updated_at"] = datetime.now(timezone.utc).isoformat()
@@ -70,20 +70,20 @@ def main():
     scraper = RedditScraper(rate_limit_seconds=args.rate, max_workers=args.workers)
 
     try:
-        previewed = scraper.preview_threads(
+        fetched = scraper.preview_threads(
             job_id=args.job_id,
             project_id=project_id,
             max_comments=args.max_comments,
             fetch_top_n=args.top_n,
             fetch_full=args.full,
         )
-        logger.info(f"Fetch complete: {previewed} threads fetched")
+        logger.info(f"Fetch complete: {fetched} threads fetched")
 
         # Update DB
         session = get_session()
         job = session.get(ScrapeJob, args.job_id)
         if job:
-            job.status = "previewed"
+            job.status = "fetched"
             job.phase = "filter"
             session.commit()
         session.close()

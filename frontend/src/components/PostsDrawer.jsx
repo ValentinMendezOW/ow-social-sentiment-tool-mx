@@ -88,6 +88,7 @@ export default function PostsDrawer({ open, onClose, title, filterParams = {}, p
   if (mp.word) filterTags.push({ label: `Word: ${mp.word}`, color: 'lime' })
   if (mp.phrase) filterTags.push({ label: `Phrase: ${mp.phrase}`, color: 'lime' })
   if (mp.subreddit) filterTags.push({ label: `Subreddit: ${mp.subreddit}`, color: 'gold' })
+  if (mp.source_urls) filterTags.push({ label: `Cluster: ${mp.source_urls.split(',').length} threads`, color: 'volcano' })
   if (mp.date_from || mp.date_to) filterTags.push({ label: `Date: ${mp.date_from || '…'} → ${mp.date_to || '…'}`, color: 'default' })
 
   return (

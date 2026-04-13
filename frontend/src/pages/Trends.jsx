@@ -7,6 +7,7 @@ import api from '../api/client'
 import PostsDrawer from '../components/PostsDrawer'
 import { downloadCSV } from '../utils/csvExport'
 import { filtersToParams } from '../utils/filterParams'
+import ExportHtmlButton from '../components/ExportHtmlButton'
 
 const { Text } = Typography
 
@@ -263,13 +264,15 @@ export default function Trends() {
             onClick={() => setDataSource(prev => prev === 'auto' ? (hasPipeline ? 'classic' : 'pipeline') : prev === 'pipeline' ? 'classic' : hasPipeline ? 'pipeline' : 'auto')}>
             {usePipeline ? 'LLM Pipeline' : 'Classic Analysis'}
           </Tag>
+          <ExportHtmlButton page="trends" params={{ run_id: runId, project_id: projectId, bucket, source_level: sourceLevel }} />
         </Space>
       </div>
 
-      <Row gutter={16}>
+      <Row gutter={16} style={{ flexWrap: 'nowrap' }}>
         {/* Left sidebar filters */}
         {usePipeline && (
-          <Col flex="240px">
+          <Col flex="240px" style={{ minWidth: 240, maxWidth: 240 }}>
+            <div style={{ position: 'sticky', top: 8 }}>
             <Card size="small" title={<><FilterOutlined /> Filters</>}
               bodyStyle={{ maxHeight: 'calc(100vh - 200px)', overflow: 'auto' }}>
               {/* Entity filter */}
@@ -312,11 +315,12 @@ export default function Trends() {
                 <Empty description="No filter data" image={Empty.PRESENTED_IMAGE_SIMPLE} />
               )}
             </Card>
+            </div>
           </Col>
         )}
 
         {/* Main charts area */}
-        <Col flex="1">
+        <Col flex="1" style={{ minWidth: 0 }}>
           {/* Chart 1: Entity Sentiment Over Time */}
           {usePipeline && (
             <Card size="small" style={{ marginBottom: 16 }}

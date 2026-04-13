@@ -29,6 +29,7 @@ class Project(Base):
     scrape_config = Column(Text, default="{}")  # JSON: default scrape settings (subreddits, queries, sort, etc.)
     analysis_guidance = Column(Text, default="")  # Free-text instructions for LLM analysis
     pipeline_config = Column(Text, default="{}")  # JSON: PipelineConfig for modular analysis
+    meta_prompts = Column(Text, default="{}")  # JSON: meta-analysis prompt overrides {type: {slot: text}}
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
     updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc),
                         onupdate=lambda: datetime.now(timezone.utc))
@@ -142,6 +143,7 @@ class AnalysisRun(Base):
     error_detail = Column(Text, default="")
     log_file = Column(String(1024), default="")
     has_consolidated_tags = Column(Integer, default=0)  # 1 if tag consolidation has been applied
+    has_consolidated_dims = Column(Integer, default=0)  # 1 if dimension name consolidation has been applied
     started_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
     completed_at = Column(DateTime, nullable=True)
 
@@ -352,6 +354,7 @@ class TagDefinition(Base):
     # For LLM: prompt text.  For keyword: JSON list of keywords/phrases.
     config = Column(Text, default="")
     model = Column(String(50), default="gpt-4.1-nano")  # LLM model to use
+    data_source = Column(String(20), default="combined")  # "combined" (RawPost DB) or "fetched" (staging JSONL)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
     updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc),
                         onupdate=lambda: datetime.now(timezone.utc))
@@ -370,11 +373,13 @@ class ThreadTag(Base):
     __tablename__ = "thread_tags"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    raw_post_id = Column(Integer, ForeignKey("raw_posts.id"), nullable=False)
+    raw_post_id = Column(Integer, ForeignKey("raw_posts.id"), nullable=True)  # nullable for fetched-source tags
     tag_definition_id = Column(Integer, ForeignKey("tag_definitions.id"), nullable=False)
+    source_url = Column(String(2048), default="")  # used for fetched-source tags (no raw_post_id)
     matched = Column(Boolean, default=False)  # True if thread matches this tag
-    score = Column(Float, default=0.0)        # Confidence / relevance score
+    score = Column(Float, default=0.0)        # 0, 0.5, or 1
     reason = Column(Text, default="")         # LLM explanation or matched keywords
+    reviewed = Column(Boolean, default=False)  # True if a human has reviewed/overridden this tag
     tagged_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
     tag_definition = relationship("TagDefinition", back_populates="thread_tags")
@@ -385,6 +390,126 @@ class ThreadTag(Base):
         Index("ix_threadtag_post", "raw_post_id"),
         Index("ix_threadtag_def", "tag_definition_id"),
         Index("ix_threadtag_matched", "matched"),
+    )
+
+
+class CoMentionChat(Base):
+    """Stores AI Q&A history for the Co-Mention page."""
+    __tablename__ = "comention_chats"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    analysis_run_id = Column(Integer, ForeignKey("analysis_runs.id"), nullable=False)
+    question = Column(Text, default="")
+    filters_json = Column(Text, default="{}")   # {entities, subreddits, topics, level, use_page_filters}
+    answer = Column(Text, default="")
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+    __table_args__ = (
+        Index("ix_comentionchat_project_run", "project_id", "analysis_run_id"),
+    )
+
+
+class CoMentionPairChat(Base):
+    """Stores AI Q&A history scoped to a specific entity pair in Co-Mention detail."""
+    __tablename__ = "comention_pair_chats"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    analysis_run_id = Column(Integer, ForeignKey("analysis_runs.id"), nullable=False)
+    entity_a = Column(String(255), nullable=False)
+    entity_b = Column(String(255), nullable=False)
+    question = Column(Text, default="")
+    filters_json = Column(Text, default="{}")
+    answer = Column(Text, default="")
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+    __table_args__ = (
+        Index("ix_comentionpairchat_proj_run", "project_id", "analysis_run_id"),
+        Index("ix_comentionpairchat_pair", "entity_a", "entity_b"),
+    )
+
+
+class DimensionChat(Base):
+    """Stores AI Q&A history for the Dimensions page."""
+    __tablename__ = "dimension_chats"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    analysis_run_id = Column(Integer, ForeignKey("analysis_runs.id"), nullable=False)
+    question = Column(Text, default="")
+    filters_json = Column(Text, default="{}")
+    answer = Column(Text, default="")
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+    __table_args__ = (
+        Index("ix_dimensionchat_project_run", "project_id", "analysis_run_id"),
+    )
+
+
+class InsightsRun(Base):
+    """Stores results of user-driven insight analysis runs (map/refine LLM approach)."""
+    __tablename__ = "insights_runs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    analysis_run_id = Column(Integer, ForeignKey("analysis_runs.id"), nullable=False)
+    prompt = Column(Text, nullable=False)
+    filters_json = Column(Text, default="{}")   # JSON: {subreddits, topics, entities, search_term, source_level, ...}
+    schema_json = Column(Text, default="[]")    # JSON: ["intent", "theme", "key_claims"]
+    result_json = Column(Text, default="{}")    # JSON: {category: [{insight, posts}]}
+    post_count = Column(Integer, default=0)
+    model_used = Column(String(50), default="")
+    status = Column(String(20), default="done")  # done, failed
+    error = Column(Text, default="")
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+    analysis_run = relationship("AnalysisRun")
+
+    __table_args__ = (
+        Index("ix_insights_runs_ar", "analysis_run_id"),
+    )
+
+
+class ComparisonRun(Base):
+    """Stores results of user-driven period/entity comparison runs."""
+    __tablename__ = "comparison_runs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    analysis_run_id = Column(Integer, ForeignKey("analysis_runs.id"), nullable=False)
+    comparison_type = Column(String(30), default="period")  # period, entity
+    prompt = Column(Text, nullable=False)
+    filters_json = Column(Text, default="{}")   # JSON: {subreddits, entities, topics, period_a, period_b, ...}
+    result_json = Column(Text, default="{}")    # JSON: LLM result
+    post_count_a = Column(Integer, default=0)
+    post_count_b = Column(Integer, default=0)
+    model_used = Column(String(50), default="")
+    status = Column(String(20), default="done")  # done, failed
+    error = Column(Text, default="")
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+    analysis_run = relationship("AnalysisRun")
+
+    __table_args__ = (
+        Index("ix_comparison_runs_ar", "analysis_run_id"),
+    )
+
+
+class CoMentionSummary(Base):
+    """Persisted AI summaries for co-mention filter combinations."""
+    __tablename__ = "comention_summaries"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    analysis_run_id = Column(Integer, ForeignKey("analysis_runs.id"), nullable=False)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    filters_key = Column(String(500), nullable=False)   # deterministic hash of the combination
+    filters_json = Column(Text, default="{}")            # JSON: [{type, value}, ...] + entity
+    summary = Column(Text, default="")
+    post_count = Column(Integer, default=0)
+    model_used = Column(String(50), default="")
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+    __table_args__ = (
+        Index("ix_comention_summary_key", "analysis_run_id", "filters_key", unique=True),
     )
 
 
@@ -477,6 +602,10 @@ def _migrate_columns(engine):
         ("thread_analysis_results", "source_url", "VARCHAR(2048) DEFAULT ''"),
         ("thread_analysis_results", "source_created_date", "VARCHAR(30) DEFAULT ''"),
         ("analysis_runs", "has_consolidated_tags", "INTEGER DEFAULT 0"),
+        ("tag_definitions", "data_source", "VARCHAR(20) DEFAULT 'combined'"),
+        ("analysis_runs", "has_consolidated_dims", "INTEGER DEFAULT 0"),
+        ("thread_tags", "source_url", "VARCHAR(2048) DEFAULT ''"),
+        ("thread_tags", "reviewed", "INTEGER DEFAULT 0"),
     ]
     with engine.connect() as conn:
         for table, column, col_type in migrations:
@@ -496,6 +625,9 @@ def _migrate_columns(engine):
 
     # Backfill: assign existing results to a synthetic "Legacy" run per project
     _backfill_legacy_runs(engine)
+
+    # Make thread_tags.raw_post_id nullable (needed for fetched-source tags)
+    _fix_thread_tags_nullable(engine)
 
 
 def _fix_tar_raw_post_id(engine):
@@ -536,6 +668,48 @@ def _fix_tar_raw_post_id(engine):
         """))
         conn.execute(text("DROP TABLE _tar_old"))
         conn.commit()
+
+
+def _fix_thread_tags_nullable(engine):
+    """Recreate thread_tags to make raw_post_id nullable and add source_url column."""
+    from sqlalchemy import text, inspect
+    insp = inspect(engine)
+    if "thread_tags" not in insp.get_table_names():
+        return
+    cols = {c["name"]: c for c in insp.get_columns("thread_tags")}
+    # Only migrate if raw_post_id is still NOT NULL
+    if "raw_post_id" not in cols or cols["raw_post_id"].get("nullable", True):
+        return
+    print("[migrate] Recreating thread_tags to make raw_post_id nullable...")
+    with engine.connect() as conn:
+        # Drop indexes first
+        indexes = conn.execute(text(
+            "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='thread_tags' AND name NOT LIKE 'sqlite_%'"
+        )).fetchall()
+        for (idx_name,) in indexes:
+            conn.execute(text(f"DROP INDEX IF EXISTS {idx_name}"))
+        conn.execute(text("ALTER TABLE thread_tags RENAME TO _thread_tags_old"))
+        conn.commit()
+    # Create new table from SQLAlchemy model
+    Base.metadata.tables["thread_tags"].create(engine)
+    with engine.connect() as conn:
+        # Check if old table had source_url column
+        old_cols = {c["name"] for c in insp.get_columns("_thread_tags_old")}
+        if "source_url" in old_cols:
+            conn.execute(text("""
+                INSERT INTO thread_tags (id, raw_post_id, tag_definition_id, source_url, matched, score, reason, tagged_at)
+                SELECT id, raw_post_id, tag_definition_id, source_url, matched, score, reason, tagged_at
+                FROM _thread_tags_old
+            """))
+        else:
+            conn.execute(text("""
+                INSERT INTO thread_tags (id, raw_post_id, tag_definition_id, matched, score, reason, tagged_at)
+                SELECT id, raw_post_id, tag_definition_id, matched, score, reason, tagged_at
+                FROM _thread_tags_old
+            """))
+        conn.execute(text("DROP TABLE _thread_tags_old"))
+        conn.commit()
+    print("[migrate] thread_tags table recreated with nullable raw_post_id.")
 
 
 def _drop_post_analysis_unique(engine):
