@@ -1600,11 +1600,56 @@ def get_pipeline_default_prompts(project_id: int):
     return {"prompts": prompts}
 
 
+@router.get("/pipeline-prompt-preview/{project_id}")
+def pipeline_prompt_preview(project_id: int):
+    """Return the combined system prompt(s) that will be sent to the LLM, one per group."""
+    from ...db.models import Project
+    from ...analysis.pipelines.contracts import PipelineConfig, AnalysisSpec, AnalysisType
+    from ...analysis.pipelines.builtin_llm import _build_system_prompt
+
+    session = get_session()
+    project = session.query(Project).get(project_id)
+    if not project:
+        session.close()
+        raise HTTPException(404, "Project not found")
+
+    raw_cfg = json_mod.loads(project.pipeline_config or "{}")
+    config = PipelineConfig(**raw_cfg) if raw_cfg.get("analyses") else PipelineConfig()
+
+    ctx = {
+        "target_company": project.target_company or "",
+        "target_aliases": project.get_target_aliases(),
+        "competitors": project.get_competitors(),
+        "competitor_aliases": project.get_competitor_aliases(),
+        "aspect_categories": project.get_aspect_categories(),
+        "analysis_guidance": project.analysis_guidance or "",
+        "prompt_libraries": [lib.model_dump() for lib in config.prompt_libraries],
+    }
+    session.close()
+
+    enabled_specs = {s.id: s for s in config.analyses if s.enabled}
+    if not enabled_specs:
+        return {"groups": []}
+
+    groups = []
+    for g in config.llm_groups:
+        specs_in_group = [enabled_specs[sid] for sid in g.analyses if sid in enabled_specs]
+        if not specs_in_group:
+            continue
+        prompt = _build_system_prompt(specs_in_group, ctx)
+        groups.append({
+            "group_id": g.id,
+            "model": g.model,
+            "analyses": [s.id for s in specs_in_group],
+            "system_prompt": prompt,
+        })
+    return {"groups": groups}
+
+
 class PipelineRunRequest(BaseModel):
     project_id: int
     run_name: str = ""
     use_preview: bool = False  # Use fetched preview data instead of scraped DB posts
-    tag_filter: list[int] = []  # TagDefinition IDs — only analyze threads matching ALL these tags
     sample_size: int = 0  # 0 = all threads; >0 = random sample of N threads
     continue_run_id: int = 0  # If >0, skip threads already analyzed in this run
 
@@ -1658,7 +1703,7 @@ def trigger_pipeline_run(data: PipelineRunRequest, background_tasks: BackgroundT
         "run_name": run_name, "progress": 0, "total": 0,
     }), encoding="utf-8")
 
-    background_tasks.add_task(_run_modular_pipeline, data.project_id, run_id, data.use_preview, data.tag_filter, sample_size=data.sample_size, continue_run_id=data.continue_run_id)
+    background_tasks.add_task(_run_modular_pipeline, data.project_id, run_id, data.use_preview, sample_size=data.sample_size, continue_run_id=data.continue_run_id)
     return {"detail": "pipeline started", "run_id": run_id, "run_name": run_name}
 
 
@@ -1668,7 +1713,6 @@ class CombinedRunRequest(BaseModel):
     classic_steps: list[str] = Field(default_factory=lambda: ["sentiment", "keywords", "topics", "summarize"])
     use_llm_topics: bool = False
     use_preview: bool = False
-    tag_filter: list[int] = []
     sample_size: int = 0
     continue_run_id: int = 0
 
@@ -1759,7 +1803,7 @@ def trigger_combined_run(data: CombinedRunRequest, background_tasks: BackgroundT
     background_tasks.add_task(
         _run_combined_analysis, data.project_id, run_id,
         data.classic_steps, data.use_llm_topics,
-        data.use_preview, data.tag_filter,
+        data.use_preview,
         has_pipeline, has_classic,
         data.sample_size, data.continue_run_id,
     )
@@ -2394,6 +2438,69 @@ def _run_full_pipeline(job_id: str, source_type: str, config: dict, project_id: 
     jlog.info("Full pipeline complete.")
 
 
+def _resolve_prefilter_post_ids(project_id: int) -> set[int] | None:
+    """Resolve pipeline prefilters to a set of allowed RawPost IDs.
+
+    Returns None if no prefilters are configured (= allow all posts).
+    Returns a set of post IDs if prefilters are active.
+    """
+    from ...db.models import Project, ThreadTag as ThreadTagModel
+    from ...analysis.pipelines.contracts import PipelineConfig
+
+    session = get_session()
+    project = session.query(Project).get(project_id)
+    if not project or not project.pipeline_config:
+        session.close()
+        return None
+
+    try:
+        raw_cfg = json_mod.loads(project.pipeline_config)
+        config = PipelineConfig(**raw_cfg)
+    except Exception:
+        session.close()
+        return None
+
+    if not config.prefilters:
+        session.close()
+        return None
+
+    # Each prefilter produces a set of passing post IDs; thread must pass ALL prefilters
+    passing_all = None
+    for pf in config.prefilters:
+        if not pf.tag_ids:
+            continue
+        threshold = pf.threshold if pf.threshold is not None else 0.5
+
+        if pf.match_mode == "all":
+            # Thread must match ALL tags in this prefilter
+            pf_passing = None
+            for tid in pf.tag_ids:
+                matched = set(
+                    tt.raw_post_id for tt in
+                    session.query(ThreadTagModel).filter(
+                        ThreadTagModel.tag_definition_id == tid,
+                        ThreadTagModel.score >= threshold,
+                    ).all()
+                )
+                pf_passing = matched if pf_passing is None else (pf_passing & matched)
+            if pf_passing is None:
+                pf_passing = set()
+        else:
+            # "any" mode — thread matches if ANY tag in this prefilter matches
+            pf_passing = set(
+                tt.raw_post_id for tt in
+                session.query(ThreadTagModel).filter(
+                    ThreadTagModel.tag_definition_id.in_(pf.tag_ids),
+                    ThreadTagModel.score >= threshold,
+                ).all()
+            )
+
+        passing_all = pf_passing if passing_all is None else (passing_all & pf_passing)
+
+    session.close()
+    return passing_all
+
+
 def _run_analysis(project_id: int, steps: list[str], run_id: int = None, use_llm_topics: bool = True, skip_run_update: bool = False):
     """Run analysis steps sequentially with per-project logging."""
     import logging
@@ -2483,11 +2590,16 @@ def _run_analysis(project_id: int, steps: list[str], run_id: int = None, use_llm
         )
         session.close()
 
+        # Resolve prefilters to a set of allowed post IDs (None = no filter)
+        allowed_post_ids = _resolve_prefilter_post_ids(project_id)
+        if allowed_post_ids is not None:
+            alog.info(f"Prefilter active: {len(allowed_post_ids)} posts pass all prefilters")
+
         if "sentiment" in steps:
             _write_status("sentiment", "running")
             alog.info(f"Running sentiment analysis for project {project_id} (run {run_id})...")
             from ...analysis.sentiment import analyze_posts
-            analyze_posts(project_id, aspect_categories=aspects, project_context=ctx, analysis_run_id=run_id)
+            analyze_posts(project_id, aspect_categories=aspects, project_context=ctx, analysis_run_id=run_id, allowed_post_ids=allowed_post_ids)
             completed_steps.append("sentiment")
             _write_status("sentiment", "done")
             alog.info("Sentiment analysis complete.")
@@ -2496,7 +2608,7 @@ def _run_analysis(project_id: int, steps: list[str], run_id: int = None, use_llm
             _write_status("keywords", "running")
             alog.info("Running keyword extraction...")
             from ...analysis.comention import extract_keywords
-            extract_keywords(project_id=project_id, analysis_run_id=run_id)
+            extract_keywords(project_id=project_id, analysis_run_id=run_id, allowed_post_ids=allowed_post_ids)
             completed_steps.append("keywords")
             _write_status("keywords", "done")
             alog.info("Keyword extraction complete.")
@@ -2509,7 +2621,7 @@ def _run_analysis(project_id: int, steps: list[str], run_id: int = None, use_llm
                 discover_taxonomy(project_id, project_context=ctx)
             else:
                 alog.info(f"Skipping LLM topic discovery (using manual topics only) for project {project_id}...")
-            classify_posts_llm(project_id, project_context=ctx, analysis_run_id=run_id)
+            classify_posts_llm(project_id, project_context=ctx, analysis_run_id=run_id, allowed_post_ids=allowed_post_ids)
             completed_steps.append("topics")
             _write_status("topics", "done")
             alog.info("Topic classification complete.")
@@ -2518,7 +2630,7 @@ def _run_analysis(project_id: int, steps: list[str], run_id: int = None, use_llm
             _write_status("summarize", "running")
             alog.info(f"Running summarization for project {project_id}...")
             from ...analysis.summarization import run_full_summarization
-            run_full_summarization(project_id, project_context=ctx, analysis_run_id=run_id)
+            run_full_summarization(project_id, project_context=ctx, analysis_run_id=run_id, allowed_post_ids=allowed_post_ids)
             completed_steps.append("summarize")
             _write_status("summarize", "done")
             alog.info("Summarization complete.")
@@ -2546,7 +2658,7 @@ def _run_analysis(project_id: int, steps: list[str], run_id: int = None, use_llm
 def _run_combined_analysis(
     project_id: int, run_id: int,
     classic_steps: list[str], use_llm_topics: bool,
-    use_preview: bool, tag_filter: list[int],
+    use_preview: bool,
     has_pipeline: bool, has_classic: bool,
     sample_size: int = 0, continue_run_id: int = 0,
 ):
@@ -2570,7 +2682,7 @@ def _run_combined_analysis(
     try:
         # Phase 1: modular pipeline (skip_run_update so it doesn't set done/failed on the shared run)
         if has_pipeline:
-            _run_modular_pipeline(project_id, run_id, use_preview, tag_filter, skip_run_update=True, sample_size=sample_size, continue_run_id=continue_run_id)
+            _run_modular_pipeline(project_id, run_id, use_preview, skip_run_update=True, sample_size=sample_size, continue_run_id=continue_run_id)
             # Check if pipeline failed
             pipeline_status_file = DATA_DIR / "logs" / f"pipeline_{project_id}_status.json"
             if pipeline_status_file.exists():
@@ -2595,7 +2707,7 @@ def _run_combined_analysis(
         _update_combined_run("failed", str(e))
 
 
-def _run_modular_pipeline(project_id: int, run_id: int, use_preview: bool = False, tag_filter: list[int] = None, skip_run_update: bool = False, sample_size: int = 0, continue_run_id: int = 0):
+def _run_modular_pipeline(project_id: int, run_id: int, use_preview: bool = False, skip_run_update: bool = False, sample_size: int = 0, continue_run_id: int = 0):
     """Background task: run the modular analysis pipeline."""
     import logging as _logging
     from ...db.models import (
@@ -2670,6 +2782,7 @@ def _run_modular_pipeline(project_id: int, run_id: int, use_preview: bool = Fals
             "competitor_aliases": project.get_competitor_aliases(),
             "aspect_categories": project.get_aspect_categories(),
             "analysis_guidance": project.analysis_guidance or "",
+            "prompt_libraries": [lib.model_dump() for lib in config.prompt_libraries],
         }
 
         # Load threads - either from DB (scraped) or from preview files (fetched)
@@ -2766,40 +2879,6 @@ def _run_modular_pipeline(project_id: int, run_id: int, use_preview: bool = Fals
                     created_date=str(post.source_created_date) if post.source_created_date else None,
                     comments=comments,
                 ))
-
-        # Apply tag filter — only keep threads that match ALL specified tags
-        if tag_filter:
-            from ...db.models import ThreadTag as ThreadTagModel
-            tag_session = get_session()
-            # For DB posts, thread_id is the RawPost.id
-            # For preview, thread_id is the URL — get matching post IDs by URL
-            allowed_ids = None
-            for tid in tag_filter:
-                matched_post_ids = set(
-                    tt.raw_post_id for tt in
-                    tag_session.query(ThreadTagModel).filter_by(tag_definition_id=tid, matched=True).all()
-                )
-                if allowed_ids is None:
-                    allowed_ids = matched_post_ids
-                else:
-                    allowed_ids &= matched_post_ids  # intersection = must match ALL tags
-
-            if allowed_ids is not None:
-                if use_preview:
-                    # For preview mode, map post URLs to allowed set via RawPost lookup
-                    allowed_urls = set()
-                    for pid in allowed_ids:
-                        rp = tag_session.query(RawPost).get(pid)
-                        if rp:
-                            allowed_urls.add(rp.source_url)
-                    before = len(threads)
-                    threads = [t for t in threads if t.source_url in allowed_urls]
-                    plog.info(f"Tag filter: {before} → {len(threads)} threads (preview mode, {len(tag_filter)} tags)")
-                else:
-                    before = len(threads)
-                    threads = [t for t in threads if int(t.thread_id) in allowed_ids]
-                    plog.info(f"Tag filter: {before} → {len(threads)} threads ({len(tag_filter)} tags)")
-            tag_session.close()
 
         # --- Continue mode: exclude threads already analyzed in a previous run ---
         if continue_run_id:
@@ -3232,26 +3311,31 @@ def meta_comparison_context(req: MetaRequest):
     if not comparisons:
         return {"comparisons": [], "saved_as": None}
 
-    # Group by pair+dimension
+    # Group by pair+topic
     from collections import defaultdict
     pair_groups = defaultdict(list)
     for c in comparisons:
-        key = (tuple(sorted([c.get("entity_a", ""), c.get("entity_b", "")])), c.get("dimension", "overall"))
-        pair_groups[key].append(c)
+        pair_key = tuple(sorted([c.get("entity_a", ""), c.get("entity_b", "")]))
+        # Support both new topics[] and old dimension string
+        topic_list = c.get("topics") or []
+        if not topic_list:
+            topic_list = [c.get("dimension", "overall")]
+        for topic in topic_list:
+            pair_groups[(pair_key, topic)].append(c)
 
     # Build prompt
     prompt_parts = [
-        "For each entity pair and dimension below, multiple threads compared them. "
+        "For each entity pair and topic below, multiple threads compared them. "
         "Summarize WHY the winner was preferred across threads. "
         "Return JSON: {\"comparisons\": [{\"entity_a\": \"...\", \"entity_b\": \"...\", "
-        "\"dimension\": \"...\", \"winner\": \"...\", \"context\": \"...why...\"}]}\n\n"
+        "\"topic\": \"...\", \"winner\": \"...\", \"context\": \"...why...\"}]}\n\n"
     ]
-    for (pair, dim), comps in list(pair_groups.items())[:30]:
+    for (pair, topic), comps in list(pair_groups.items())[:30]:
         a_wins = sum(1 for c in comps if c.get("winner") == pair[0])
         b_wins = sum(1 for c in comps if c.get("winner") == pair[1])
         winner = pair[0] if a_wins >= b_wins else pair[1]
         evidence = [c.get("evidence", "")[:200] for c in comps[:10] if c.get("evidence")]
-        prompt_parts.append(f"## {pair[0]} vs {pair[1]} — {dim}\n"
+        prompt_parts.append(f"## {pair[0]} vs {pair[1]} — {topic}\n"
                             f"Winner: {winner} ({a_wins} vs {b_wins})\n"
                             f"Evidence samples: {'; '.join(evidence[:5])}\n\n")
 
@@ -4032,7 +4116,9 @@ def meta_sentiment_cluster(req: SentimentClusterRequest):
                 result = json_mod.loads(row.result_json) if row.result_json else {}
             except Exception:
                 continue
-            for it in result.get("items", []):
+            for it in (result.get("items") or []):
+                if not isinstance(it, dict):
+                    continue
                 ent = it.get("entity", "")
                 if not ent:
                     continue
@@ -4244,10 +4330,412 @@ def get_sentiment_clusters(run_id: int = Query(...)):
 # ------------------------------------------------------------------
 #  Co-Mention Pair Sentiment Comparison
 # ------------------------------------------------------------------
+#  Tag-Based Sentiment Clustering (Method 2)
+# ------------------------------------------------------------------
+
+class TagClusterRequest(BaseModel):
+    project_id: int
+    run_id: int
+    source_level: str = "all"  # "all", "post", "comment"
+    model: str = "gpt-5.4-mini"
+    max_workers: int = 6
+
+
+@router.post("/meta-analysis/sentiment-cluster-tags")
+def meta_sentiment_cluster_tags(req: TagClusterRequest):
+    """Cluster entity sentiment by tags. Optionally consolidate similar tags via LLM first.
+
+    For each entity: group items by their tags, compute avg sentiment per tag.
+    Use LLM to consolidate near-duplicate tags into canonical groups.
+    """
+    from ...llm.gpt_tools import get_client, run_gpt, parse_json_string
+    from ...db.models import ThreadAnalysisResult, Project
+    from collections import defaultdict
+
+    model_map = _get_model_map()
+    api_cfg = model_map.get(req.model)
+    if not api_cfg:
+        raise HTTPException(400, f"Unknown model: {req.model}. Available: {list(model_map.keys())}")
+
+    session = get_session()
+    try:
+        project = session.query(Project).get(req.project_id)
+        if not project:
+            raise HTTPException(404, "Project not found")
+
+        rows = session.query(ThreadAnalysisResult).filter_by(
+            analysis_run_id=req.run_id, analysis_type="entity_sentiment"
+        ).filter(
+            (ThreadAnalysisResult.error.is_(None)) | (ThreadAnalysisResult.error == "")
+        ).all()
+
+        # Build per-entity tag data: entity → tag → [{score, context, source_url, source_type}]
+        level_filter = "thread" if req.source_level == "post" else req.source_level
+        entity_tag_data = {}  # entity → tag → [items]
+        for row in rows:
+            try:
+                result = json_mod.loads(row.result_json) if row.result_json else {}
+            except Exception:
+                continue
+            for it in (result.get("items") or []):
+                if not isinstance(it, dict):
+                    continue
+                ent = it.get("entity", "")
+                if not ent:
+                    continue
+                st = it.get("source_type", "")
+                if req.source_level != "all" and st != level_filter:
+                    continue
+                tags = it.get("tags") or []
+                if not isinstance(tags, list):
+                    tags = [str(tags)]
+                score = it.get("score")
+                if score is None:
+                    continue
+                ctx = (it.get("context") or "")[:300]
+                st = it.get("source_type", "")
+                for tag in tags:
+                    if not tag or not isinstance(tag, str):
+                        continue
+                    entity_tag_data.setdefault(ent, {}).setdefault(tag, []).append({
+                        "score": score,
+                        "context": ctx,
+                        "source_url": row.source_url or "",
+                        "source_type": st,
+                    })
+
+        if not entity_tag_data:
+            return {"entities": {}, "message": "No entity sentiment items with tags found"}
+
+        client = get_client(api_cfg)
+        model_name = api_cfg["deployment"]
+
+        import concurrent.futures
+
+        def _process_entity(entity, tag_map):
+            """Consolidate tags via LLM then compute per-tag stats."""
+            # Step 1: Ask LLM to consolidate near-duplicate tags
+            tag_names = sorted(tag_map.keys())
+            tag_counts = {t: len(items) for t, items in tag_map.items()}
+            consolidation_prompt = (
+                f"Below is a list of sentiment tags used to describe experiences with '{entity}', "
+                f"with their occurrence counts:\n\n"
+                + "\n".join(f"  - {t} ({tag_counts[t]})" for t in tag_names)
+                + "\n\nSome tags may be near-duplicates or overlapping. "
+                "Consolidate them into canonical groups for analysis. "
+                "Map EVERY tag to a canonical name. Tags that are unique stay as-is.\n\n"
+                "Return JSON:\n"
+                '{"mappings": {"original_tag": "canonical_tag", ...}}\n\n'
+                "Keep canonical names short (2-4 words). Preserve meaningful distinctions."
+            )
+
+            raw = run_gpt(client, model_name, [
+                {"role": "system", "content": "You are an expert at organising and consolidating tag taxonomies."},
+                {"role": "user", "content": consolidation_prompt},
+            ], response_type="json", max_tokens=4096)
+            mappings = {}
+            try:
+                parsed = parse_json_string(raw, client, model_name) if raw else {}
+                mappings = parsed.get("mappings", {}) if isinstance(parsed, dict) else {}
+            except Exception:
+                pass
+
+            # Apply consolidation
+            consolidated = {}  # canonical_tag → [items]
+            for tag, items in tag_map.items():
+                canonical = mappings.get(tag, tag)
+                consolidated.setdefault(canonical, []).extend(items)
+
+            # Step 2: Compute per-tag stats
+            groups = []
+            for tag, items in sorted(consolidated.items(), key=lambda x: -len(x[1])):
+                scores = [it["score"] for it in items]
+                avg_score = round(sum(scores) / len(scores), 3) if scores else 0
+                # Split into post/comment counts
+                post_count = sum(1 for it in items if it["source_type"] in ("thread", "poster"))
+                comment_count = sum(1 for it in items if it["source_type"] == "comment")
+                urls = list(set(it["source_url"] for it in items if it["source_url"]))
+                groups.append({
+                    "name": tag,
+                    "count": len(items),
+                    "post_count": post_count,
+                    "comment_count": comment_count,
+                    "avg_score": avg_score,
+                    "min_score": round(min(scores), 2) if scores else 0,
+                    "max_score": round(max(scores), 2) if scores else 0,
+                    "sample_contexts": [it["context"] for it in sorted(items, key=lambda x: abs(x["score"]), reverse=True)[:5]],
+                    "source_urls": urls[:15],
+                })
+            return groups
+
+        all_results = {}
+        entities = list(entity_tag_data.keys())
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(req.max_workers, len(entities))) as executor:
+            futures = {
+                executor.submit(_process_entity, ent, entity_tag_data[ent]): ent
+                for ent in entities
+            }
+            for future in concurrent.futures.as_completed(futures):
+                ent = futures[future]
+                try:
+                    all_results[ent] = {"groups": future.result()}
+                except Exception as e:
+                    all_results[ent] = {"groups": [], "error": str(e)}
+
+        # Save to disk
+        out_dir = DATA_DIR / "logs" / "meta_analysis" / str(req.run_id)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        level_suffix = f"_{req.source_level}" if req.source_level != "all" else ""
+        out_file = out_dir / f"sentiment_clusters_tags{level_suffix}.json"
+        out_file.write_text(json_mod.dumps(all_results, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        return {"entities": all_results, "saved_as": f"meta_analysis/{req.run_id}/sentiment_clusters_tags{level_suffix}.json"}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        session.close()
+
+
+@router.get("/meta-analysis/sentiment-clusters-tags")
+def get_sentiment_clusters_tags(run_id: int = Query(...), source_level: str = Query("all")):
+    """Retrieve previously computed tag-based sentiment clusters for a run."""
+    level_suffix = f"_{source_level}" if source_level != "all" else ""
+    out_file = DATA_DIR / "logs" / "meta_analysis" / str(run_id) / f"sentiment_clusters_tags{level_suffix}.json"
+    if not out_file.exists():
+        return {"entities": {}}
+    try:
+        return {"entities": json_mod.loads(out_file.read_text(encoding="utf-8"))}
+    except Exception:
+        return {"entities": {}}
+
+
+# ------------------------------------------------------------------
+#  Discovery Sentiment Clustering (Method 3) — map-refine approach
+# ------------------------------------------------------------------
+
+class DiscoveryClusterRequest(BaseModel):
+    project_id: int
+    run_id: int
+    source_level: str = "all"  # "all", "post", "comment"
+    sample_size: int = 300  # total items to sample per entity
+    batch_size: int = 50    # items per sequential LLM call
+    model: str = "gpt-5.4-mini"
+    max_workers: int = 6
+
+
+@router.post("/meta-analysis/sentiment-cluster-discovery")
+def meta_sentiment_cluster_discovery(req: DiscoveryClusterRequest):
+    """Discover sentiment clusters via sequential map-refine over sampled threads.
+
+    For each entity:
+      1. Filter items with high absolute entity-sentiment (|score| > 0.3).
+      2. Randomly sample up to `sample_size` items.
+      3. Pass `batch_size` items at a time to the LLM, which maintains and refines
+         a running set of sentiment clusters with up to 3 representative quotes each.
+    Entities are processed in parallel.
+    """
+    from ...llm.gpt_tools import get_client, run_gpt, parse_json_string
+    from ...db.models import ThreadAnalysisResult, Project
+    import random
+
+    model_map = _get_model_map()
+    api_cfg = model_map.get(req.model)
+    if not api_cfg:
+        raise HTTPException(400, f"Unknown model: {req.model}. Available: {list(model_map.keys())}")
+
+    session = get_session()
+    try:
+        project = session.query(Project).get(req.project_id)
+        if not project:
+            raise HTTPException(404, "Project not found")
+
+        rows = session.query(ThreadAnalysisResult).filter_by(
+            analysis_run_id=req.run_id, analysis_type="entity_sentiment"
+        ).filter(
+            (ThreadAnalysisResult.error.is_(None)) | (ThreadAnalysisResult.error == "")
+        ).all()
+
+        # Build per-entity items with high absolute sentiment
+        level_filter = "thread" if req.source_level == "post" else req.source_level
+        entity_items = {}  # entity → [{score, context, source_url, source_type}]
+        for row in rows:
+            try:
+                result = json_mod.loads(row.result_json) if row.result_json else {}
+            except Exception:
+                continue
+            for it in (result.get("items") or []):
+                if not isinstance(it, dict):
+                    continue
+                ent = it.get("entity", "")
+                if not ent:
+                    continue
+                st = it.get("source_type", "")
+                if req.source_level != "all" and st != level_filter:
+                    continue
+                score = it.get("score")
+                if score is None or abs(score) <= 0.3:
+                    continue
+                ctx = (it.get("context") or "")[:300]
+                if not ctx:
+                    continue
+                entity_items.setdefault(ent, []).append({
+                    "score": score,
+                    "context": ctx,
+                    "source_url": row.source_url or "",
+                    "source_type": it.get("source_type", ""),
+                })
+
+        if not entity_items:
+            return {"entities": {}, "message": "No high-sentiment entity items found"}
+
+        client = get_client(api_cfg)
+        model_name = api_cfg["deployment"]
+
+        import concurrent.futures
+
+        def _discover_entity(entity, items):
+            """Sequential map-refine: pass batches to LLM to build running clusters."""
+            # Sample and shuffle
+            sampled = items if len(items) <= req.sample_size else random.sample(items, req.sample_size)
+            random.shuffle(sampled)
+
+            if len(sampled) < 3:
+                return {"groups": [], "item_count": len(sampled), "skipped": True}
+
+            clusters_json = "[]"  # running state, starts empty
+
+            for batch_start in range(0, len(sampled), req.batch_size):
+                batch = sampled[batch_start:batch_start + req.batch_size]
+                batch_num = batch_start // req.batch_size + 1
+                total_batches = (len(sampled) + req.batch_size - 1) // req.batch_size
+
+                item_lines = "\n".join(
+                    f"  [{i+1}] score={it['score']:.2f} | {it['context']}"
+                    + (f" | url={it['source_url']}" if it['source_url'] else "")
+                    for i, it in enumerate(batch)
+                )
+
+                prompt = (
+                    f"You are building a running summary of key sentiment clusters about '{entity}'.\n\n"
+                    f"CURRENT CLUSTERS (from previous batches):\n```\n{clusters_json}\n```\n\n"
+                    f"NEW ITEMS (batch {batch_num}/{total_batches}, {len(batch)} items):\n{item_lines}\n\n"
+                    "TASK: Update the clusters based on these new items. You may:\n"
+                    "  - ADD new clusters if you see new themes\n"
+                    "  - MERGE clusters that turn out to be the same thing\n"
+                    "  - UPDATE counts and quotes for existing clusters\n"
+                    "  - REMOVE clusters that turned out to be noise (< 2 items)\n\n"
+                    "Maintain up to 15 clusters. Each cluster should have:\n"
+                    "  - name: short descriptive title (2-5 words)\n"
+                    "  - polarity: 'positive', 'negative', or 'mixed'\n"
+                    "  - count: approximate number of items seen so far\n"
+                    "  - avg_score: approximate average sentiment score\n"
+                    "  - quotes: up to 3 representative quotes (exact text from items, with source URL if available)\n"
+                    "  - summary: one sentence describing this cluster\n\n"
+                    "Return JSON:\n"
+                    '{"clusters": [\n'
+                    '  {"name": "...", "polarity": "...", "count": N, "avg_score": -0.7, '
+                    '"quotes": [{"text": "...", "url": "..."}, ...], "summary": "..."},\n'
+                    '  ...\n'
+                    "]}"
+                )
+
+                raw = run_gpt(client, model_name, [
+                    {"role": "system", "content": (
+                        "You are an expert at iteratively building sentiment cluster summaries. "
+                        "Each call gives you new evidence to refine your clusters. "
+                        "Be precise with counts and preserve the best representative quotes."
+                    )},
+                    {"role": "user", "content": prompt},
+                ], response_type="json", max_tokens=8000)
+
+                try:
+                    parsed = parse_json_string(raw, client, model_name) if raw else {}
+                    new_clusters = parsed.get("clusters", []) if isinstance(parsed, dict) else []
+                    if new_clusters:
+                        clusters_json = json_mod.dumps(new_clusters, ensure_ascii=False)
+                except Exception:
+                    pass  # Keep previous clusters_json on failure
+
+            # Parse final result
+            try:
+                final_clusters = json_mod.loads(clusters_json) if isinstance(clusters_json, str) else clusters_json
+            except Exception:
+                final_clusters = []
+
+            groups = []
+            for c in (final_clusters if isinstance(final_clusters, list) else []):
+                if not isinstance(c, dict):
+                    continue
+                quotes = c.get("quotes", [])
+                if isinstance(quotes, list):
+                    quotes = [q if isinstance(q, dict) else {"text": str(q), "url": ""} for q in quotes[:3]]
+                else:
+                    quotes = []
+                groups.append({
+                    "name": c.get("name", "Unknown"),
+                    "polarity": c.get("polarity", "mixed"),
+                    "count": c.get("count", 0),
+                    "avg_score": round(c.get("avg_score", 0), 3) if c.get("avg_score") is not None else 0,
+                    "summary": c.get("summary", ""),
+                    "quotes": quotes,
+                })
+            # Sort: negative first, then positive
+            groups.sort(key=lambda g: g.get("avg_score", 0))
+            return {"groups": groups, "item_count": len(sampled), "skipped": False}
+
+        all_results = {}
+        entities = list(entity_items.keys())
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(req.max_workers, len(entities))) as executor:
+            futures = {
+                executor.submit(_discover_entity, ent, entity_items[ent]): ent
+                for ent in entities
+            }
+            for future in concurrent.futures.as_completed(futures):
+                ent = futures[future]
+                try:
+                    all_results[ent] = future.result()
+                except Exception as e:
+                    all_results[ent] = {"groups": [], "error": str(e)}
+
+        # Save to disk
+        out_dir = DATA_DIR / "logs" / "meta_analysis" / str(req.run_id)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        level_suffix = f"_{req.source_level}" if req.source_level != "all" else ""
+        out_file = out_dir / f"sentiment_clusters_discovery{level_suffix}.json"
+        out_file.write_text(json_mod.dumps(all_results, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        return {"entities": all_results, "saved_as": f"meta_analysis/{req.run_id}/sentiment_clusters_discovery{level_suffix}.json"}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        session.close()
+
+
+@router.get("/meta-analysis/sentiment-clusters-discovery")
+def get_sentiment_clusters_discovery(run_id: int = Query(...), source_level: str = Query("all")):
+    """Retrieve previously computed discovery-based sentiment clusters for a run."""
+    level_suffix = f"_{source_level}" if source_level != "all" else ""
+    out_file = DATA_DIR / "logs" / "meta_analysis" / str(run_id) / f"sentiment_clusters_discovery{level_suffix}.json"
+    if not out_file.exists():
+        return {"entities": {}}
+    try:
+        return {"entities": json_mod.loads(out_file.read_text(encoding="utf-8"))}
+    except Exception:
+        return {"entities": {}}
+
+
+# ------------------------------------------------------------------
+#  Co-Mention Pair Sentiment Comparison
+# ------------------------------------------------------------------
 
 class CoMentionPairRequest(BaseModel):
     project_id: int
     run_id: int
+    source_level: str = "all"  # "all", "post", "comment"
     max_contexts: int = 400
     model: str = "gpt-5.4-mini"
     max_workers: int = 6
@@ -4286,20 +4774,26 @@ def meta_comention_pairs(req: CoMentionPairRequest):
         ).all()
 
         # Build per-thread entity items: source_url → entity → [{score, context, source_type}]
+        level_filter = "thread" if req.source_level == "post" else req.source_level
         thread_entities = defaultdict(lambda: defaultdict(list))
         for row in rows:
             try:
                 result = json_mod.loads(row.result_json) if row.result_json else {}
             except Exception:
                 continue
-            for it in result.get("items", []):
+            for it in (result.get("items") or []):
+                if not isinstance(it, dict):
+                    continue
                 ent = it.get("entity", "")
                 if not ent:
+                    continue
+                st = it.get("source_type", "")
+                if req.source_level != "all" and st != level_filter:
                     continue
                 thread_entities[row.source_url][ent].append({
                     "score": it.get("score", 0),
                     "context": (it.get("context", ""))[:250],
-                    "source_type": it.get("source_type", ""),
+                    "source_type": st,
                 })
 
         # Find all entity pairs with co-mentions
@@ -4411,13 +4905,14 @@ def meta_comention_pairs(req: CoMentionPairRequest):
         # Save to disk
         out_dir = DATA_DIR / "logs" / "meta_analysis" / str(req.run_id)
         out_dir.mkdir(parents=True, exist_ok=True)
-        out_file = out_dir / "comention_pairs.json"
+        level_suffix = f"_{req.source_level}" if req.source_level != "all" else ""
+        out_file = out_dir / f"comention_pairs{level_suffix}.json"
         out_file.write_text(json_mod.dumps(output_pairs, ensure_ascii=False, indent=2), encoding="utf-8")
 
         return {
             "pairs": output_pairs,
             "total_pairs": len(output_pairs),
-            "saved_as": f"meta_analysis/{req.run_id}/comention_pairs.json",
+            "saved_as": f"meta_analysis/{req.run_id}/comention_pairs{level_suffix}.json",
         }
     except HTTPException:
         raise
@@ -4428,9 +4923,10 @@ def meta_comention_pairs(req: CoMentionPairRequest):
 
 
 @router.get("/meta-analysis/comention-pairs")
-def get_comention_pairs(run_id: int = Query(...)):
+def get_comention_pairs(run_id: int = Query(...), source_level: str = Query("all")):
     """Retrieve previously computed co-mention pair comparisons."""
-    out_file = DATA_DIR / "logs" / "meta_analysis" / str(run_id) / "comention_pairs.json"
+    level_suffix = f"_{source_level}" if source_level != "all" else ""
+    out_file = DATA_DIR / "logs" / "meta_analysis" / str(run_id) / f"comention_pairs{level_suffix}.json"
     if not out_file.exists():
         return {"pairs": []}
     try:
@@ -4449,23 +4945,32 @@ class BuildThreadIndexRequest(BaseModel):
 
 @router.post("/meta-analysis/build-thread-index")
 def build_thread_index(req: BuildThreadIndexRequest):
-    """Pre-build the in-memory URL→thread index for a project's staging data."""
+    """Build a persistent URL→(file,offset) index for a project's staging data.
+
+    The index is saved to disk and auto-loaded on subsequent requests,
+    so it survives server restarts without re-scanning all JSONL files.
+    """
     import time
-    from .analysis import _build_thread_index, _thread_content_cache, _thread_content_cache_files
+    from .analysis import (
+        _build_and_persist_offset_index,
+        _thread_content_cache, _thread_content_cache_files, _thread_offset_index,
+    )
 
     session = get_session()
     try:
-        # Clear existing cache for this project so we force a full rebuild
+        # Clear existing caches so we force a full rebuild
         _thread_content_cache.pop(req.project_id, None)
         _thread_content_cache_files.pop(req.project_id, None)
+        _thread_offset_index.pop(req.project_id, None)
 
         t0 = time.time()
-        cache = _build_thread_index(req.project_id, session)
+        offsets, files, total = _build_and_persist_offset_index(req.project_id, session)
         elapsed = round(time.time() - t0, 2)
 
         return {
             "project_id": req.project_id,
-            "threads_indexed": len(cache),
+            "threads_indexed": total,
+            "files_scanned": len(files),
             "elapsed_seconds": elapsed,
         }
     finally:
@@ -4474,16 +4979,34 @@ def build_thread_index(req: BuildThreadIndexRequest):
 
 @router.get("/meta-analysis/thread-index-status")
 def thread_index_status(project_id: int = Query(...)):
-    """Return current state of the in-memory thread index for a project."""
-    from .analysis import _thread_content_cache, _thread_content_cache_files
+    """Return current state of the thread index for a project."""
+    from .analysis import _thread_content_cache, _thread_offset_index, _get_index_path
 
     cache = _thread_content_cache.get(project_id)
-    indexed_files = _thread_content_cache_files.get(project_id, set())
+    offsets = _thread_offset_index.get(project_id)
+
+    # Check persisted index file on disk
+    last_built = None
+    disk_count = 0
+    idx_path = _get_index_path(project_id)
+    if idx_path.exists():
+        try:
+            disk_status = json_mod.loads(idx_path.read_text(encoding="utf-8"))
+            last_built = disk_status.get("built_at")
+            disk_count = disk_status.get("threads", 0)
+        except Exception:
+            pass
+
+    in_memory = cache is not None and bool(cache)
+    has_persisted = last_built is not None
+
     return {
         "project_id": project_id,
-        "indexed": cache is not None,
-        "threads_indexed": len(cache) if cache else 0,
-        "files_indexed": len(indexed_files),
+        "indexed": in_memory or has_persisted,
+        "in_memory": in_memory,
+        "persisted": has_persisted,
+        "threads_indexed": len(cache) if cache else (len(offsets) if offsets else disk_count),
+        "last_built": last_built,
     }
 
 
@@ -4529,6 +5052,7 @@ class DimensionCellMetaRequest(BaseModel):
     run_id: int
     model: str = "gpt-5.4-mini"
     max_workers: int = 6
+    target_only: bool = False
 
 
 def _iter_dim_entries(dim: dict):
@@ -4537,11 +5061,11 @@ def _iter_dim_entries(dim: dict):
     if ent:
         sc = dim.get("entity_score")
         if sc is None:
-            sc = dim.get("entity_scores", {}).get(ent)
+            sc = (dim.get("entity_scores") or {}).get(ent)
         if sc is not None:
             yield (ent, float(sc), dim.get("evidence", ""))
         return
-    es = dim.get("entity_scores", {})
+    es = dim.get("entity_scores") or {}
     evidence = dim.get("evidence", "")
     for ent_name, sc in es.items():
         if sc is not None:
@@ -4578,6 +5102,10 @@ def meta_dimension_cells(req: DimensionCellMetaRequest):
                 configured.append(c)
         configured_set = set(configured) if configured else None
 
+        # If target_only, restrict to just the target entity
+        if req.target_only and target:
+            configured_set = {target}
+
         # Load dimension rows
         rows = session.query(ThreadAnalysisResult).filter_by(
             analysis_run_id=req.run_id, analysis_type="dimension",
@@ -4594,7 +5122,9 @@ def meta_dimension_cells(req: DimensionCellMetaRequest):
             except Exception:
                 continue
             url_id = row.source_url.rstrip("/").split("/")[-1] if row.source_url else ""
-            for dim in result.get("dimensions", []):
+            for dim in (result.get("dimensions") or []):
+                if not isinstance(dim, dict):
+                    continue
                 name = dim.get("name", "")
                 if not name:
                     continue
@@ -4619,8 +5149,10 @@ def meta_dimension_cells(req: DimensionCellMetaRequest):
             pos = sum(1 for it in items if it["score"] > 0)
             neg = sum(1 for it in items if it["score"] < 0)
             neu = len(items) - pos - neg
-            # Take up to 60 excerpts
-            sample = items[:60]
+            # Sort by |score| descending so strongest sentiments come first
+            items.sort(key=lambda x: abs(x["score"]), reverse=True)
+            # Take up to 200 excerpts (strongest positive/negative first)
+            sample = items[:200]
             lines = "\n".join(
                 f"[{it['score']:+.1f}] [post:{it['url_id']}] {it['evidence']}"
                 for it in sample
@@ -4633,9 +5165,9 @@ def meta_dimension_cells(req: DimensionCellMetaRequest):
                     f"Evidence:\n{lines}\n\n"
                     "Return JSON:\n"
                     "{\n"
-                    '  "positive_drivers": "<1 sentence: what people praise, cite post IDs>",\n'
-                    '  "negative_drivers": "<1 sentence: what people complain about, cite post IDs>",\n'
-                    '  "pattern": "<1 sentence: notable pattern or overall takeaway>"\n'
+                    '  "positive_drivers": "<2-3 sentences: what people praise, with specific themes and cite post IDs>",\n'
+                    '  "negative_drivers": "<2-3 sentences: what people complain about, with specific themes and cite post IDs>",\n'
+                    '  "pattern": "<2-3 sentences: notable pattern or overall takeaway>"\n'
                     "}\n"
                     "If no positive/negative data, use \"N/A\"."
                 )},
@@ -4645,7 +5177,7 @@ def meta_dimension_cells(req: DimensionCellMetaRequest):
 
         raw_results = parallel_run_gpt(
             client, model_name, messages_list,
-            response_type="json", max_tokens=512,
+            response_type="json", max_tokens=1024,
             max_workers=min(req.max_workers, len(messages_list)),
         )
 
@@ -4913,6 +5445,8 @@ def meta_dimension_apply(req: DimApplyRequest):
 
             changed = False
             for dim in (result.get("dimensions") or []):
+                if not isinstance(dim, dict):
+                    continue
                 name = dim.get("name", "")
                 if name in dim_map:
                     dim["consolidated_name"] = dim_map[name]
@@ -4961,6 +5495,8 @@ def meta_dimension_apply(req: DimApplyRequest):
 class HeatmapCellBatchRequest(BaseModel):
     project_id: int
     run_id: int
+    source_level: str = "all"  # "all", "post", "comment"
+    entity_scope: str = "all"  # "all" = every entity, "target" = target company only
     model: str = "gpt-5.4-mini"
     x_mode: str = "consolidated_tags"
     max_workers: int = 6
@@ -4990,11 +5526,11 @@ def meta_heatmap_cells(req: HeatmapCellBatchRequest):
         project = session.query(Project).get(req.project_id)
         target = (project.target_company or "").strip() if project else ""
 
-        # Build entity list: target + all competitors
+        # Build entity list: target + all competitors (or target only)
         entity_list = []
         if target:
             entity_list.append(target)
-        if project:
+        if req.entity_scope != "target" and project:
             for c in project.get_competitors():
                 if c and c not in entity_list:
                     entity_list.append(c)
@@ -5009,6 +5545,7 @@ def meta_heatmap_cells(req: HeatmapCellBatchRequest):
         ).all()
 
         entity_set = set(entity_list)
+        level_filter = "thread" if req.source_level == "post" else req.source_level
         # url_scores[entity][url] = [{"score", "evidence"}]
         url_scores_by_entity: dict[str, dict[str, list[dict]]] = {e: {} for e in entity_list}
         for row in es_rows:
@@ -5017,8 +5554,12 @@ def meta_heatmap_cells(req: HeatmapCellBatchRequest):
             except Exception:
                 continue
             for it in result.get("items") or []:
+                if not isinstance(it, dict):
+                    continue
                 ent = it.get("entity", "")
                 if ent not in entity_set:
+                    continue
+                if req.source_level != "all" and it.get("source_type", "") != level_filter:
                     continue
                 sc = it.get("score")
                 if sc is not None:
@@ -5042,10 +5583,14 @@ def meta_heatmap_cells(req: HeatmapCellBatchRequest):
                 except Exception:
                     continue
                 for it in res.get("items") or []:
+                    if not isinstance(it, dict):
+                        continue
                     tag = (it.get("consolidated_tag") if use_consolidated else None) or it.get("tag", "")
                     if tag:
                         url_labels.setdefault(row.source_url, set()).add(tag)
                 for fc in res.get("flagged_comments") or []:
+                    if not isinstance(fc, dict):
+                        continue
                     topics = (fc.get("consolidated_topics") if use_consolidated else None) or fc.get("topics") or []
                     for t in topics:
                         url_labels.setdefault(row.source_url, set()).add(t)
@@ -5102,7 +5647,7 @@ def meta_heatmap_cells(req: HeatmapCellBatchRequest):
             return {"total": 0, "new": 0, "cached": 0, "message": "No matching topic data"}
 
         # 4. Check cache, skip already-generated
-        cache = _load_heatmap_cell_cache(req.run_id)
+        cache = _load_heatmap_cell_cache(req.run_id, req.source_level)
         cells_to_run = []  # [(entity, topic)]
         for (entity, topic) in cell_evidence:
             key = _heatmap_cell_key(entity, topic)
@@ -5196,7 +5741,7 @@ def meta_heatmap_cells(req: HeatmapCellBatchRequest):
                 new_count += 1
             print(f"  ✓ [{i+1}/{len(cells_to_run)}] {entity} × {topic} — {'+' if parsed.get('positive_drivers') else '✗'}pos {'+' if parsed.get('negative_drivers') else '✗'}neg")
 
-        _save_heatmap_cell_cache(req.run_id, cache)
+        _save_heatmap_cell_cache(req.run_id, cache, req.source_level)
         print(f"\nHeatmap AI complete: {new_count} new, {cached_count} cached, {len(cell_evidence)} total")
 
         return {"total": len(cell_evidence), "new": new_count, "cached": cached_count}
@@ -5216,9 +5761,7 @@ class DimensionCellTagsRequest(BaseModel):
     run_id: int
     model: str = "gpt-5.4-mini"
     max_workers: int = 6
-
-
-@router.post("/meta-analysis/dimension-cell-tags")
+    target_only: bool = False
 def meta_dimension_cell_tags(req: DimensionCellTagsRequest):
     """For every dimension x entity cell, tag each thread with 1-3 short topic labels.
 
@@ -5247,6 +5790,10 @@ def meta_dimension_cell_tags(req: DimensionCellTagsRequest):
                 configured.append(c)
         configured_set = set(configured) if configured else None
 
+        # If target_only, restrict to just the target entity
+        if req.target_only and target:
+            configured_set = {target}
+
         # Load dimension rows
         rows = session.query(ThreadAnalysisResult).filter_by(
             analysis_run_id=req.run_id, analysis_type="dimension",
@@ -5263,7 +5810,9 @@ def meta_dimension_cell_tags(req: DimensionCellTagsRequest):
             except Exception:
                 continue
             url_id = row.source_url.rstrip("/").split("/")[-1] if row.source_url else ""
-            for dim in result.get("dimensions", []):
+            for dim in (result.get("dimensions") or []):
+                if not isinstance(dim, dict):
+                    continue
                 name = dim.get("name", "")
                 if not name:
                     continue
@@ -5448,7 +5997,9 @@ def meta_dimension_pair_batch(req: DimensionPairBatchRequest):
             except Exception:
                 continue
             url_id = row.source_url.rstrip("/").split("/")[-1] if row.source_url else ""
-            for dim in result.get("dimensions", []):
+            for dim in (result.get("dimensions") or []):
+                if not isinstance(dim, dict):
+                    continue
                 name = dim.get("name", "")
                 if not name:
                     continue
@@ -5556,3 +6107,505 @@ def meta_dimension_pair_batch(req: DimensionPairBatchRequest):
         raise HTTPException(status_code=500, detail=str(e))
     finally:
         session.close()
+
+
+# ------------------------------------------------------------------
+#  Result Repair — scan, fix, and re-validate analysis result rows
+# ------------------------------------------------------------------
+
+class RepairScanRequest(BaseModel):
+    run_id: int
+
+
+class RepairFixRequest(BaseModel):
+    run_id: int
+    model: str = "gpt-5.4-mini"
+    max_workers: int = 4
+
+
+def _classify_result_row(row) -> str:
+    """Classify a ThreadAnalysisResult row's health.
+    Returns: 'ok', 'parse_error', 'bad_items', 'error_truncated', 'error_other'."""
+    if row.error and "truncated" in row.error.lower():
+        return "error_truncated"
+    if row.error:
+        return "error_other"
+    if not row.result_json or not row.result_json.strip():
+        return "parse_error"
+    try:
+        parsed = json_mod.loads(row.result_json)
+    except Exception:
+        return "parse_error"
+    if not isinstance(parsed, dict):
+        return "parse_error"
+    # Check for non-dict entries in array fields
+    for key in ("items", "comparisons", "dimensions", "flagged_comments"):
+        arr = parsed.get(key)
+        if arr is None:
+            continue
+        if not isinstance(arr, list):
+            return "bad_items"
+        if any(not isinstance(v, dict) for v in arr):
+            return "bad_items"
+    return "ok"
+
+
+@router.get("/meta-analysis/repair-scan")
+def repair_scan(run_id: int = Query(...)):
+    """Scan a run for malformed result rows and return counts by category."""
+    from ...db.models import ThreadAnalysisResult
+    session = get_session()
+    rows = session.query(ThreadAnalysisResult).filter_by(analysis_run_id=run_id).all()
+    counts = {"ok": 0, "parse_error": 0, "bad_items": 0, "error_truncated": 0, "error_other": 0}
+    sample_issues = []
+    for r in rows:
+        cat = _classify_result_row(r)
+        counts[cat] += 1
+        if cat != "ok" and len(sample_issues) < 20:
+            snippet = (r.result_json or "")[:200] if cat in ("parse_error", "bad_items") else (r.error or "")[:200]
+            sample_issues.append({
+                "id": r.id,
+                "category": cat,
+                "spec_id": r.analysis_spec_id,
+                "source_url": (r.source_url or "")[:100],
+                "snippet": snippet,
+            })
+    session.close()
+    total_bad = counts["parse_error"] + counts["bad_items"] + counts["error_truncated"] + counts["error_other"]
+    return {"total": sum(counts.values()), "ok": counts["ok"], "issues": total_bad, "breakdown": counts, "samples": sample_issues}
+
+
+@router.post("/meta-analysis/repair-fix")
+def repair_fix(req: RepairFixRequest):
+    """Attempt to repair malformed result rows.
+
+    Phase 1 — Programmatic: strip non-dict items, fix None arrays.
+    Phase 2 — LLM: send truly broken JSON to an LLM for repair.
+    Returns counts of what was fixed vs what remains broken.
+    """
+    from ...db.models import ThreadAnalysisResult
+    from ...llm.gpt_tools import get_client, run_gpt, parse_json_string
+
+    model_map = _get_model_map()
+    api_cfg = model_map.get(req.model)
+    if not api_cfg:
+        raise HTTPException(400, f"Unknown model: {req.model}. Available: {list(model_map.keys())}")
+
+    session = get_session()
+    rows = session.query(ThreadAnalysisResult).filter_by(analysis_run_id=req.run_id).all()
+
+    stats = {"total_scanned": len(rows), "already_ok": 0, "fixed_programmatic": 0, "fixed_llm": 0, "unfixable": 0}
+    unfixable_details = []
+
+    # Phase 1: Programmatic fixes
+    llm_candidates = []  # (row, raw_text) for Phase 2
+    for r in rows:
+        cat = _classify_result_row(r)
+        if cat == "ok":
+            stats["already_ok"] += 1
+            continue
+        if cat in ("error_other",):
+            # Non-truncation errors — nothing to fix
+            stats["unfixable"] += 1
+            unfixable_details.append({"id": r.id, "spec_id": r.analysis_spec_id, "reason": r.error[:200] if r.error else "unknown error"})
+            continue
+
+        raw = r.result_json or ""
+
+        # Try programmatic repair first
+        if cat == "bad_items":
+            try:
+                parsed = json_mod.loads(raw)
+                if isinstance(parsed, dict):
+                    changed = False
+                    for key in ("items", "comparisons", "dimensions", "flagged_comments"):
+                        arr = parsed.get(key)
+                        if arr is None:
+                            parsed[key] = []
+                            changed = True
+                        elif isinstance(arr, list):
+                            cleaned = [v for v in arr if isinstance(v, dict)]
+                            if len(cleaned) != len(arr):
+                                parsed[key] = cleaned
+                                changed = True
+                    if changed:
+                        r.result_json = json_mod.dumps(parsed, ensure_ascii=False)
+                        r.error = ""
+                        stats["fixed_programmatic"] += 1
+                        continue
+            except Exception:
+                pass
+            # Programmatic fix failed; fall through to LLM
+            llm_candidates.append((r, raw))
+            continue
+
+        if cat == "error_truncated":
+            # The raw response was already replaced with a structured error payload; check if there's partial content
+            raw = r.result_json or ""
+            try:
+                payload = json_mod.loads(raw) if raw.strip() else {}
+                if isinstance(payload, dict) and payload.get("finish_reason") == "length":
+                    partial = payload.get("partial_content", "")
+                    if partial:
+                        raw = partial
+            except Exception:
+                pass
+            llm_candidates.append((r, raw))
+            continue
+
+        if cat == "parse_error":
+            # Try simple JSON extraction (markdown fences, etc.)
+            if raw.strip():
+                try:
+                    # Try stripping markdown fences
+                    cleaned = raw.strip()
+                    if cleaned.startswith("```"):
+                        cleaned = cleaned.split("\n", 1)[-1]
+                    if cleaned.endswith("```"):
+                        cleaned = cleaned.rsplit("```", 1)[0]
+                    parsed = json_mod.loads(cleaned)
+                    if isinstance(parsed, dict):
+                        r.result_json = json_mod.dumps(parsed, ensure_ascii=False)
+                        r.error = ""
+                        stats["fixed_programmatic"] += 1
+                        continue
+                except Exception:
+                    pass
+            llm_candidates.append((r, raw))
+            continue
+
+    # Phase 2: LLM-assisted repair
+    if llm_candidates:
+        client = get_client(api_cfg)
+        model_name = api_cfg["deployment"]
+
+        for r, raw_text in llm_candidates:
+            if not raw_text or not raw_text.strip():
+                stats["unfixable"] += 1
+                unfixable_details.append({"id": r.id, "spec_id": r.analysis_spec_id, "reason": "empty content"})
+                continue
+            # Truncate to avoid sending enormous payloads
+            truncated_raw = raw_text[:8000]
+            try:
+                fixed = run_gpt(client, model_name, [
+                    {"role": "system", "content": (
+                        "You are a JSON repair tool. The user will provide a malformed or truncated JSON string "
+                        "that was supposed to be a valid JSON object with analysis results. "
+                        "Repair it into valid JSON. If the JSON was truncated mid-way, close all open brackets/braces "
+                        "and preserve as much data as possible. Return ONLY the repaired JSON object."
+                    )},
+                    {"role": "user", "content": truncated_raw},
+                ], response_type="json", max_tokens=8000)
+                if fixed:
+                    parsed = json_mod.loads(fixed) if isinstance(fixed, str) else fixed
+                    if isinstance(parsed, dict):
+                        # Sanitise arrays
+                        for key in ("items", "comparisons", "dimensions", "flagged_comments"):
+                            arr = parsed.get(key)
+                            if arr is None:
+                                parsed[key] = []
+                            elif isinstance(arr, list):
+                                parsed[key] = [v for v in arr if isinstance(v, dict)]
+                        r.result_json = json_mod.dumps(parsed, ensure_ascii=False)
+                        r.error = ""
+                        stats["fixed_llm"] += 1
+                        continue
+            except Exception as e:
+                logger.warning(f"LLM repair failed for row {r.id}: {e}")
+
+            stats["unfixable"] += 1
+            unfixable_details.append({"id": r.id, "spec_id": r.analysis_spec_id, "reason": "LLM repair failed"})
+
+    session.commit()
+    session.close()
+
+    return {
+        "stats": stats,
+        "unfixable": unfixable_details[:50],
+    }
+
+
+# ==================================================================
+#  Semantic Sentiment Map — ada embeddings + UMAP 3D
+# ==================================================================
+
+class BuildEmbeddingsRequest(BaseModel):
+    project_id: int
+    run_id: int
+    min_abs_score: float = 0.5
+    include_comments: bool = True
+    max_items: int = 5000  # cap to avoid excessive API cost
+
+
+class BuildUmapRequest(BaseModel):
+    run_id: int
+    n_neighbors: int = 15
+    min_dist: float = 0.1
+    sample_size: int = 3000  # for UMAP fitting if too many points
+
+
+def _semantic_map_dir(run_id: int) -> Path:
+    d = DATA_DIR / "logs" / "meta_analysis" / str(run_id) / "semantic_map"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+@router.post("/semantic-map/build-embeddings")
+def build_semantic_map_embeddings(req: BuildEmbeddingsRequest):
+    """Extract high-sentiment entity_sentiment items and generate ada embeddings.
+
+    Persists items metadata + embedding vectors to disk.
+    """
+    import re
+    import numpy as np
+    from ...db.models import ThreadAnalysisResult, Project
+
+    session = get_session()
+    try:
+        project = session.query(Project).get(req.project_id)
+        if not project:
+            raise HTTPException(404, "Project not found")
+
+        rows = session.query(ThreadAnalysisResult).filter_by(
+            analysis_run_id=req.run_id, analysis_type="entity_sentiment"
+        ).filter(
+            (ThreadAnalysisResult.error.is_(None)) | (ThreadAnalysisResult.error == "")
+        ).all()
+
+        def _extract_subreddit(url):
+            m = re.search(r'reddit\.com/r/([^/]+)', url or '')
+            return m.group(1) if m else ''
+
+        # Also grab topic tags per source_url
+        tt_rows = session.query(ThreadAnalysisResult).filter_by(
+            analysis_run_id=req.run_id, analysis_type="topic_tagging"
+        ).filter(
+            (ThreadAnalysisResult.error.is_(None)) | (ThreadAnalysisResult.error == "")
+        ).all()
+        url_topics = {}
+        for row in tt_rows:
+            try:
+                result = json_mod.loads(row.result_json) if row.result_json else {}
+            except Exception:
+                continue
+            topics = set()
+            for it in (result.get("items") or []):
+                tag = it.get("consolidated_tag") or it.get("tag", "")
+                if tag:
+                    topics.add(tag)
+            if topics:
+                url_topics[row.source_url] = sorted(topics)
+
+        # Extract items with high absolute sentiment
+        items = []
+        for row in rows:
+            try:
+                result = json_mod.loads(row.result_json) if row.result_json else {}
+            except Exception:
+                continue
+            subreddit = _extract_subreddit(row.source_url)
+            topics = url_topics.get(row.source_url, [])
+            for it in (result.get("items") or []):
+                if not isinstance(it, dict):
+                    continue
+                score = it.get("score")
+                if score is None or abs(score) < req.min_abs_score:
+                    continue
+                source_type = it.get("source_type", "thread")
+                if not req.include_comments and source_type == "comment":
+                    continue
+                entity = it.get("entity", "")
+                context = (it.get("context") or "")[:500]
+                if not entity or not context:
+                    continue
+                items.append({
+                    "entity": entity,
+                    "score": round(score, 3),
+                    "sentiment": it.get("sentiment", ""),
+                    "context": context,
+                    "source_type": source_type,
+                    "tags": it.get("tags", []),
+                    "subreddit": subreddit,
+                    "topics": topics,
+                    "source_url": row.source_url or "",
+                })
+
+        if not items:
+            return {"items": 0, "message": "No items found above threshold"}
+
+        # Cap items if too many (random sample)
+        import random
+        if len(items) > req.max_items:
+            items = random.sample(items, req.max_items)
+
+        # Generate embeddings in batches
+        from ...llm.ada_embeddings import get_embedding_list
+        texts = [it["context"] for it in items]
+        BATCH_SIZE = 100
+        all_embeddings = []
+        for i in range(0, len(texts), BATCH_SIZE):
+            batch = texts[i:i + BATCH_SIZE]
+            embs = get_embedding_list(batch)
+            all_embeddings.extend(embs)
+
+        # Save to disk
+        out_dir = _semantic_map_dir(req.run_id)
+
+        # Save metadata (items without embeddings)
+        meta_path = out_dir / "items.json"
+        meta_path.write_text(json_mod.dumps(items, ensure_ascii=False), encoding="utf-8")
+
+        # Save embeddings as numpy
+        emb_array = np.array(all_embeddings, dtype=np.float32)
+        np.save(str(out_dir / "embeddings.npy"), emb_array)
+
+        return {
+            "items": len(items),
+            "embedding_dim": emb_array.shape[1],
+            "saved_to": str(out_dir),
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(500, f"Embedding build failed: {e}")
+    finally:
+        session.close()
+
+
+@router.post("/semantic-map/build-umap")
+def build_semantic_map_umap(req: BuildUmapRequest):
+    """Run UMAP 3D projection on previously generated embeddings."""
+    import numpy as np
+
+    out_dir = _semantic_map_dir(req.run_id)
+    emb_path = out_dir / "embeddings.npy"
+    if not emb_path.exists():
+        raise HTTPException(400, "Embeddings not found. Run build-embeddings first.")
+
+    embeddings = np.load(str(emb_path))
+    n_items = embeddings.shape[0]
+
+    # UMAP
+    import umap
+    reducer = umap.UMAP(
+        n_components=3,
+        n_neighbors=min(req.n_neighbors, n_items - 1) if n_items > req.n_neighbors else max(2, n_items - 1),
+        min_dist=req.min_dist,
+        metric="cosine",
+        random_state=42,
+    )
+
+    if n_items > req.sample_size:
+        # Fit on sample, transform all
+        import random
+        indices = sorted(random.sample(range(n_items), req.sample_size))
+        sample = embeddings[indices]
+        reducer.fit(sample)
+        coords_3d = reducer.transform(embeddings)
+    else:
+        coords_3d = reducer.fit_transform(embeddings)
+
+    # Save coordinates
+    np.save(str(out_dir / "umap_3d.npy"), coords_3d.astype(np.float32))
+
+    return {
+        "items": n_items,
+        "umap_shape": list(coords_3d.shape),
+    }
+
+
+@router.get("/semantic-map/status")
+def semantic_map_status(run_id: int = Query(...)):
+    """Check whether embeddings and UMAP have been built for a run."""
+    out_dir = _semantic_map_dir(run_id)
+    has_embeddings = (out_dir / "embeddings.npy").exists()
+    has_umap = (out_dir / "umap_3d.npy").exists()
+    has_items = (out_dir / "items.json").exists()
+
+    n_items = 0
+    if has_items:
+        try:
+            items = json_mod.loads((out_dir / "items.json").read_text(encoding="utf-8"))
+            n_items = len(items)
+        except Exception:
+            pass
+
+    return {
+        "has_embeddings": has_embeddings,
+        "has_umap": has_umap,
+        "n_items": n_items,
+    }
+
+
+@router.get("/semantic-map/data")
+def semantic_map_data(
+    run_id: int = Query(...),
+    sample: int = Query(2000, description="Max points to return for plotting"),
+):
+    """Return UMAP 3D coordinates + metadata for the scatter plot.
+
+    If more points exist than `sample`, a random sample is returned.
+    """
+    import numpy as np
+    import random
+
+    out_dir = _semantic_map_dir(run_id)
+    items_path = out_dir / "items.json"
+    umap_path = out_dir / "umap_3d.npy"
+
+    if not items_path.exists() or not umap_path.exists():
+        return {"points": [], "filters": {}}
+
+    items = json_mod.loads(items_path.read_text(encoding="utf-8"))
+    coords = np.load(str(umap_path))
+
+    if len(items) != coords.shape[0]:
+        raise HTTPException(500, "Item count / UMAP coord mismatch")
+
+    # Build indices
+    indices = list(range(len(items)))
+    if len(indices) > sample:
+        indices = sorted(random.sample(indices, sample))
+
+    points = []
+    entities = set()
+    subreddits = set()
+    all_topics = set()
+    all_tags = set()
+
+    for i in indices:
+        it = items[i]
+        c = coords[i]
+        entities.add(it["entity"])
+        if it.get("subreddit"):
+            subreddits.add(it["subreddit"])
+        for t in it.get("topics", []):
+            all_topics.add(t)
+        for tag in it.get("tags", []):
+            all_tags.add(tag)
+        points.append({
+            "x": round(float(c[0]), 4),
+            "y": round(float(c[1]), 4),
+            "z": round(float(c[2]), 4),
+            "entity": it["entity"],
+            "score": it["score"],
+            "sentiment": it.get("sentiment", ""),
+            "context": it["context"],
+            "source_type": it.get("source_type", ""),
+            "subreddit": it.get("subreddit", ""),
+            "topics": it.get("topics", []),
+            "tags": it.get("tags", []),
+            "source_url": it.get("source_url", ""),
+        })
+
+    return {
+        "points": points,
+        "total_items": len(items),
+        "sampled": len(points),
+        "filters": {
+            "entities": sorted(entities),
+            "subreddits": sorted(subreddits),
+            "topics": sorted(all_topics),
+            "tags": sorted(all_tags),
+        },
+    }

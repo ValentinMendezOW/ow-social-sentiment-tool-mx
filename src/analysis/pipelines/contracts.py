@@ -107,10 +107,17 @@ class PairwiseComparisonItem(BaseModel):
     author: str = ""
     entity_a: str
     entity_b: str
-    dimension: str = "overall"
+    topics: list[str] = Field(default_factory=list)  # topic areas of the comparison
     winner: str = ""                    # entity name or "tie"
     evidence: str = ""
-    score_delta: float = 0.0            # positive = a > b
+    score_delta: float = 0.0            # intensity of difference, 0.1-1.0 in 0.1 increments; positive = a better
+    # Backward compat: old runs stored a single "dimension" string
+    dimension: str = ""
+
+    def model_post_init(self, __context):
+        """Migrate old dimension field to topics list."""
+        if self.dimension and not self.topics:
+            self.topics = [self.dimension]
 
 class PairwiseComparisonResult(BaseModel):
     """Direct comparisons between entity pairs."""
@@ -213,7 +220,7 @@ class AnalysisSpec(BaseModel):
     config: dict[str, Any] = Field(default_factory=dict)
     # type-specific config examples:
     #   identification: {"entities": ["Wells Fargo", "Chase"]}
-    #   pairwise_comparison: {"pairs": [["WF","Chase"]], "dimensions": ["UX","fees"]}
+    #   pairwise_comparison: {"pairs": [["WF","Chase"]], "dimensions": ["mobile_banking","fees"]}
     #   dimension: {"dimensions": [{"name":"Onboarding","question":"...","guidance":"..."}]}
     #   topic_tagging: {"topics": ["mobile banking","fees","customer service"]}
 
@@ -223,10 +230,18 @@ class LLMGroupSpec(BaseModel):
     model: str = "gpt-5-mini"
     analyses: list[str] = Field(default_factory=list)   # AnalysisSpec.id values
 
+class PromptLibrary(BaseModel):
+    """A named free-text prompt section shared across all analyses."""
+    id: str                              # unique key, e.g. "topics", "entities", "geography"
+    label: str = ""                      # human-readable label shown in UI
+    content: str = ""                    # free-text content injected into the system prompt
+
+
 class PipelineConfig(BaseModel):
     """Full pipeline configuration stored per project."""
     analyses: list[AnalysisSpec] = Field(default_factory=list)
     llm_groups: list[LLMGroupSpec] = Field(default_factory=list)
     prefilters: list[PrefilterSpec] = Field(default_factory=list)
+    prompt_libraries: list[PromptLibrary] = Field(default_factory=list)
     pipeline: str = "builtin"            # "builtin" or "custom:<module_name>"
     max_workers: int = 8                 # parallel LLM calls per group

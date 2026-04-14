@@ -86,6 +86,13 @@ def health():
 if FRONTEND_DIR.exists():
     app.mount("/assets", StaticFiles(directory=str(FRONTEND_DIR / "assets")), name="static")
 
+    @app.get("/", response_class=FileResponse)
+    def serve_index():
+        return FileResponse(
+            str(FRONTEND_DIR / "index.html"),
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )
+
     # SPA fallback middleware — serves index.html for non-API, non-static requests
     # that don't match any route, instead of a catch-all route that interferes
     # with FastAPI's redirect_slashes behavior.
@@ -96,5 +103,8 @@ if FRONTEND_DIR.exists():
         # If no API/static route matched (404) and it's not an /api or /assets path,
         # serve the SPA index.html
         if response.status_code == 404 and not path.startswith(("/api", "/assets")):
-            return FileResponse(str(FRONTEND_DIR / "index.html"))
+            return FileResponse(
+                str(FRONTEND_DIR / "index.html"),
+                headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+            )
         return response

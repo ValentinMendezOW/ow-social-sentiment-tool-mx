@@ -115,7 +115,7 @@ def _cache_key(text: str, model: str, system_prompt: str) -> tuple[str, str]:
 def analyze_posts(project_id: int, aspect_categories: list[str] = None,
                   project_context: str = "",
                   max_posts: int = None, batch_size: int = 20,
-                  analysis_run_id: int = None):
+                  analysis_run_id: int = None, allowed_post_ids: set[int] = None):
     """
     Run sentiment analysis on all unanalyzed posts linked to a project.
     Uses LLM cache to avoid re-analyzing identical text.
@@ -139,6 +139,8 @@ def analyze_posts(project_id: int, aspect_categories: list[str] = None,
         query = session.query(RawPost).filter(
             ~RawPost.id.in_(session.query(already.c.raw_post_id))
         )
+    if allowed_post_ids is not None:
+        query = query.filter(RawPost.id.in_(allowed_post_ids))
     if max_posts:
         query = query.limit(max_posts)
 

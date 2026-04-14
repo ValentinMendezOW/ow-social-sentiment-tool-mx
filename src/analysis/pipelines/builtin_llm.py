@@ -168,17 +168,20 @@ def _prompt_pairwise(spec: AnalysisSpec, ctx: dict) -> str:
                  for i in range(len(entities)) for j in range(i + 1, len(entities))]
     pair_str = "; ".join(f"{a} vs {b}" for a, b in pairs)
     pair_block = _tag_block("PAIRS", pair_str if pair_str else "(auto)")
-    dim_block = _tag_block("DIMENSIONS", "\n".join(dims) if dims else "(auto)")
+    dim_block = _tag_block("TOPICS", "\n".join(dims) if dims else "(auto)")
     return (
         f'## {spec.id}: Pairwise Comparisons\n'
         f'Identify any direct comparisons between these pairs:\n{pair_block}\n'
-        f'Dimensions to look for:\n{dim_block}\n'
-        f'If <DIMENSIONS> is (auto), infer dimensions from the discussion.\n'
+        f'Topics to look for:\n{dim_block}\n'
+        f'If <TOPICS> is (auto), infer topics from the discussion.\n'
         f'Return a list under "comparisons" where each item has the shared source fields plus:\n'
-        f'  - **entity_a**, **entity_b**, **dimension**\n'
+        f'  - **entity_a**, **entity_b**\n'
+        f'  - **topics**: list of topic areas this comparison covers (multi-select)\n'
         f'  - **winner**: entity name or "tie"\n'
-        f'  - **evidence**\n'
-        f'  - **score_delta**: positive means entity_a is better\n\n'
+        f'  - **evidence**: brief textual evidence from the post/comment\n'
+        f'  - **score_delta**: how strong the preference is, from 0.1 (slight) to 1.0 (decisive),\n'
+        f'    in increments of 0.1. Positive means entity_a is preferred.\n'
+        f'    This measures the INTENSITY of the comparison, not a raw sentiment score.\n\n'
         f'Produce comparisons at THREE levels:\n'
         f'  1. **thread** — overall comparisons made across the discussion.\n'
         f'  2. **poster** — comparisons stated by the original poster.\n'
@@ -394,6 +397,20 @@ def _build_system_prompt(
             example_keys.append(f'  "{s.id}": {{"items": [...]}}')
     output_example = "{\n" + ",\n".join(example_keys) + "\n}"
 
+    # Build prompt library sections (shared context for topics, entities, etc.)
+    library_block = ""
+    prompt_libraries = ctx.get("prompt_libraries", [])
+    active_libs = [lib for lib in prompt_libraries if lib.get("content", "").strip()]
+    if active_libs:
+        lib_parts = ["# SHARED REFERENCE LIBRARIES",
+                      "The following reference libraries are shared across ALL analyses below. "
+                      "Use them as default context unless an individual analysis provides its own "
+                      "overriding definitions for the same concept (analysis-specific definitions take precedence).\n"]
+        for lib in active_libs:
+            label = lib.get("label") or lib.get("id", "library")
+            lib_parts.append(f"## {label}\n{lib['content'].strip()}\n")
+        library_block = "\n".join(lib_parts) + "\n\n"
+
     return (
         "You are a rigorous expert analyst specializing in social media discourse analysis. "
         "You will receive a Reddit thread (original post + comments) and must perform "
@@ -406,6 +423,8 @@ def _build_system_prompt(
         "Set a key to **null** if the thread is genuinely not relevant to that analysis "
         "(e.g. no entities mentioned, no comparisons made). "
         "Do NOT fabricate results to fill in keys — null is the correct answer when content is irrelevant.\n\n"
+
+        + library_block +
 
         "# SHARED CONVENTIONS FOR ALL ANALYSES\n"
         "Most analyses return arrays of items. Each item MUST include these shared fields:\n"
@@ -769,12 +788,38 @@ class BuiltinLLMPipeline(PipelineBase):
         # Detect error payloads returned by run_gpt on API failures
         try:
             _quick = json.loads(raw) if isinstance(raw, str) else None
-            if isinstance(_quick, dict) and "error" in _quick and len(_quick) == 1:
-                err_msg = str(_quick["error"])[:300]
-                label = "Content-filtered" if "content management policy" in err_msg.lower() or "content filter" in err_msg.lower() else "LLM error"
-                for s in group_specs:
-                    results[orig_idx].errors[s.id] = f"{label}: {err_msg}"
-                return
+            if isinstance(_quick, dict) and "error" in _quick:
+                # Truncated output — try to salvage partial content
+                if _quick.get("finish_reason") == "length":
+                    partial = _quick.get("partial_content", "")
+                    salvaged = {}
+                    if partial:
+                        try:
+                            salvaged = parse_json_string(partial, client, config["deployment"])
+                            if not isinstance(salvaged, dict):
+                                salvaged = {}
+                        except Exception:
+                            salvaged = {}
+                    spec_ids = {s.id for s in group_specs}
+                    for key, value in salvaged.items():
+                        if key in spec_ids:
+                            results[orig_idx].results[key] = value
+                    missing = spec_ids - set(salvaged.keys())
+                    for sid in missing:
+                        results[orig_idx].errors[sid] = "Output truncated (max tokens exceeded)"
+                    if missing:
+                        logger.warning(
+                            f"Thread {results[orig_idx].thread_id}: output truncated, "
+                            f"salvaged {len(salvaged)} analyses, missing: {missing}"
+                        )
+                    return
+                # Other API errors (content filter, etc.)
+                if len(_quick) == 1:
+                    err_msg = str(_quick["error"])[:300]
+                    label = "Content-filtered" if "content management policy" in err_msg.lower() or "content filter" in err_msg.lower() else "LLM error"
+                    for s in group_specs:
+                        results[orig_idx].errors[s.id] = f"{label}: {err_msg}"
+                    return
         except (json.JSONDecodeError, TypeError):
             pass
 

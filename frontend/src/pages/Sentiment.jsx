@@ -1,5 +1,5 @@
 import { useEffect, useState, useMemo } from 'react'
-import { Row, Col, Card, Statistic, Spin, Select, Table, Tag, Radio, Tooltip, Drawer, List, Space, Collapse, Modal, Input, Button, Empty } from 'antd'
+import { Row, Col, Card, Statistic, Spin, Select, Table, Tag, Radio, Tooltip, Drawer, List, Space, Collapse, Modal, Input, Button, Empty, Segmented } from 'antd'
 import { DownloadOutlined, UnorderedListOutlined, LinkOutlined } from '@ant-design/icons'
 import ReactECharts from 'echarts-for-react'
 import { useOutletContext } from 'react-router-dom'
@@ -49,6 +49,9 @@ export default function Sentiment() {
 
   // Sentiment clusters
   const [clusters, setClusters] = useState(null)
+  const [clustersTags, setClustersTags] = useState(null)
+  const [clustersDiscovery, setClustersDiscovery] = useState(null)
+  const [clusterMethod, setClusterMethod] = useState('polarity')
   // Cluster threads drawer state
   const [clusterDrawerOpen, setClusterDrawerOpen] = useState(false)
   const [clusterDrawerTitle, setClusterDrawerTitle] = useState('')
@@ -98,7 +101,23 @@ export default function Sentiment() {
       .catch(() => setClusters(null))
   }, [runId])
 
-  // Get clusters for current primary entity and source level
+  // Fetch tag-based clusters
+  useEffect(() => {
+    if (!runId) { setClustersTags(null); return }
+    api.get('/jobs/meta-analysis/sentiment-clusters-tags', { params: { run_id: runId, source_level: sourceLevel } })
+      .then(r => setClustersTags(r.data?.entities || null))
+      .catch(() => setClustersTags(null))
+  }, [runId, sourceLevel])
+
+  // Fetch discovery clusters
+  useEffect(() => {
+    if (!runId) { setClustersDiscovery(null); return }
+    api.get('/jobs/meta-analysis/sentiment-clusters-discovery', { params: { run_id: runId, source_level: sourceLevel } })
+      .then(r => setClustersDiscovery(r.data?.entities || null))
+      .catch(() => setClustersDiscovery(null))
+  }, [runId, sourceLevel])
+
+  // Get clusters for current primary entity and source level (polarity method)
   const entityClusters = useMemo(() => {
     if (!clusters || !primaryEntity) return null
     const ec = clusters[primaryEntity]
@@ -109,6 +128,31 @@ export default function Sentiment() {
     if ((!low || !low.groups?.length) && (!high || !high.groups?.length)) return null
     return { low, high }
   }, [clusters, primaryEntity, sourceLevel])
+
+  // Get tag-based clusters for current primary entity
+  const entityClustersTags = useMemo(() => {
+    if (!clustersTags || !primaryEntity) return null
+    const ec = clustersTags[primaryEntity]
+    if (!ec || !ec.groups?.length) return null
+    return ec
+  }, [clustersTags, primaryEntity])
+
+  // Get discovery clusters for current primary entity
+  const entityClustersDiscovery = useMemo(() => {
+    if (!clustersDiscovery || !primaryEntity) return null
+    const ec = clustersDiscovery[primaryEntity]
+    if (!ec || !ec.groups?.length || ec.skipped) return null
+    return ec
+  }, [clustersDiscovery, primaryEntity])
+
+  // Determine which cluster methods have data
+  const availableClusterMethods = useMemo(() => {
+    const methods = []
+    if (entityClusters) methods.push({ label: 'Polarity', value: 'polarity' })
+    if (entityClustersTags) methods.push({ label: 'Tag-Based', value: 'tags' })
+    if (entityClustersDiscovery) methods.push({ label: 'Discovery', value: 'discovery' })
+    return methods
+  }, [entityClusters, entityClustersTags, entityClustersDiscovery])
 
   // Donut chart for primary entity distribution
   const pieOption = useMemo(() => {
@@ -386,51 +430,134 @@ export default function Sentiment() {
       </Row>
 
       {/* Sentiment Clusters */}
-      {entityClusters && (
-        <Row gutter={[16, 16]} style={{ marginBottom: 16 }}>
-          {entityClusters.low?.groups?.length > 0 && (
-            <Col span={12}>
-              <Card title={<span><span style={{ color: '#ff4d4f' }}>▼</span> Negative Sentiment Clusters ({entityClusters.low.item_count} items)</span>} size="small"
-                extra={<Button size="small" icon={<DownloadOutlined />} onClick={() => exportClustersHtml('low')}>Export HTML</Button>}>
-                <Collapse size="small" ghost items={entityClusters.low.groups.map((g, i) => ({
-                  key: i,
-                  label: <span><Tag color="red" style={{ fontSize: 10 }}>{g.count}</Tag> {g.name} <span style={{ color: '#999', fontSize: 11 }}>avg {g.avg_score?.toFixed(2)}</span></span>,
-                  children: <div>
-                    {g.summary && <div style={{ fontSize: 12, color: '#555', marginBottom: 8 }}>{g.summary}</div>}
-                    {g.sample_contexts?.map((c, ci) => <div key={ci} style={{ fontSize: 11, color: '#666', marginBottom: 4, paddingLeft: 8, borderLeft: '2px solid #ff4d4f' }}>{c}</div>)}
-                    {g.source_urls?.length > 0 && (
-                      <Button size="small" icon={<UnorderedListOutlined />} style={{ marginTop: 8 }}
-                        onClick={(e) => { e.stopPropagation(); openClusterPosts(g.name, g.source_urls) }}>
-                        View {g.source_urls.length} Threads
-                      </Button>
-                    )}
-                  </div>,
-                }))} />
-              </Card>
-            </Col>
+      {availableClusterMethods.length > 0 && (
+        <>
+          {availableClusterMethods.length > 1 && (
+            <div style={{ marginBottom: 12 }}>
+              <span style={{ fontSize: 12, color: '#888', marginRight: 8 }}>Clustering Method:</span>
+              <Segmented
+                value={availableClusterMethods.some(m => m.value === clusterMethod) ? clusterMethod : availableClusterMethods[0]?.value}
+                options={availableClusterMethods}
+                onChange={setClusterMethod}
+                size="small"
+              />
+            </div>
           )}
-          {entityClusters.high?.groups?.length > 0 && (
-            <Col span={12}>
-              <Card title={<span><span style={{ color: '#52c41a' }}>▲</span> Positive Sentiment Clusters ({entityClusters.high.item_count} items)</span>} size="small"
-                extra={<Button size="small" icon={<DownloadOutlined />} onClick={() => exportClustersHtml('high')}>Export HTML</Button>}>
-                <Collapse size="small" ghost items={entityClusters.high.groups.map((g, i) => ({
-                  key: i,
-                  label: <span><Tag color="green" style={{ fontSize: 10 }}>{g.count}</Tag> {g.name} <span style={{ color: '#999', fontSize: 11 }}>avg {g.avg_score?.toFixed(2)}</span></span>,
-                  children: <div>
-                    {g.summary && <div style={{ fontSize: 12, color: '#555', marginBottom: 8 }}>{g.summary}</div>}
-                    {g.sample_contexts?.map((c, ci) => <div key={ci} style={{ fontSize: 11, color: '#666', marginBottom: 4, paddingLeft: 8, borderLeft: '2px solid #52c41a' }}>{c}</div>)}
-                    {g.source_urls?.length > 0 && (
-                      <Button size="small" icon={<UnorderedListOutlined />} style={{ marginTop: 8 }}
-                        onClick={(e) => { e.stopPropagation(); openClusterPosts(g.name, g.source_urls) }}>
-                        View {g.source_urls.length} Threads
-                      </Button>
-                    )}
-                  </div>,
-                }))} />
-              </Card>
-            </Col>
+
+          {/* Polarity view */}
+          {(clusterMethod === 'polarity' || availableClusterMethods.length === 1 && availableClusterMethods[0]?.value === 'polarity') && entityClusters && (
+            <Row gutter={[16, 16]} style={{ marginBottom: 16 }}>
+              {entityClusters.low?.groups?.length > 0 && (
+                <Col span={12}>
+                  <Card title={<span><span style={{ color: '#ff4d4f' }}>▼</span> Negative Sentiment Clusters ({entityClusters.low.item_count} items)</span>} size="small"
+                    extra={<Button size="small" icon={<DownloadOutlined />} onClick={() => exportClustersHtml('low')}>Export HTML</Button>}>
+                    <Collapse size="small" ghost items={entityClusters.low.groups.map((g, i) => ({
+                      key: i,
+                      label: <span><Tag color="red" style={{ fontSize: 10 }}>{g.count}</Tag> {g.name} <span style={{ color: '#999', fontSize: 11 }}>avg {g.avg_score?.toFixed(2)}</span></span>,
+                      children: <div>
+                        {g.summary && <div style={{ fontSize: 12, color: '#555', marginBottom: 8 }}>{g.summary}</div>}
+                        {g.sample_contexts?.map((c, ci) => <div key={ci} style={{ fontSize: 11, color: '#666', marginBottom: 4, paddingLeft: 8, borderLeft: '2px solid #ff4d4f' }}>{c}</div>)}
+                        {g.source_urls?.length > 0 && (
+                          <Button size="small" icon={<UnorderedListOutlined />} style={{ marginTop: 8 }}
+                            onClick={(e) => { e.stopPropagation(); openClusterPosts(g.name, g.source_urls) }}>
+                            View {g.source_urls.length} Threads
+                          </Button>
+                        )}
+                      </div>,
+                    }))} />
+                  </Card>
+                </Col>
+              )}
+              {entityClusters.high?.groups?.length > 0 && (
+                <Col span={12}>
+                  <Card title={<span><span style={{ color: '#52c41a' }}>▲</span> Positive Sentiment Clusters ({entityClusters.high.item_count} items)</span>} size="small"
+                    extra={<Button size="small" icon={<DownloadOutlined />} onClick={() => exportClustersHtml('high')}>Export HTML</Button>}>
+                    <Collapse size="small" ghost items={entityClusters.high.groups.map((g, i) => ({
+                      key: i,
+                      label: <span><Tag color="green" style={{ fontSize: 10 }}>{g.count}</Tag> {g.name} <span style={{ color: '#999', fontSize: 11 }}>avg {g.avg_score?.toFixed(2)}</span></span>,
+                      children: <div>
+                        {g.summary && <div style={{ fontSize: 12, color: '#555', marginBottom: 8 }}>{g.summary}</div>}
+                        {g.sample_contexts?.map((c, ci) => <div key={ci} style={{ fontSize: 11, color: '#666', marginBottom: 4, paddingLeft: 8, borderLeft: '2px solid #52c41a' }}>{c}</div>)}
+                        {g.source_urls?.length > 0 && (
+                          <Button size="small" icon={<UnorderedListOutlined />} style={{ marginTop: 8 }}
+                            onClick={(e) => { e.stopPropagation(); openClusterPosts(g.name, g.source_urls) }}>
+                            View {g.source_urls.length} Threads
+                          </Button>
+                        )}
+                      </div>,
+                    }))} />
+                  </Card>
+                </Col>
+              )}
+            </Row>
           )}
-        </Row>
+
+          {/* Tag-based view */}
+          {clusterMethod === 'tags' && entityClustersTags && (
+            <Row gutter={[16, 16]} style={{ marginBottom: 16 }}>
+              <Col span={24}>
+                <Card title={<span>Tag-Based Sentiment Clusters ({entityClustersTags.groups.length} groups)</span>} size="small">
+                  <Collapse size="small" ghost items={entityClustersTags.groups.map((g, i) => ({
+                    key: i,
+                    label: (
+                      <span>
+                        <Tag color={g.avg_score >= 0 ? 'green' : 'red'} style={{ fontSize: 10 }}>{g.count}</Tag>
+                        {g.name}
+                        <span style={{ color: '#999', fontSize: 11, marginLeft: 8 }}>
+                          avg {g.avg_score?.toFixed(2)} · range [{g.min_score?.toFixed(2)}, {g.max_score?.toFixed(2)}]
+                        </span>
+                        {g.post_count > 0 && <Tag style={{ fontSize: 10, marginLeft: 4 }}>{g.post_count} posts</Tag>}
+                        {g.comment_count > 0 && <Tag style={{ fontSize: 10, marginLeft: 2 }}>{g.comment_count} comments</Tag>}
+                      </span>
+                    ),
+                    children: <div>
+                      {g.sample_contexts?.map((c, ci) => (
+                        <div key={ci} style={{ fontSize: 11, color: '#666', marginBottom: 4, paddingLeft: 8, borderLeft: `2px solid ${g.avg_score >= 0 ? '#52c41a' : '#ff4d4f'}` }}>{c}</div>
+                      ))}
+                      {g.source_urls?.length > 0 && (
+                        <Button size="small" icon={<UnorderedListOutlined />} style={{ marginTop: 8 }}
+                          onClick={(e) => { e.stopPropagation(); openClusterPosts(g.name, g.source_urls) }}>
+                          View {g.source_urls.length} Threads
+                        </Button>
+                      )}
+                    </div>,
+                  }))} />
+                </Card>
+              </Col>
+            </Row>
+          )}
+
+          {/* Discovery view */}
+          {clusterMethod === 'discovery' && entityClustersDiscovery && (
+            <Row gutter={[16, 16]} style={{ marginBottom: 16 }}>
+              <Col span={24}>
+                <Card title={<span>Discovery Sentiment Clusters ({entityClustersDiscovery.groups.length} clusters from {entityClustersDiscovery.item_count} sampled items)</span>} size="small">
+                  <Collapse size="small" ghost items={entityClustersDiscovery.groups.map((g, i) => ({
+                    key: i,
+                    label: (
+                      <span>
+                        <Tag color={g.polarity === 'positive' ? 'green' : g.polarity === 'negative' ? 'red' : 'orange'} style={{ fontSize: 10 }}>
+                          {g.polarity} · {g.count}
+                        </Tag>
+                        {g.name}
+                        <span style={{ color: '#999', fontSize: 11, marginLeft: 8 }}>avg {g.avg_score?.toFixed(2)}</span>
+                      </span>
+                    ),
+                    children: <div>
+                      {g.summary && <div style={{ fontSize: 12, color: '#555', marginBottom: 8 }}>{g.summary}</div>}
+                      {g.quotes?.map((q, qi) => (
+                        <div key={qi} style={{ fontSize: 11, color: '#666', marginBottom: 6, paddingLeft: 8, borderLeft: `2px solid ${g.polarity === 'positive' ? '#52c41a' : g.polarity === 'negative' ? '#ff4d4f' : '#faad14'}` }}>
+                          <div>"{q.text}"</div>
+                          {q.url && <a href={q.url} target="_blank" rel="noreferrer" style={{ fontSize: 10, color: '#1890ff' }}>Source thread</a>}
+                        </div>
+                      ))}
+                    </div>,
+                  }))} />
+                </Card>
+              </Col>
+            </Row>
+          )}
+        </>
       )}
 
       {/* Sentiment by Topic — collapsible */}

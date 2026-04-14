@@ -1,6 +1,6 @@
 import { useEffect, useState, useCallback, useMemo } from 'react'
 import { Row, Col, Card, Spin, Table, Tag, Button, Select, Radio, Empty, Space, Statistic,
-  Drawer, Typography, Divider, Checkbox, Input, Modal, List, Collapse, Tooltip } from 'antd'
+  Drawer, Typography, Divider, Checkbox, Input, InputNumber, Modal, List, Collapse, Tooltip } from 'antd'
 import { DownloadOutlined, HeatMapOutlined, SendOutlined, HistoryOutlined,
   InfoCircleOutlined, ArrowRightOutlined, LinkOutlined, RobotOutlined } from '@ant-design/icons'
 import { useOutletContext } from 'react-router-dom'
@@ -10,15 +10,19 @@ import ExportHtmlButton from '../components/ExportHtmlButton'
 
 const { Text, Paragraph } = Typography
 
-// Color scale for heatmap
+// Color scale for heatmap — distinct stepped colors for L/M/H
 function heatColor(val, max) {
   if (!val || !max) return '#fff'
   const t = Math.min(val / max, 1)
-  if (t < 0.15) return '#fff5f5'
-  if (t < 0.3) return '#fde8e8'
-  if (t < 0.5) return '#f5b7b7'
-  if (t < 0.7) return '#e88080'
-  return '#d43d3d'
+  if (t < 0.25) return '#fee2e2'    // L — light pink
+  if (t < 0.6)  return '#f97316'    // M — solid orange
+  return '#dc2626'                   // H — solid red
+}
+function heatTextColor(val, max) {
+  if (!val || !max) return '#999'
+  const t = Math.min(val / max, 1)
+  if (t < 0.25) return '#333'       // L — dark text on light bg
+  return '#fff'                      // M, H — white text on colored bg
 }
 function heatLabel(val, max) {
   if (!val) return 'L'
@@ -33,6 +37,8 @@ export default function CoMention() {
   const [loading, setLoading] = useState(false)
   const [level, setLevel] = useState('post')
   const [matrixData, setMatrixData] = useState(null)
+  const [normalized, setNormalized] = useState(false)
+  const [minMentions, setMinMentions] = useState(0)
 
   // Filters
   const [subreddits, setSubreddits] = useState([])     // full list
@@ -106,10 +112,10 @@ export default function CoMention() {
         setTopicsList(list)
         setSelTopics(list.map(t => t.name))
       }).catch(() => setTopicsList([]))
-    api.get('/jobs/meta-analysis/comention-pairs', { params: { run_id: runId } })
+    api.get('/jobs/meta-analysis/comention-pairs', { params: { run_id: runId, source_level: level === 'post+comment' || level === 'thread' ? 'all' : level } })
       .then(r => setPairComparisons(r.data?.pairs || []))
       .catch(() => setPairComparisons(null))
-  }, [runId, hasPipeline, useConsolidated])
+  }, [runId, hasPipeline, useConsolidated, level])
 
   // Build filter params
   const filterParams = useMemo(() => {
@@ -155,6 +161,45 @@ export default function CoMention() {
         if (i !== j && matrix[i][j] > mx) mx = matrix[i][j]
     return mx
   }, [matrix])
+
+  // Normalized matrix: divide each cell by diagonal of the ROW entity
+  const normMatrix = useMemo(() => {
+    if (!matrix.length) return []
+    return matrix.map((row, i) => {
+      const diag = matrix[i]?.[i] || 1
+      return row.map((val, j) => i === j ? 1 : (diag > 0 ? val / diag : 0))
+    })
+  }, [matrix])
+  const maxNormOffDiag = useMemo(() => {
+    let mx = 0.01
+    for (let i = 0; i < normMatrix.length; i++)
+      for (let j = 0; j < normMatrix.length; j++)
+        if (i !== j && normMatrix[i][j] > mx) mx = normMatrix[i][j]
+    return mx
+  }, [normMatrix])
+
+  // Filter out entities with fewer than minMentions (diagonal value)
+  const filteredIndices = useMemo(() => {
+    if (!minMentions) return entities.map((_, i) => i)
+    return entities.map((_, i) => i).filter(i => (matrix[i]?.[i] || 0) >= minMentions)
+  }, [entities, matrix, minMentions])
+  const filteredEntities = useMemo(() => filteredIndices.map(i => entities[i]), [filteredIndices, entities])
+
+  // Recompute maxOffDiag for filtered set
+  const filteredMaxOffDiag = useMemo(() => {
+    let mx = 1
+    for (const i of filteredIndices)
+      for (const j of filteredIndices)
+        if (i !== j && matrix[i]?.[j] > mx) mx = matrix[i][j]
+    return mx
+  }, [matrix, filteredIndices])
+  const filteredMaxNormOffDiag = useMemo(() => {
+    let mx = 0.01
+    for (const i of filteredIndices)
+      for (const j of filteredIndices)
+        if (i !== j && (normMatrix[i]?.[j] || 0) > mx) mx = normMatrix[i][j]
+    return mx
+  }, [normMatrix, filteredIndices])
 
   // Cell click → detail drawer (LEFT side)
   const handleCellClick = useCallback((entityA, entityB) => {
@@ -312,11 +357,19 @@ export default function CoMention() {
           {entities.length > 0 ? (
             <Card size="small" title="Co-Mentioned Entities"
               extra={<Space>
-                <Tag>{entities.length} entities</Tag>
+                <Tag>{filteredEntities.length}{filteredEntities.length < entities.length ? `/${entities.length}` : ''} entities</Tag>
+                <Text type="secondary" style={{ fontSize: 11 }}>Min mentions:</Text>
+                <InputNumber size="small" min={0} max={9999} value={minMentions}
+                  onChange={v => setMinMentions(v ?? 0)} style={{ width: 70 }} />
+                <Radio.Group size="small" value={normalized ? 'norm' : 'raw'} onChange={e => setNormalized(e.target.value === 'norm')} buttonStyle="solid">
+                  <Radio.Button value="raw">Raw Counts</Radio.Button>
+                  <Radio.Button value="norm">Normalized</Radio.Button>
+                </Radio.Group>
                 <Tag>H = High  M = Medium  L = Low</Tag>
                 <Button icon={<DownloadOutlined />} size="small" onClick={() => {
-                  const headers = ['Entity', ...entities]
-                  const rows = entities.map((e, i) => [e, ...matrix[i]])
+                  const headers = ['Entity', ...filteredEntities]
+                  const src = normalized ? normMatrix : matrix
+                  const rows = filteredIndices.map(i => [entities[i], ...filteredIndices.map(j => normalized ? (src[i]?.[j] || 0).toFixed(3) : (src[i]?.[j] || 0))])
                   downloadCSV('comention_matrix.csv', headers, rows)
                 }} />
               </Space>}>
@@ -327,47 +380,60 @@ export default function CoMention() {
                       <th style={{ padding: '6px 10px', textAlign: 'left', borderBottom: '2px solid #d4a843', minWidth: 120 }}>
                         Main Discussion Banks ↓
                       </th>
-                      {entities.map(e => (
+                      {filteredEntities.map(e => (
                         <th key={e} style={{
                           padding: '6px 8px', textAlign: 'center', borderBottom: '2px solid #d4a843',
                           minWidth: 60, maxWidth: 90, fontSize: 11, fontWeight: 600,
-                          writingMode: entities.length > 8 ? 'vertical-lr' : 'horizontal-tb',
+                          writingMode: filteredEntities.length > 8 ? 'vertical-lr' : 'horizontal-tb',
                           color: e === targetCompany ? '#d43d3d' : '#333',
                         }}>{e}</th>
                       ))}
                     </tr>
                   </thead>
                   <tbody>
-                    {entities.map((rowEntity, i) => (
+                    {filteredIndices.map(i => {
+                      const rowEntity = entities[i]
+                      return (
                       <tr key={rowEntity}>
                         <td style={{
                           padding: '6px 10px', fontWeight: 600, borderBottom: '1px solid #f0f0f0',
                           color: rowEntity === targetCompany ? '#d43d3d' : '#333', whiteSpace: 'nowrap',
                         }}>{rowEntity}</td>
-                        {entities.map((colEntity, j) => {
-                          const val = matrix[i]?.[j] || 0
+                        {filteredIndices.map(j => {
+                          const colEntity = entities[j]
+                          const rawVal = matrix[i]?.[j] || 0
+                          const normVal = normMatrix[i]?.[j] || 0
+                          const displayVal = normalized ? normVal : rawVal
+                          const displayMax = normalized ? filteredMaxNormOffDiag : filteredMaxOffDiag
                           const isDiag = i === j
                           return (
                             <td key={colEntity} style={{
                               padding: '4px 6px', textAlign: 'center', borderBottom: '1px solid #f0f0f0',
-                              background: isDiag ? '#f5f5f5' : heatColor(val, maxOffDiag),
+                              background: isDiag ? '#f5f5f5' : heatColor(displayVal, displayMax),
                               cursor: isDiag ? 'default' : 'pointer',
                               fontWeight: 600, fontSize: 12,
-                              color: isDiag ? '#999' : (val / maxOffDiag > 0.5 ? '#fff' : '#333'),
+                              color: isDiag ? '#999' : heatTextColor(displayVal, displayMax),
                               transition: 'box-shadow 0.15s',
                             }}
-                            onClick={() => !isDiag && val > 0 && handleCellClick(rowEntity, colEntity)}
-                            onMouseEnter={e => { if (!isDiag && val > 0) e.currentTarget.style.boxShadow = 'inset 0 0 0 2px #d4a843' }}
+                            onClick={() => !isDiag && rawVal > 0 && handleCellClick(rowEntity, colEntity)}
+                            onMouseEnter={e => { if (!isDiag && rawVal > 0) e.currentTarget.style.boxShadow = 'inset 0 0 0 2px #d4a843' }}
                             onMouseLeave={e => { e.currentTarget.style.boxShadow = 'none' }}
                             title={isDiag
-                              ? `${rowEntity}: mentioned in ${val} ${level}s`
-                              : `${rowEntity} + ${colEntity}: co-mentioned in ${val} ${level}s`}>
-                              {isDiag ? val : (val > 0 ? <>{heatLabel(val, maxOffDiag)} <span style={{fontSize:9,opacity:0.7}}>({val})</span></> : '')}
+                              ? `${rowEntity}: mentioned in ${rawVal} ${level}s`
+                              : `${rowEntity} + ${colEntity}: co-mentioned in ${rawVal} ${level}s${normalized ? ` (${(normVal * 100).toFixed(1)}% of ${rowEntity})` : ''}`}>
+                              {isDiag
+                                ? rawVal
+                                : (rawVal > 0
+                                  ? normalized
+                                    ? <>{heatLabel(displayVal, displayMax)} <span style={{fontSize:9,opacity:0.7}}>({(normVal * 100).toFixed(0)}%)</span></>
+                                    : <>{heatLabel(displayVal, displayMax)} <span style={{fontSize:9,opacity:0.7}}>({rawVal})</span></>
+                                  : '')}
                             </td>
                           )
                         })}
                       </tr>
-                    ))}
+                      )
+                    })}
                   </tbody>
                 </table>
               </div>

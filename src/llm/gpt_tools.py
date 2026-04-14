@@ -83,6 +83,15 @@ def run_gpt(client, model_name, messages, tools=None,
                 output = response['choices'][0]['message']['tool_calls']
             else:
                 output = response['choices'][0]['message']['content']
+                # Check if output was truncated due to max token limit
+                finish_reason = response['choices'][0].get('finish_reason', '')
+                if finish_reason == 'length':
+                    output = json.dumps({
+                        "error": "Output truncated: response hit max token limit",
+                        "finish_reason": "length",
+                        "partial_content": output or ""
+                    })
+                    if debug: print(f"WARNING: Output truncated (finish_reason=length)")
             if debug: print("Successfully got output")
 
             has_response = True

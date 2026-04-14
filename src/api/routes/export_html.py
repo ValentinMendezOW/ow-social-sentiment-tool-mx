@@ -188,7 +188,15 @@ def _safe_parse(raw_json):
         return {}
     try:
         p = json_mod.loads(raw_json)
-        return p if isinstance(p, dict) else {}
+        if not isinstance(p, dict):
+            return {}
+        for key in ("items", "comparisons", "dimensions", "flagged_comments"):
+            val = p.get(key)
+            if val is None:
+                p[key] = []
+            elif isinstance(val, list):
+                p[key] = [v for v in val if isinstance(v, dict)]
+        return p
     except Exception:
         return {}
 
@@ -289,6 +297,50 @@ def _save_and_respond(html: str, filename: str) -> dict:
     filepath.write_text(html, encoding="utf-8")
     size_kb = filepath.stat().st_size / 1024
     return {"path": str(filepath.resolve()), "filename": filename, "size_kb": round(size_kb, 1)}
+
+
+# ---- Sentiment-specific HTML wrapper (with entity tabs) ----
+
+_TAB_CSS = """
+.tab-bar{display:flex;gap:0;border-bottom:2px solid #eee;margin-bottom:16px;flex-wrap:wrap;position:sticky;top:42px;z-index:8;background:#f5f5f5;padding-top:4px}
+.tab-btn{padding:8px 16px;border:none;background:none;font-size:13px;font-weight:600;color:#888;cursor:pointer;border-bottom:3px solid transparent;transition:all .15s}
+.tab-btn:hover{color:#333}
+.tab-btn.tab-active{color:#1890ff;border-bottom-color:#1890ff}
+"""
+
+_TAB_JS = """
+document.querySelectorAll('.tab-btn').forEach(function(btn){
+  btn.addEventListener('click',function(){
+    document.querySelectorAll('.tab-btn').forEach(function(b){b.classList.remove('tab-active')});
+    document.querySelectorAll('.tab-pane').forEach(function(p){p.style.display='none'});
+    btn.classList.add('tab-active');
+    var pane=document.getElementById(btn.getAttribute('data-tab'));
+    if(pane) pane.style.display='block';
+  });
+});
+"""
+
+
+def _wrap_sentiment_html(title: str, meta_line: str, body: str) -> str:
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>{_h(title)}</title>
+<style>{_CSS}
+{_TAB_CSS}</style>
+</head>
+<body>
+<h1>{_h(title)}</h1>
+<div class="meta">{_h(meta_line)} &middot; Exported {now}</div>
+<input type="text" id="searchBox" class="search-box" placeholder="Search threads, comments, insights..." />
+{body}
+<script>{_JS}
+{_TAB_JS}</script>
+</body>
+</html>"""
 
 
 # ===================================================================
@@ -423,126 +475,294 @@ def export_overview(
 def export_sentiment(
     run_id: int = Query(...),
     project_id: int = Query(...),
-    entity: str = Query(...),
+    entity: str = Query("", description="Single entity (legacy) or empty for all"),
     source_level: str = Query("post"),
-    sample_n: int = Query(100),
+    sample_n: int = Query(60),
 ):
-    """Export Sentiment page: distribution, by-topic, clusters + AI commentary + sample threads."""
+    """Export Sentiment page: all entities in tabs — distribution, by-topic, 3 cluster methods + threads."""
+    from ...db.models import Project
+
     session = get_session()
     try:
         level_filter = "thread" if source_level == "post" else source_level
 
+        # --- Resolve entity list ---
+        project = session.query(Project).get(project_id)
+        if entity:
+            entity_list = [entity]
+        else:
+            entity_list = []
+            if project:
+                target = (project.target_company or "").strip()
+                if target:
+                    entity_list.append(target)
+                for c in (project.get_competitors() if project else []):
+                    if c and c not in entity_list:
+                        entity_list.append(c)
+            if not entity_list:
+                raise HTTPException(400, "No entities found for this project")
+
+        target_entity = entity_list[0] if entity_list else ""
+
+        # --- Load rows once ---
         es_rows = session.query(ThreadAnalysisResult).filter_by(
             analysis_run_id=run_id, analysis_type="entity_sentiment"
         ).filter((ThreadAnalysisResult.error.is_(None)) | (ThreadAnalysisResult.error == "")).all()
 
-        # Filter to entity
-        entity_items = []  # (score, sentiment, context, source_url)
-        for row in es_rows:
-            result = _safe_parse(row.result_json)
-            for it in result.get("items") or []:
-                if it.get("entity") != entity:
-                    continue
-                if source_level != "all" and it.get("source_type", "") != level_filter:
-                    continue
-                entity_items.append({
-                    "score": it.get("score", 0),
-                    "sentiment": it.get("sentiment", "neutral"),
-                    "context": it.get("context", "")[:200],
-                    "source_url": row.source_url,
-                })
-
-        # Distribution
-        dist = defaultdict(int)
-        for it in entity_items:
-            dist[it["sentiment"]] += 1
-        total = len(entity_items)
-        avg_score = sum(it["score"] for it in entity_items) / total if total else 0
-
-        parts = []
-
-        # KPIs
-        kpis = [("Total Items", total), ("Avg Score", f"{avg_score:.3f}")]
-        for lbl in ["positive", "negative", "neutral", "mixed"]:
-            if dist[lbl]:
-                kpis.append((lbl.capitalize(), dist[lbl]))
-        kpi_html = "".join(f'<div class="kpi"><div class="kpi-val" style="color:{_score_color(avg_score) if l=="Avg Score" else ""}">{v}</div><div class="kpi-label">{l}</div></div>' for l, v in kpis)
-        parts.append(f'<div class="kpi-row">{kpi_html}</div>')
-
-        # Sentiment by topic (from topic_tagging)
         tt_rows = session.query(ThreadAnalysisResult).filter_by(
             analysis_run_id=run_id, analysis_type="topic_tagging"
         ).filter((ThreadAnalysisResult.error.is_(None)) | (ThreadAnalysisResult.error == "")).all()
 
+        # Pre-parse all topic tags per URL
         url_tags = defaultdict(set)
         for row in tt_rows:
             result = _safe_parse(row.result_json)
             for it in result.get("items") or []:
+                if not isinstance(it, dict):
+                    continue
                 tag = it.get("consolidated_tag") or it.get("tag", "")
                 if tag:
                     url_tags[row.source_url].add(tag)
 
-        # Build topic→entity sentiment
-        url_entity_scores = defaultdict(list)
-        for it in entity_items:
-            url_entity_scores[it["source_url"]].append(it["score"])
+        # Pre-parse all entity items per URL
+        all_entity_items = defaultdict(list)  # entity → [{score, sentiment, context, source_url}]
+        for row in es_rows:
+            result = _safe_parse(row.result_json)
+            for it in result.get("items") or []:
+                if not isinstance(it, dict):
+                    continue
+                ent = it.get("entity", "")
+                if not ent or ent not in entity_list:
+                    continue
+                if source_level != "all" and it.get("source_type", "") != level_filter:
+                    continue
+                all_entity_items[ent].append({
+                    "score": it.get("score", 0) or 0,
+                    "sentiment": it.get("sentiment", "neutral"),
+                    "context": (it.get("context", "") or "")[:200],
+                    "source_url": row.source_url,
+                })
 
-        topic_sent = defaultdict(lambda: {"scores": [], "labels": defaultdict(int)})
-        for url, tags in url_tags.items():
-            scores = url_entity_scores.get(url, [])
-            if not scores:
-                continue
-            avg = sum(scores) / len(scores)
-            for tag in tags:
-                topic_sent[tag]["scores"].extend(scores)
-                lbl = "positive" if avg > 0.3 else "negative" if avg < -0.3 else "neutral"
-                topic_sent[tag]["labels"][lbl] += 1
+        # --- Load cluster data (all 3 methods) ---
+        polarity_data = _load_meta_json(run_id, "sentiment_clusters.json") or {}
+        tags_data = _load_meta_json(run_id, "sentiment_clusters_tags.json") or {}
+        discovery_data = _load_meta_json(run_id, "sentiment_clusters_discovery.json") or {}
 
-        top_topics = sorted(topic_sent.items(), key=lambda x: -len(x[1]["scores"]))[:25]
-        if top_topics:
-            topic_rows = ""
-            for tag, d in top_topics:
-                avg = sum(d["scores"]) / len(d["scores"]) if d["scores"] else 0
-                cnt = len(d["scores"])
-                topic_rows += (f'<tr><td>{_h(tag)}</td><td>{cnt}</td><td>{_score_badge(avg)}</td>'
-                               f'<td>{_sentiment_bar(d["labels"].get("positive",0), d["labels"].get("negative",0), d["labels"].get("neutral",0))}</td></tr>')
-            parts.append(f'<div class="section"><h3>Sentiment by Topic</h3>'
-                         f'<table><tr><th>Topic</th><th>Mentions</th><th>Avg Score</th><th>Distribution</th></tr>{topic_rows}</table></div>')
+        # --- Collect all cluster-related thread URLs for batch fetch ---
+        cluster_thread_urls = set()
+        for ent_name in entity_list:
+            # Polarity cluster URLs
+            ent_pol = polarity_data.get(ent_name, {})
+            for bucket_key in [f"post_low", f"post_high", f"comment_low", f"comment_high"]:
+                bucket = ent_pol.get(bucket_key, {})
+                for g in bucket.get("groups", []):
+                    for u in g.get("source_urls", [])[:10]:
+                        cluster_thread_urls.add(u)
+            # Tag-based cluster URLs
+            ent_tags = tags_data.get(ent_name, {})
+            for g in ent_tags.get("groups", []):
+                for u in g.get("source_urls", [])[:10]:
+                    cluster_thread_urls.add(u)
+            # Discovery cluster URLs (in quotes)
+            ent_disc = discovery_data.get(ent_name, {})
+            for g in ent_disc.get("groups", []):
+                for q in g.get("quotes", []):
+                    u = q.get("url", "")
+                    if u:
+                        cluster_thread_urls.add(u)
 
-        # Sentiment clusters (AI commentary)
-        cluster_data = _load_meta_json(run_id, "sentiment_clusters.json")
-        if cluster_data:
-            ent_clusters = cluster_data.get(entity, {})
+        # Also sample threads per entity
+        entity_sample_urls = {}
+        for ent_name in entity_list:
+            ent_urls = list({it["source_url"] for it in all_entity_items.get(ent_name, [])})
+            entity_sample_urls[ent_name] = random.sample(ent_urls, min(sample_n, len(ent_urls))) if ent_urls else []
+            cluster_thread_urls.update(entity_sample_urls[ent_name])
+
+        # Batch fetch all thread contents
+        print(f"[sentiment export] Fetching {len(cluster_thread_urls)} thread contents...")
+        all_thread_data = _fetch_thread_contents(session, project_id, list(cluster_thread_urls))
+
+        # === Build per-entity HTML tabs ===
+        tab_headers = []
+        tab_bodies = []
+
+        for ent_idx, ent_name in enumerate(entity_list):
+            is_target = ent_name == target_entity
+            tab_id = f"ent-{ent_idx}"
+            active_cls = " tab-active" if ent_idx == 0 else ""
+            star = " ★" if is_target else ""
+            tab_headers.append(f'<button class="tab-btn{active_cls}" data-tab="{tab_id}">{_h(ent_name)}{star}</button>')
+
+            entity_items = all_entity_items.get(ent_name, [])
+            total = len(entity_items)
+            avg_score = sum(it["score"] for it in entity_items) / total if total else 0
+
+            # Distribution
+            dist = defaultdict(int)
+            for it in entity_items:
+                dist[it["sentiment"]] += 1
+
+            parts = []
+
+            # KPIs
+            kpis = [("Total Items", total), ("Avg Score", f"{avg_score:.3f}")]
+            for lbl in ["positive", "negative", "neutral", "mixed"]:
+                if dist[lbl]:
+                    kpis.append((lbl.capitalize(), dist[lbl]))
+            kpi_html = "".join(
+                f'<div class="kpi"><div class="kpi-val" style="color:{_score_color(avg_score) if l=="Avg Score" else ""}">{v}</div>'
+                f'<div class="kpi-label">{l}</div></div>' for l, v in kpis)
+            parts.append(f'<div class="kpi-row">{kpi_html}</div>')
+
+            # Sentiment bar
+            parts.append(f'<div class="section"><h3>Sentiment Distribution</h3>'
+                         f'{_sentiment_bar(dist.get("positive",0), dist.get("negative",0), dist.get("neutral",0), dist.get("mixed",0))}</div>')
+
+            # Sentiment by topic
+            url_entity_scores = defaultdict(list)
+            for it in entity_items:
+                url_entity_scores[it["source_url"]].append(it["score"])
+
+            topic_sent = defaultdict(lambda: {"scores": [], "labels": defaultdict(int)})
+            for url, tags in url_tags.items():
+                scores = url_entity_scores.get(url, [])
+                if not scores:
+                    continue
+                avg = sum(scores) / len(scores)
+                for tag in tags:
+                    topic_sent[tag]["scores"].extend(scores)
+                    lbl = "positive" if avg > 0.3 else "negative" if avg < -0.3 else "neutral"
+                    topic_sent[tag]["labels"][lbl] += 1
+
+            top_topics = sorted(topic_sent.items(), key=lambda x: -len(x[1]["scores"]))[:25]
+            if top_topics:
+                topic_rows = ""
+                for tag, d in top_topics:
+                    avg_t = sum(d["scores"]) / len(d["scores"]) if d["scores"] else 0
+                    cnt = len(d["scores"])
+                    topic_rows += (f'<tr><td>{_h(tag)}</td><td>{cnt}</td><td>{_score_badge(avg_t)}</td>'
+                                   f'<td>{_sentiment_bar(d["labels"].get("positive",0), d["labels"].get("negative",0), d["labels"].get("neutral",0))}</td></tr>')
+                parts.append(f'<div class="section"><h3>Sentiment by Topic</h3>'
+                             f'<table><tr><th>Topic</th><th>Mentions</th><th>Avg Score</th><th>Distribution</th></tr>{topic_rows}</table></div>')
+
+            # =============================================
+            #  CLUSTERS — all 3 methods
+            # =============================================
+
+            # --- 1) Polarity clusters ---
+            ent_pol = polarity_data.get(ent_name, {})
+            has_polarity = False
             level_key = source_level if source_level != "all" else "post"
             for polarity, pol_label, pol_color in [("low", "Negative", "#ff4d4f"), ("high", "Positive", "#52c41a")]:
-                bucket = ent_clusters.get(f"{level_key}_{polarity}", {})
+                bucket = ent_pol.get(f"{level_key}_{polarity}", {})
                 groups = bucket.get("groups", [])
                 if not groups:
                     continue
+                has_polarity = True
                 group_items = []
                 for g in groups:
                     inner = f'<div style="font-size:12px;color:#555;margin-bottom:6px">{_h(g.get("summary",""))}</div>'
                     for ctx in g.get("sample_contexts", [])[:5]:
                         inner += f'<div style="font-size:11px;color:#666;padding:2px 8px;margin-bottom:3px;border-left:3px solid {pol_color}">{_h(ctx)}</div>'
+                    # Render cluster threads
+                    g_urls = g.get("source_urls", [])[:10]
+                    if g_urls:
+                        inner += f'<details style="margin-top:8px"><summary style="font-size:11px;color:#1a0dab;cursor:pointer">View {len(g_urls)} source threads</summary>'
+                        for u in g_urls:
+                            inner += _thread_card(all_thread_data.get(u), u)
+                        inner += '</details>'
                     header = (f'{_score_badge(g.get("avg_score"), None)} '
                               f'<span class="badge" style="background:{pol_color};color:#fff">{g.get("count",0)}</span> {_h(g.get("name",""))}')
                     group_items.append(_collapsible(header, inner))
                 parts.append(f'<div class="section"><h3 style="color:{pol_color}">{"&#9660;" if polarity=="low" else "&#9650;"} {pol_label} Sentiment Clusters ({bucket.get("item_count",0)} items)</h3>'
                              f'{"".join(group_items)}</div>')
 
-        # Sample threads
-        entity_urls = list({it["source_url"] for it in entity_items})
-        sample_urls = random.sample(entity_urls, min(sample_n, len(entity_urls))) if entity_urls else []
-        thread_data = _fetch_thread_contents(session, project_id, sample_urls)
-        thread_cards = "".join(_thread_card(thread_data.get(u), u) for u in sample_urls)
-        parts.append(f'<div class="section"><h2>Sample Threads ({len(sample_urls)})</h2>{thread_cards}</div>')
+            # --- 2) Tag-based clusters ---
+            ent_tags_cl = tags_data.get(ent_name, {})
+            tag_groups = ent_tags_cl.get("groups", [])
+            if tag_groups:
+                group_items = []
+                for g in tag_groups:
+                    avg_g = g.get("avg_score", 0) or 0
+                    gc = g.get("count", 0)
+                    pc = g.get("post_count", 0)
+                    cc = g.get("comment_count", 0)
+                    min_s = g.get("min_score", 0)
+                    max_s = g.get("max_score", 0)
 
-        html = _wrap_html(
-            f"Sentiment — {entity} (Run #{run_id})",
-            f"{total:,} items &middot; avg {avg_score:+.3f} &middot; {source_level}-level",
-            "\n".join(parts),
+                    inner = ""
+                    for ctx in g.get("sample_contexts", [])[:5]:
+                        pol_c = _score_color(avg_g)
+                        inner += f'<div style="font-size:11px;color:#666;padding:2px 8px;margin-bottom:3px;border-left:3px solid {pol_c}">{_h(ctx)}</div>'
+                    g_urls = g.get("source_urls", [])[:10]
+                    if g_urls:
+                        inner += f'<details style="margin-top:8px"><summary style="font-size:11px;color:#1a0dab;cursor:pointer">View {len(g_urls)} source threads</summary>'
+                        for u in g_urls:
+                            inner += _thread_card(all_thread_data.get(u), u)
+                        inner += '</details>'
+
+                    header = (f'{_score_badge(avg_g)} '
+                              f'<span class="badge" style="background:#eee;color:#333">{gc}</span> {_h(g.get("name",""))} '
+                              f'<span style="font-size:10px;color:#888">range [{min_s:+.1f}, {max_s:+.1f}] · {pc} posts · {cc} comments</span>')
+                    group_items.append(_collapsible(header, inner))
+                parts.append(f'<div class="section"><h3>&#128278; Tag-Based Clusters ({len(tag_groups)} groups)</h3>'
+                             f'{"".join(group_items)}</div>')
+
+            # --- 3) Discovery / Map-Refine clusters ---
+            ent_disc = discovery_data.get(ent_name, {})
+            disc_groups = ent_disc.get("groups", [])
+            if disc_groups:
+                group_items = []
+                for g in disc_groups:
+                    avg_g = g.get("avg_score", 0) or 0
+                    gc = g.get("count", 0)
+                    pol = g.get("polarity", "mixed")
+                    pol_colors = {"negative": "#ff4d4f", "positive": "#52c41a", "mixed": "#faad14"}
+                    pol_c = pol_colors.get(pol, "#888")
+                    summary = g.get("summary", "")
+
+                    inner = f'<div style="font-size:12px;color:#555;margin-bottom:6px">{_h(summary)}</div>'
+                    for q in g.get("quotes", [])[:5]:
+                        q_text = q.get("text", "") if isinstance(q, dict) else str(q)
+                        q_url = q.get("url", "") if isinstance(q, dict) else ""
+                        inner += f'<div style="font-size:11px;color:#666;padding:2px 8px;margin-bottom:3px;border-left:3px solid {pol_c}">'
+                        inner += f'&ldquo;{_h(q_text)}&rdquo;'
+                        if q_url:
+                            inner += f' <a href="{_h(q_url)}" target="_blank" style="font-size:10px;color:#1a0dab">[source]</a>'
+                            td = all_thread_data.get(q_url)
+                            if td:
+                                inner += _thread_card(td, q_url)
+                        inner += '</div>'
+
+                    header = (f'{_score_badge(avg_g)} '
+                              f'<span class="badge" style="background:{pol_c};color:#fff">{pol} · {gc}</span> {_h(g.get("name",""))}')
+                    group_items.append(_collapsible(header, inner))
+                item_count = ent_disc.get("item_count", sum(g.get("count", 0) for g in disc_groups))
+                parts.append(f'<div class="section"><h3>&#128270; Discovery Clusters ({item_count} items, {len(disc_groups)} groups)</h3>'
+                             f'{"".join(group_items)}</div>')
+
+            # --- Sample threads ---
+            s_urls = entity_sample_urls.get(ent_name, [])
+            if s_urls:
+                thread_cards = "".join(_thread_card(all_thread_data.get(u), u) for u in s_urls)
+                parts.append(f'<div class="section"><h2>Sample Threads ({len(s_urls)})</h2>{thread_cards}</div>')
+
+            display = "block" if ent_idx == 0 else "none"
+            tab_bodies.append(f'<div class="tab-pane" id="{tab_id}" style="display:{display}">{"".join(parts)}</div>')
+
+        # === Assemble tabbed HTML ===
+        tab_bar = f'<div class="tab-bar">{"".join(tab_headers)}</div>'
+        tab_content = "\n".join(tab_bodies)
+
+        overall_total = sum(len(v) for v in all_entity_items.values())
+        body = f'{tab_bar}\n{tab_content}'
+
+        html = _wrap_sentiment_html(
+            f"Sentiment & Rating — Run #{run_id}",
+            f"{overall_total:,} items &middot; {len(entity_list)} entities &middot; {source_level}-level",
+            body,
         )
-        return _save_and_respond(html, f"sentiment_{entity.replace(' ','_')}_run{run_id}.html")
+        return _save_and_respond(html, f"sentiment_all_run{run_id}.html")
     finally:
         session.close()
 

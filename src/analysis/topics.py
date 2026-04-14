@@ -442,7 +442,7 @@ Assess the sentiment *toward the assigned topic* (not overall post sentiment).""
 
 
 def classify_posts_llm(project_id: int, batch_size: int = 20, project_context: str = "",
-                       analysis_run_id: int = None):
+                       analysis_run_id: int = None, allowed_post_ids: set[int] = None):
     """Classify posts into LLM-discovered topics."""
     session = get_session()
     topics = session.query(Topic).filter_by(project_id=project_id, source="llm").all()
@@ -457,20 +457,22 @@ def classify_posts_llm(project_id: int, batch_size: int = 20, project_context: s
     # For a new run, classify ALL posts (no skip logic)
     if analysis_run_id:
         from ..db.models import ScrapeJob
-        posts = (
+        query = (
             session.query(RawPost)
             .join(ScrapeJob, RawPost.scrape_job_id == ScrapeJob.id)
             .filter(ScrapeJob.project_id == project_id)
-            .all()
         )
     else:
         # Legacy: skip already-classified
         already = session.query(PostTopic.raw_post_id).filter(
             PostTopic.topic_id.in_([t.id for t in topics])
         ).subquery()
-        posts = session.query(RawPost).filter(
+        query = session.query(RawPost).filter(
             ~RawPost.id.in_(session.query(already.c.raw_post_id))
-        ).all()
+        )
+    if allowed_post_ids is not None:
+        query = query.filter(RawPost.id.in_(allowed_post_ids))
+    posts = query.all()
 
     if not posts:
         logger.info("All posts already classified.")

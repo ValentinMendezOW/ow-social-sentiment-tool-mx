@@ -4,7 +4,7 @@ import {
   DashboardOutlined, LineChartOutlined, MessageOutlined,
   SettingOutlined, SmileOutlined, HeatMapOutlined, BranchesOutlined,
   ApartmentOutlined, TeamOutlined, BulbOutlined, SwapOutlined,
-  FundProjectionScreenOutlined, RadarChartOutlined
+  FundProjectionScreenOutlined, RadarChartOutlined, DotChartOutlined
 } from '@ant-design/icons'
 import { Outlet, useNavigate, useLocation } from 'react-router-dom'
 import TopicFilterSidebar from './TopicFilterSidebar'
@@ -24,6 +24,7 @@ const menuItems = [
   { key: '/analysis/entities', icon: <TeamOutlined />, label: 'Entities' },
   { key: '/analysis/insights', icon: <BulbOutlined />, label: 'Insights' },
   { key: '/analysis/comparison', icon: <SwapOutlined />, label: 'Period Comparison' },
+  { key: '/analysis/semantic-map', icon: <DotChartOutlined />, label: 'Semantic Map' },
   { key: '/posts', icon: <MessageOutlined />, label: 'Posts' },
   { key: '/dashboard', icon: <FundProjectionScreenOutlined />, label: 'Pipeline Dashboard' },
   { key: '/config', icon: <SettingOutlined />, label: 'Configuration' },

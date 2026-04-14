@@ -82,17 +82,18 @@ export default function HeatMap() {
   // Batch generate state
   const [batchGenerating, setBatchGenerating] = useState(false)
   const [batchResult, setBatchResult] = useState(null)
+  const [entityScope, setEntityScope] = useState('all')
 
   // Load all cached insights on mount/runId change
   useEffect(() => {
     if (!runId) return
-    api.get('/analysis/heatmap-cell-insight', { params: { run_id: runId } })
+    api.get('/analysis/heatmap-cell-insight', { params: { run_id: runId, source_level: sourceLevel } })
       .then(r => {
         const map = {}
         for (const it of (r.data?.insights || [])) map[it.key] = it
         setAllInsights(map)
       }).catch(() => {})
-  }, [runId])
+  }, [runId, sourceLevel])
 
   const openCellDrawer = useCallback((entity, topic) => {
     setDrawerEntity(entity)
@@ -105,10 +106,10 @@ export default function HeatMap() {
     setCellInsight(null)
 
     // Fetch cached insight
-    api.get('/analysis/heatmap-cell-insight', { params: { run_id: runId, entity, topic } })
+    api.get('/analysis/heatmap-cell-insight', { params: { run_id: runId, entity, topic, source_level: sourceLevel } })
       .then(r => setCellInsight(r.data?.insight || null))
       .catch(() => {})
-  }, [runId])
+  }, [runId, sourceLevel])
 
   // Fetch posts when drawer filters change
   useEffect(() => {
@@ -140,7 +141,7 @@ export default function HeatMap() {
     api.post('/analysis/heatmap-cell-insight', {
       run_id: runId, project_id: projectId, entity: drawerEntity, topic: drawerTopic,
       x_mode: xMode, model: insightModel, force,
-    }, { timeout: 120000 })
+    }, { timeout: 180000 })
       .then(r => {
         setCellInsight(r.data)
         // Update allInsights map
@@ -207,6 +208,7 @@ export default function HeatMap() {
       min: isScore ? -1 : 0,
       max: isScore ? 1 : (maxVal || 1),
       calculable: true, orient: 'horizontal', left: 'center', top: 0,
+      dimension: 2,
       inRange: isScore
         ? { color: ['#ff4d4f', '#fff5e0', '#52c41a'] }
         : { color: ['#fff5e0', '#d4a843', '#8b6914'] },
@@ -324,19 +326,24 @@ export default function HeatMap() {
                     })
                     downloadCSV('heatmap.csv', headers, rows)
                   }} />
-                <Tooltip title="Generate AI comments for all cells (uses LLM)">
+                <Select value={entityScope} onChange={setEntityScope} style={{ width: 130 }} size="small"
+                  options={[
+                    { value: 'all', label: 'All Entities' },
+                    { value: 'target', label: 'Target Only' },
+                  ]} />
+                <Tooltip title={`Generate AI comments for ${entityScope === 'target' ? 'target entity' : 'all entities'} × topic cells (uses LLM)`}>
                   <Button icon={<RobotOutlined />} size="small" type={Object.keys(allInsights).length > 0 ? 'text' : 'primary'}
                     loading={batchGenerating}
                     onClick={() => {
                       setBatchGenerating(true)
                       setBatchResult(null)
                       api.post('/jobs/meta-analysis/heatmap-cells', {
-                        project_id: projectId, run_id: runId, x_mode: xMode, model: insightModel,
-                      }).then(r => {
+                        project_id: projectId, run_id: runId, x_mode: xMode, model: insightModel, source_level: sourceLevel, entity_scope: entityScope,
+                      }, { timeout: 600000 }).then(r => {
                         setBatchResult(r.data)
                         message.success(`Generated ${r.data.new} new cell insights (${r.data.cached} cached)`)
                         // Reload cached insights
-                        api.get('/analysis/heatmap-cell-insight', { params: { run_id: runId } })
+                        api.get('/analysis/heatmap-cell-insight', { params: { run_id: runId, source_level: sourceLevel } })
                           .then(r2 => {
                             const map = {}
                             for (const it of (r2.data?.insights || [])) map[it.key] = it

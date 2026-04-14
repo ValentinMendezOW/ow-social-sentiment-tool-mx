@@ -9,7 +9,8 @@ import {
   RocketOutlined, DeleteOutlined, CheckOutlined, CloseOutlined,
   EyeOutlined, SearchOutlined, MinusCircleOutlined, EditOutlined,
   DownloadOutlined, UploadOutlined, BranchesOutlined, InfoCircleOutlined,
-  PauseCircleOutlined, MoreOutlined, ExportOutlined, ClearOutlined
+  PauseCircleOutlined, MoreOutlined, ExportOutlined, ClearOutlined,
+  ToolOutlined
 } from '@ant-design/icons'
 import { useOutletContext } from 'react-router-dom'
 import api from '../api/client'
@@ -2337,12 +2338,12 @@ const OUTPUT_STRUCTURE_HINTS = {
   "identification": {
     "items": [
       {
-        "source_type": "thread",  // "thread" | "poster" | "comment"
+        "source_type": "thread",  // options are "thread" | "poster" | "comment"
         "comment_id": "",
         "author": "",
-        "entities": [{"name": "Wells Fargo", "role": "subject", "confidence": 0.95}],
+        "entities": [{"name": "ABC", "role": "subject", "confidence": 0.95}],
         "topics": ["mobile banking", "fees"],
-        "entity_topics": {"Wells Fargo": ["mobile banking"], "Chase": ["fees"]}
+        "entity_topics": {"ABD": ["mobile banking"], "Chase": ["fees"]}
       }
     ]
   }
@@ -2388,10 +2389,10 @@ const OUTPUT_STRUCTURE_HINTS = {
         "author": "user123",
         "entity_a": "Wells Fargo",
         "entity_b": "Chase",
-        "dimension": "customer service",
+        "topics": ["customer_service", "dispute_resolution"],  // multi-select topic areas
         "winner": "Chase",
         "evidence": "User says Chase resolved issue faster",
-        "score_delta": 0.5
+        "score_delta": 0.5  // intensity 0.1-1.0 in 0.1 increments; positive = entity_a better
       }
     ]
   }
@@ -2898,10 +2899,17 @@ function PairwiseResultView({ result }) {
   const cols = [
     { title: 'A', dataIndex: 'entity_a', width: 120 },
     { title: 'B', dataIndex: 'entity_b', width: 120 },
-    { title: 'Dimension', dataIndex: 'dimension', width: 120 },
+    { title: 'Topics', width: 160,
+      render: (_, r) => {
+        const topics = r.topics || (r.dimension ? [r.dimension] : [])
+        return topics.length > 0
+          ? <Space size={2} wrap>{topics.map(t => <Tag key={t} style={{ fontSize: 10 }}>{t}</Tag>)}</Space>
+          : <Text type="secondary">—</Text>
+      }
+    },
     { title: 'Winner', dataIndex: 'winner', width: 120,
       render: v => <Text strong>{v}</Text> },
-    { title: 'Delta', dataIndex: 'score_delta', width: 70,
+    { title: 'Intensity', dataIndex: 'score_delta', width: 80,
       render: v => <Text style={{ color: v > 0 ? '#52c41a' : v < 0 ? '#ff4d4f' : undefined }}>{v > 0 ? '+' : ''}{v}</Text> },
     { title: 'Evidence', dataIndex: 'evidence', ellipsis: true },
   ]
@@ -3069,7 +3077,7 @@ function AnalysisTab({ selectedProject, projects, loadProjects }) {
   const [suggestRunning, setSuggestRunning] = useState(false)
 
   // --- Modular Pipeline Config State ---
-  const [pipelineConfig, setPipelineConfig] = useState({ analyses: [], llm_groups: [], pipeline: 'builtin' })
+  const [pipelineConfig, setPipelineConfig] = useState({ analyses: [], llm_groups: [], prompt_libraries: [], pipeline: 'builtin' })
   const [pipelineDirty, setPipelineDirty] = useState(false)
   const [pipelineRunning, setPipelineRunning] = useState(false)
   const [pipelineStatus, setPipelineStatus] = useState({ state: 'idle', progress: 0, total: 0 })
@@ -3085,9 +3093,9 @@ function AnalysisTab({ selectedProject, projects, loadProjects }) {
   const [defaultPrompts, setDefaultPrompts] = useState({})
   const [promptsLoading, setPromptsLoading] = useState(false)
   const [usePreview, setUsePreview] = useState(false)
-  const [tagFilter, setTagFilter] = useState([])  // selected TagDefinition IDs
   const [availableTags, setAvailableTags] = useState([])  // [{id, name, total_matched}]
   const [sampleSize, setSampleSize] = useState(0)  // 0 = all threads
+  const [pipelinePromptPreview, setPipelinePromptPreview] = useState(null)  // null or [{group_id, model, analyses, system_prompt}]
 
   const project = projects?.find(p => p.id === selectedProject)
 
@@ -3188,9 +3196,6 @@ function AnalysisTab({ selectedProject, projects, loadProjects }) {
 
   const handleExportAnalysisConfig = () => {
     if (!selectedProject) { message.warning('Select a project first'); return }
-    const tagNames = tagFilter
-      .map(id => (availableTags.find(t => t.id === id) || {}).name)
-      .filter(Boolean)
     const payload = {
       version: 1,
       project_id: selectedProject,
@@ -3211,8 +3216,6 @@ function AnalysisTab({ selectedProject, projects, loadProjects }) {
       },
       run_options: {
         use_preview: !!usePreview,
-        tag_filter_ids: tagFilter,
-        tag_filter_names: tagNames,
       },
       project: {
         analysis_guidance: guidance || '',
@@ -3248,22 +3251,13 @@ function AnalysisTab({ selectedProject, projects, loadProjects }) {
         setUsePreview(!!cfg.run_options.use_preview)
       }
 
-      if (cfg?.run_options?.tag_filter_names?.length) {
-        const idByName = new Map((availableTags || []).map(t => [String(t.name || '').toLowerCase(), t.id]))
-        const ids = cfg.run_options.tag_filter_names
-          .map(n => idByName.get(String(n || '').toLowerCase()))
-          .filter(v => v != null)
-        setTagFilter(ids)
-      } else if (cfg?.run_options?.tag_filter_ids?.length) {
-        setTagFilter(cfg.run_options.tag_filter_ids)
-      }
-
       const importedPipeline = cfg?.modular?.pipeline_config
       if (importedPipeline?.analyses && importedPipeline?.llm_groups) {
         const normalized = {
           analyses: importedPipeline.analyses || [],
           llm_groups: importedPipeline.llm_groups || [],
           prefilters: importedPipeline.prefilters || [],
+          prompt_libraries: importedPipeline.prompt_libraries || [],
           pipeline: importedPipeline.pipeline || 'builtin',
           max_workers: importedPipeline.max_workers || 8,
         }
@@ -3429,6 +3423,7 @@ function AnalysisTab({ selectedProject, projects, loadProjects }) {
         analyses: cfg.analyses || [],
         llm_groups: cfg.llm_groups || [{ id: 1, model: 'gpt-5-mini', analyses: [] }],
         prefilters: cfg.prefilters || [],
+        prompt_libraries: cfg.prompt_libraries || [],
         pipeline: cfg.pipeline || 'builtin',
         max_workers: cfg.max_workers || 8,
       })
@@ -3581,6 +3576,51 @@ function AnalysisTab({ selectedProject, projects, loadProjects }) {
     })
   }
 
+  // Prompt Library CRUD
+  const DEFAULT_LIBRARIES = [
+    { id: 'topics', label: 'Topics / Tags', content: '' },
+    { id: 'entities', label: 'Entities', content: '' },
+  ]
+  const addLibrary = () => {
+    const ids = (pipelineConfig.prompt_libraries || []).map(l => l.id)
+    let idx = 1
+    while (ids.includes(`library_${idx}`)) idx++
+    updatePipelineConfig({
+      prompt_libraries: [...(pipelineConfig.prompt_libraries || []), { id: `library_${idx}`, label: `Library ${idx}`, content: '' }],
+    })
+  }
+  const updateLibrary = (libId, updates) => {
+    updatePipelineConfig({
+      prompt_libraries: (pipelineConfig.prompt_libraries || []).map(l => l.id === libId ? { ...l, ...updates } : l),
+    })
+  }
+  const removeLibrary = (libId) => {
+    updatePipelineConfig({
+      prompt_libraries: (pipelineConfig.prompt_libraries || []).filter(l => l.id !== libId),
+    })
+  }
+  const initDefaultLibraries = () => {
+    const existing = (pipelineConfig.prompt_libraries || []).map(l => l.id)
+    const toAdd = DEFAULT_LIBRARIES.filter(d => !existing.includes(d.id))
+    if (toAdd.length > 0) {
+      updatePipelineConfig({
+        prompt_libraries: [...(pipelineConfig.prompt_libraries || []), ...toAdd],
+      })
+    }
+  }
+
+  // Preview combined pipeline prompt(s)
+  const handlePreviewPipelinePrompt = async () => {
+    if (!selectedProject) { message.warning('Select a project first'); return }
+    if (pipelineDirty) await savePipelineConfig()
+    try {
+      const res = await api.get(`/jobs/pipeline-prompt-preview/${selectedProject}`)
+      setPipelinePromptPreview(res.data.groups || [])
+    } catch {
+      message.error('Failed to preview pipeline prompt')
+    }
+  }
+
   // Run modular pipeline
   const handleRunPipeline = async (overrides = {}) => {
     if (!selectedProject) { message.warning('Select a project first'); return }
@@ -3594,7 +3634,6 @@ function AnalysisTab({ selectedProject, projects, loadProjects }) {
         project_id: selectedProject,
         run_name: pipelineRunName || '',
         use_preview: usePreview,
-        tag_filter: tagFilter,
         sample_size: overrides.sample_size ?? sampleSize,
         continue_run_id: overrides.continue_run_id ?? 0,
       })
@@ -3627,7 +3666,6 @@ function AnalysisTab({ selectedProject, projects, loadProjects }) {
         classic_steps: hasClassic ? steps : [],
         use_llm_topics: false,
         use_preview: usePreview,
-        tag_filter: tagFilter,
         sample_size: overrides.sample_size ?? sampleSize,
         continue_run_id: overrides.continue_run_id ?? 0,
       })
@@ -3712,25 +3750,7 @@ function AnalysisTab({ selectedProject, projects, loadProjects }) {
         </div>
       )}
 
-      <Card size="small" style={{ marginBottom: 12 }}>
-        <Space wrap align="center" style={{ width: '100%', justifyContent: 'space-between' }}>
-          <div>
-            <Text strong>Thread Tag Filter</Text>
-            <div><Text type="secondary" style={{ fontSize: 12 }}>Applied to modular pipeline runs from this page.</Text></div>
-          </div>
-          <Select size="small" mode="multiple" allowClear
-            placeholder="Filter by tags"
-            style={{ minWidth: 280 }}
-            value={tagFilter}
-            onChange={setTagFilter}
-            options={availableTags.map(t => ({
-              value: t.id,
-              label: `${t.name} (${t.total_matched})`,
-            }))}
-          />
-        </Space>
-      </Card>
-      {/* 2. Modular Analysis Pipeline */}
+      {/* Modular Analysis Pipeline */}
       <Card size="small" style={{ marginBottom: 16 }}
         title="Modular Analysis Pipeline"
         extra={
@@ -3762,6 +3782,52 @@ function AnalysisTab({ selectedProject, projects, loadProjects }) {
           Configure which analyses to run per thread. Group analyses into LLM calls and choose a model per group.
           Each thread is sent once per group, with all grouped analyses combined into a single prompt.
         </Paragraph>
+
+        {/* Prompt Libraries — shared context for all analyses */}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
+          <Text strong>Prompt Libraries <Text type="secondary" style={{ fontWeight: 'normal', fontSize: 12 }}>(shared context for all analyses)</Text></Text>
+          <Space size={4}>
+            {(pipelineConfig.prompt_libraries || []).length === 0 && (
+              <Button size="small" onClick={initDefaultLibraries}>Add Defaults</Button>
+            )}
+            <Button size="small" icon={<PlusOutlined />} onClick={addLibrary}>Add Library</Button>
+          </Space>
+        </div>
+        <Paragraph type="secondary" style={{ fontSize: 11, marginBottom: 8 }}>
+          Define shared topics, entities, or other reference context here. These are injected into every LLM call
+          as shared context. Use free text — you can specify whether tags are strict or just suggestions.
+          Analysis-specific prompt overrides take precedence over these shared definitions.
+        </Paragraph>
+        {(pipelineConfig.prompt_libraries || []).map(lib => (
+          <Card key={lib.id} size="small" style={{ marginBottom: 8, background: '#f9f0ff', borderColor: '#d3adf7' }}
+            title={
+              <Input size="small" style={{ width: 220, fontWeight: 600 }}
+                value={lib.label || lib.id}
+                onChange={e => updateLibrary(lib.id, { label: e.target.value })}
+                placeholder="Library name"
+              />
+            }
+            extra={
+              <Button size="small" danger icon={<DeleteOutlined />}
+                onClick={() => removeLibrary(lib.id)} />
+            }
+          >
+            <Input.TextArea
+              rows={4}
+              value={lib.content || ''}
+              onChange={e => updateLibrary(lib.id, { content: e.target.value })}
+              placeholder={
+                lib.id === 'topics'
+                  ? 'e.g. Use these topic tags when classifying threads:\n- Mobile Banking\n- Customer Service\n- Fees & Pricing\n\nThese are suggestions — the LLM may propose additional tags if meaningful.'
+                  : lib.id === 'entities'
+                  ? 'e.g. The following entities (companies/brands) are of interest:\n- Wells Fargo (aliases: WF, WellsFargo)\n- Chase (aliases: JPMorgan Chase)\n\nAlways use the canonical name above.'
+                  : 'Free-text reference content shared with all analyses...'
+              }
+              style={{ fontFamily: 'Consolas, monospace', fontSize: 12 }}
+            />
+          </Card>
+        ))}
+        {(pipelineConfig.prompt_libraries || []).length > 0 && <div style={{ marginBottom: 16 }} />}
 
         {/* Analysis Types */}
         <Text strong style={{ display: 'block', marginBottom: 8 }}>Analysis Types</Text>
@@ -4139,6 +4205,13 @@ function AnalysisTab({ selectedProject, projects, loadProjects }) {
             ]}} trigger={['click']}>
               <Button size="large" icon={<MoreOutlined />} />
             </Dropdown>
+            <Tooltip title="Preview the full system prompt(s) that will be sent to the LLM">
+              <Button size="large" icon={<EyeOutlined />}
+                onClick={handlePreviewPipelinePrompt}
+                disabled={!selectedProject || pipelineConfig.analyses.filter(a => a.enabled).length === 0}>
+                Preview Prompt
+              </Button>
+            </Tooltip>
           </Space>
         </Space>
       </Card>
@@ -4247,6 +4320,42 @@ function AnalysisTab({ selectedProject, projects, loadProjects }) {
         destroyOnClose
       >
         {pipelineResults && <PipelineResultsViewer data={pipelineResults} />}
+      </Modal>
+
+      {/* Pipeline Prompt Preview Modal */}
+      <Modal
+        open={pipelinePromptPreview !== null}
+        onCancel={() => setPipelinePromptPreview(null)}
+        footer={null}
+        width={800}
+        title={<Text strong>Pipeline System Prompt Preview</Text>}
+        destroyOnClose
+      >
+        {pipelinePromptPreview && pipelinePromptPreview.length === 0 && (
+          <Alert message="No enabled analyses found. Enable at least one analysis type to preview the prompt." type="warning" showIcon />
+        )}
+        {pipelinePromptPreview && pipelinePromptPreview.map((g, i) => (
+          <div key={g.group_id} style={{ marginBottom: i < pipelinePromptPreview.length - 1 ? 24 : 0 }}>
+            <Space style={{ marginBottom: 8 }}>
+              <Tag color="blue">Group {g.group_id}</Tag>
+              <Tag>{g.model}</Tag>
+              <Text type="secondary" style={{ fontSize: 12 }}>Analyses: {g.analyses.join(', ')}</Text>
+            </Space>
+            <pre style={{
+              background: '#f5f5f5', padding: 16, borderRadius: 6,
+              whiteSpace: 'pre-wrap', wordBreak: 'break-word',
+              fontFamily: 'Consolas, monospace', fontSize: 12,
+              maxHeight: '60vh', overflow: 'auto',
+              border: '1px solid #d9d9d9',
+            }}>
+              {g.system_prompt}
+            </pre>
+          </div>
+        ))}
+        <Paragraph type="secondary" style={{ fontSize: 11, marginTop: 8 }}>
+          This is the system prompt sent to the LLM for each thread. Each LLM group sends one combined prompt with all its analyses.
+          Edit individual analysis prompts, prompt libraries, or analysis guidance to change the combined result.
+        </Paragraph>
       </Modal>
     </div>
   )
@@ -4814,6 +4923,7 @@ function MetaAnalysisConfigTab({ selectedProject, contextProjectId, contextRunId
   // Dimension cell meta-analysis
   const [dimCellLoading, setDimCellLoading] = useState(false)
   const [dimCellResult, setDimCellResult] = useState(null)
+  const [dimCellTargetOnly, setDimCellTargetOnly] = useState(false)
 
   // Dimension cell tags meta-analysis
   const [dimTagsLoading, setDimTagsLoading] = useState(false)
@@ -4829,6 +4939,10 @@ function MetaAnalysisConfigTab({ selectedProject, contextProjectId, contextRunId
   const [indexLoading, setIndexLoading] = useState(false)
   const [indexStatus, setIndexStatus] = useState(null)
 
+  // Semantic map (ada embeddings + UMAP)
+  const [semanticLoading, setSemanticLoading] = useState(false)
+  const [semanticStatus, setSemanticStatus] = useState(null)
+
   // Last-run timestamps
   const [status, setStatus] = useState({})
 
@@ -4841,6 +4955,14 @@ function MetaAnalysisConfigTab({ selectedProject, contextProjectId, contextRunId
   const [batchSelected, setBatchSelected] = useState([])
   const [batchRunning, setBatchRunning] = useState(false)
   const [batchProgress, setBatchProgress] = useState(null)
+
+  // Repair scan/fix
+  const [repairScan, setRepairScan] = useState(null)  // {total, ok, issues, breakdown, samples}
+  const [repairLoading, setRepairLoading] = useState(false)
+  const [repairFixResult, setRepairFixResult] = useState(null)  // {stats, unfixable}
+
+  // Heatmap entity scope
+  const [heatmapEntityScope, setHeatmapEntityScope] = useState('all')
 
   const fetchStatus = useCallback((rid) => {
     if (!rid) return
@@ -4879,6 +5001,14 @@ function MetaAnalysisConfigTab({ selectedProject, contextProjectId, contextRunId
       .then(r => setIndexStatus(r.data))
       .catch(() => setIndexStatus(null))
   }, [selectedProject])
+
+  // Fetch semantic map status when run changes
+  useEffect(() => {
+    if (!selectedRunId) return
+    api.get('/jobs/semantic-map/status', { params: { run_id: selectedRunId } })
+      .then(r => setSemanticStatus(r.data))
+      .catch(() => setSemanticStatus(null))
+  }, [selectedRunId])
 
   const runAction = async (url, setLoading, setResult) => {
     if (!selectedRunId) { message.warning('Select a run first'); return }
@@ -4959,11 +5089,22 @@ function MetaAnalysisConfigTab({ selectedProject, contextProjectId, contextRunId
     { key: 'summarize', label: 'Cross-Thread Summarization', hasLLM: true },
     { key: 'comparison', label: 'Comparison Context', hasLLM: true },
     { key: 'keyword_cleanup', label: 'Keyword Cleanup', hasLLM: true },
-    { key: 'sentiment_cluster', label: 'Sentiment Clustering', hasLLM: true },
-    { key: 'comention_pairs', label: 'Co-Mention Pairs', hasLLM: true },
+    { key: 'sentiment_cluster', label: 'Sentiment Clustering (Polarity)', hasLLM: true },
+    { key: 'sentiment_cluster_tags_post', label: 'Sentiment Clustering (Tags) — Post', hasLLM: true },
+    { key: 'sentiment_cluster_tags_comment', label: 'Sentiment Clustering (Tags) — Comment', hasLLM: true },
+    { key: 'sentiment_cluster_tags_all', label: 'Sentiment Clustering (Tags) — All', hasLLM: true },
+    { key: 'sentiment_cluster_discovery_post', label: 'Sentiment Clustering (Discovery) — Post', hasLLM: true },
+    { key: 'sentiment_cluster_discovery_comment', label: 'Sentiment Clustering (Discovery) — Comment', hasLLM: true },
+    { key: 'sentiment_cluster_discovery_all', label: 'Sentiment Clustering (Discovery) — All', hasLLM: true },
+    { key: 'comention_pairs_post', label: 'Co-Mention Pairs — Post', hasLLM: true },
+    { key: 'comention_pairs_comment', label: 'Co-Mention Pairs — Comment', hasLLM: true },
+    { key: 'comention_pairs_all', label: 'Co-Mention Pairs — All', hasLLM: true },
     { key: 'dimension_cells', label: 'Dimension Cell Summaries + Tags', hasLLM: true },
-    { key: 'heatmap_cells', label: 'Heatmap Cell Insights (Target)', hasLLM: true },
+    { key: 'heatmap_cells_post', label: 'Heatmap Cell Insights — Post', hasLLM: true },
+    { key: 'heatmap_cells_comment', label: 'Heatmap Cell Insights — Comment', hasLLM: true },
+    { key: 'heatmap_cells_all', label: 'Heatmap Cell Insights — All', hasLLM: true },
     { key: 'thread_index', label: 'Thread Content Index', hasLLM: false },
+    { key: 'semantic_map', label: 'Semantic Map (Ada Embeddings + UMAP)', hasLLM: false },
     { key: 'backfill_dates', label: 'Backfill Dates', hasLLM: false },
   ]
 
@@ -4987,27 +5128,48 @@ function MetaAnalysisConfigTab({ selectedProject, contextProjectId, contextRunId
             project_id: selectedProject, run_id: selectedRunId,
             max_items: clusterMaxItems, model: metaModel, max_workers: metaWorkers,
           }, { timeout: 300000 })
-        } else if (key === 'comention_pairs') {
+        } else if (key.startsWith('sentiment_cluster_tags_')) {
+          const sl = key.replace('sentiment_cluster_tags_', '')
+          await api.post('/jobs/meta-analysis/sentiment-cluster-tags', {
+            project_id: selectedProject, run_id: selectedRunId,
+            source_level: sl, model: metaModel, max_workers: metaWorkers,
+          }, { timeout: 300000 })
+        } else if (key.startsWith('sentiment_cluster_discovery_')) {
+          const sl = key.replace('sentiment_cluster_discovery_', '')
+          await api.post('/jobs/meta-analysis/sentiment-cluster-discovery', {
+            project_id: selectedProject, run_id: selectedRunId,
+            source_level: sl, sample_size: 300, batch_size: 50,
+            model: metaModel, max_workers: metaWorkers,
+          }, { timeout: 600000 })
+        } else if (key.startsWith('comention_pairs_')) {
+          const sl = key.replace('comention_pairs_', '')
           await api.post('/jobs/meta-analysis/comention-pairs', {
             project_id: selectedProject, run_id: selectedRunId,
-            max_contexts: pairMaxContexts, model: metaModel, max_workers: metaWorkers,
+            source_level: sl, max_contexts: pairMaxContexts, model: metaModel, max_workers: metaWorkers,
           }, { timeout: 300000 })
         } else if (key === 'dimension_cells') {
           await api.post('/jobs/meta-analysis/dimension-cells', {
             project_id: selectedProject, run_id: selectedRunId,
-            model: metaModel, max_workers: metaWorkers,
+            model: metaModel, max_workers: metaWorkers, target_only: dimCellTargetOnly,
           }, { timeout: 300000 })
           await api.post('/jobs/meta-analysis/dimension-cell-tags', {
             project_id: selectedProject, run_id: selectedRunId,
-            model: metaModel, max_workers: metaWorkers,
+            model: metaModel, max_workers: metaWorkers, target_only: dimCellTargetOnly,
           }, { timeout: 300000 })
-        } else if (key === 'heatmap_cells') {
+        } else if (key.startsWith('heatmap_cells_')) {
+          const sl = key.replace('heatmap_cells_', '')
           await api.post('/jobs/meta-analysis/heatmap-cells', {
             project_id: selectedProject, run_id: selectedRunId,
-            model: metaModel, max_workers: metaWorkers,
-          }, { timeout: 300000 })
+            source_level: sl, entity_scope: heatmapEntityScope, model: metaModel, max_workers: metaWorkers,
+          }, { timeout: 600000 })
         } else if (key === 'thread_index') {
           await api.post('/jobs/meta-analysis/build-thread-index', { project_id: selectedProject }, { timeout: 120000 })
+        } else if (key === 'semantic_map') {
+          await api.post('/jobs/semantic-map/build-embeddings', {
+            project_id: selectedProject, run_id: selectedRunId,
+            min_abs_score: 0.5, include_comments: true, max_items: 5000,
+          }, { timeout: 300000 })
+          await api.post('/jobs/semantic-map/build-umap', { run_id: selectedRunId }, { timeout: 120000 })
         } else if (key === 'backfill_dates') {
           await api.post('/jobs/meta-analysis/backfill-dates', { project_id: selectedProject, run_id: selectedRunId })
         }
@@ -5065,6 +5227,79 @@ function MetaAnalysisConfigTab({ selectedProject, contextProjectId, contextRunId
         <Text type="secondary">Workers:</Text>
         <InputNumber size="small" min={1} max={20} value={metaWorkers} onChange={v => setMetaWorkers(v ?? 6)} style={{ width: 65 }} />
       </Space>
+
+      {/* Data Quality / Repair Card */}
+      <Card size="small" style={{ marginBottom: 16, borderColor: repairScan?.issues > 0 ? '#faad14' : '#d9d9d9' }}
+        title={<span>Data Quality {repairScan && (
+          repairScan.issues > 0
+            ? <Tag color="warning" style={{ marginLeft: 8 }}>{repairScan.issues} issues</Tag>
+            : <Tag color="success" style={{ marginLeft: 8 }}>All OK</Tag>
+        )}</span>}
+        extra={<Space>
+          <Button size="small" icon={<SearchOutlined />} loading={repairLoading}
+            disabled={!selectedRunId}
+            onClick={async () => {
+              setRepairLoading(true); setRepairScan(null); setRepairFixResult(null)
+              try {
+                const r = await api.get('/jobs/meta-analysis/repair-scan', { params: { run_id: selectedRunId } })
+                setRepairScan(r.data)
+              } catch { message.error('Failed to scan results') }
+              setRepairLoading(false)
+            }}>Scan</Button>
+          {repairScan?.issues > 0 && (
+            <Button size="small" type="primary" icon={<ToolOutlined />} loading={repairLoading}
+              onClick={async () => {
+                setRepairLoading(true); setRepairFixResult(null)
+                try {
+                  const r = await api.post('/jobs/meta-analysis/repair-fix', {
+                    run_id: selectedRunId, model: metaModel, max_workers: metaWorkers,
+                  }, { timeout: 300000 })
+                  setRepairFixResult(r.data)
+                  // Re-scan to update counts
+                  const s = await api.get('/jobs/meta-analysis/repair-scan', { params: { run_id: selectedRunId } })
+                  setRepairScan(s.data)
+                  message.success(`Repair complete: ${r.data?.stats?.fixed_programmatic || 0} programmatic + ${r.data?.stats?.fixed_llm || 0} LLM fixes`)
+                } catch { message.error('Repair failed') }
+                setRepairLoading(false)
+              }}>Repair</Button>
+          )}
+        </Space>}>
+        {!repairScan && <Paragraph type="secondary" style={{ fontSize: 12, margin: 0 }}>Scan a run to check for malformed result rows (truncated output, bad JSON, etc.).</Paragraph>}
+        {repairScan && (
+          <div>
+            <Space wrap style={{ marginBottom: repairScan.samples?.length ? 8 : 0 }}>
+              <Text style={{ fontSize: 12 }}>Total: {repairScan.total}</Text>
+              <Tag color="green">{repairScan.ok} OK</Tag>
+              {repairScan.breakdown.parse_error > 0 && <Tag color="red">{repairScan.breakdown.parse_error} parse errors</Tag>}
+              {repairScan.breakdown.bad_items > 0 && <Tag color="orange">{repairScan.breakdown.bad_items} bad items</Tag>}
+              {repairScan.breakdown.error_truncated > 0 && <Tag color="volcano">{repairScan.breakdown.error_truncated} truncated</Tag>}
+              {repairScan.breakdown.error_other > 0 && <Tag color="default">{repairScan.breakdown.error_other} other errors</Tag>}
+            </Space>
+            {repairScan.samples?.length > 0 && (
+              <Table size="small" dataSource={repairScan.samples} rowKey="id" pagination={false}
+                style={{ fontSize: 11 }}
+                columns={[
+                  { title: 'Category', dataIndex: 'category', width: 110, render: v => <Tag color={v === 'parse_error' ? 'red' : v === 'bad_items' ? 'orange' : v === 'error_truncated' ? 'volcano' : 'default'}>{v}</Tag> },
+                  { title: 'Spec', dataIndex: 'spec_id', width: 130 },
+                  { title: 'URL', dataIndex: 'source_url', ellipsis: true },
+                  { title: 'Snippet', dataIndex: 'snippet', ellipsis: true, width: 250 },
+                ]}
+              />
+            )}
+          </div>
+        )}
+        {repairFixResult && (
+          <Alert type="info" showIcon style={{ marginTop: 8 }}
+            message={`Fixed ${repairFixResult.stats.fixed_programmatic} programmatically + ${repairFixResult.stats.fixed_llm} via LLM. ${repairFixResult.stats.unfixable} unfixable.`}
+            description={repairFixResult.unfixable?.length > 0 ? (
+              <div style={{ fontSize: 11, marginTop: 4 }}>
+                {repairFixResult.unfixable.slice(0, 10).map((u, i) => (
+                  <div key={i}><Text code>{u.spec_id}</Text> — {u.reason}</div>
+                ))}
+              </div>
+            ) : null} />
+        )}
+      </Card>
 
       <div style={{ display: 'flex', gap: 16 }}>
         {/* Cross-Thread Summarization */}
@@ -5342,36 +5577,82 @@ function MetaAnalysisConfigTab({ selectedProject, contextProjectId, contextRunId
         </Card>
       </div>
 
-      {/* Sentiment Clustering */}
+      {/* Sentiment Clustering — 3 methods */}
       <div style={{ marginTop: 16 }}>
-        <Card size="small" title={<span>Sentiment Clustering {promptEditBtn('sentiment_cluster', 'stage1_system', 'Clustering Prompt')}{promptEditBtn('sentiment_cluster', 'stage2_system', 'Summary Prompt')}{lastRun('sentiment_clusters') && <div>{lastRun('sentiment_clusters')}</div>}</span>}
-          extra={<Space>
-            <Text type="secondary" style={{ fontSize: 11 }}>Max items:</Text>
-            <InputNumber size="small" min={50} max={1000} value={clusterMaxItems} onChange={v => setClusterMaxItems(v ?? 400)} style={{ width: 70 }} />
-            <Button type="primary" size="small" icon={<ThunderboltOutlined />}
-              loading={clusterLoading} disabled={!selectedRunId}
-              onClick={async () => {
-                if (!selectedRunId) { message.warning('Select a run first'); return }
-                setClusterLoading(true)
-                try {
-                  const r = await api.post('/jobs/meta-analysis/sentiment-cluster', {
-                    project_id: selectedProject, run_id: selectedRunId,
-                    max_items: clusterMaxItems, model: metaModel, max_workers: metaWorkers,
-                  }, { timeout: 300000 })
-                  setClusterResult(r.data)
-                  message.success('Clustering complete — view results in Sentiment & Rating tab')
-                  fetchStatus(selectedRunId)
-                } catch { message.error('Clustering failed') }
-                finally { setClusterLoading(false) }
-              }}>Cluster</Button>
-          </Space>}>
-          <Paragraph type="secondary" style={{ fontSize: 12 }}>
-            Groups extreme-sentiment items (score {'<'} -0.3 or {'>'} 0.3) into thematic clusters per entity, for both post and comment levels.
-            Results appear in the Sentiment &amp; Rating page.
-          </Paragraph>
-          {clusterResult && <Tag color="green" style={{ fontSize: 10 }}>
-            {clusterResult.saved_as ? `Saved: ${clusterResult.saved_as}` : 'Complete — view in Sentiment & Rating'}
-          </Tag>}
+        <Card size="small" title="Sentiment Clustering">
+          <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
+            {/* Method 1: Polarity (existing) */}
+            <Card size="small" type="inner" title={<span>Polarity-Based {promptEditBtn('sentiment_cluster', 'stage1_system', 'Clustering Prompt')}{promptEditBtn('sentiment_cluster', 'stage2_system', 'Summary Prompt')}</span>} style={{ flex: 1, minWidth: 280 }}
+              extra={<Space>
+                <InputNumber size="small" min={50} max={1000} value={clusterMaxItems} onChange={v => setClusterMaxItems(v ?? 400)} style={{ width: 70 }} addonBefore="Max" />
+                <Button type="primary" size="small" icon={<ThunderboltOutlined />}
+                  loading={clusterLoading} disabled={!selectedRunId}
+                  onClick={async () => {
+                    if (!selectedRunId) { message.warning('Select a run first'); return }
+                    setClusterLoading(true)
+                    try {
+                      const r = await api.post('/jobs/meta-analysis/sentiment-cluster', {
+                        project_id: selectedProject, run_id: selectedRunId,
+                        max_items: clusterMaxItems, model: metaModel, max_workers: metaWorkers,
+                      }, { timeout: 300000 })
+                      setClusterResult(r.data)
+                      message.success('Polarity clustering complete')
+                      fetchStatus(selectedRunId)
+                    } catch { message.error('Clustering failed') }
+                    finally { setClusterLoading(false) }
+                  }}>Run</Button>
+              </Space>}>
+              <Paragraph type="secondary" style={{ fontSize: 11, marginBottom: 4 }}>
+                Splits items into positive/negative, then LLM discovers thematic groups within each.
+              </Paragraph>
+              {clusterResult && <Tag color="green" style={{ fontSize: 10 }}>Done</Tag>}
+            </Card>
+
+            {/* Method 2: Tag-based */}
+            <Card size="small" type="inner" title="Tag-Based" style={{ flex: 1, minWidth: 280 }}
+              extra={<Button type="primary" size="small" icon={<ThunderboltOutlined />}
+                loading={clusterLoading} disabled={!selectedRunId}
+                onClick={async () => {
+                  if (!selectedRunId) { message.warning('Select a run first'); return }
+                  setClusterLoading(true)
+                  try {
+                    await api.post('/jobs/meta-analysis/sentiment-cluster-tags', {
+                      project_id: selectedProject, run_id: selectedRunId,
+                      model: metaModel, max_workers: metaWorkers,
+                    }, { timeout: 300000 })
+                    message.success('Tag-based clustering complete')
+                    fetchStatus(selectedRunId)
+                  } catch { message.error('Tag clustering failed') }
+                  finally { setClusterLoading(false) }
+                }}>Run</Button>}>
+              <Paragraph type="secondary" style={{ fontSize: 11, marginBottom: 4 }}>
+                Groups by entity-sentiment tags (LLM consolidates near-duplicates), then computes avg sentiment per tag.
+              </Paragraph>
+            </Card>
+
+            {/* Method 3: Discovery */}
+            <Card size="small" type="inner" title="Discovery (Map-Refine)" style={{ flex: 1, minWidth: 280 }}
+              extra={<Button type="primary" size="small" icon={<ThunderboltOutlined />}
+                loading={clusterLoading} disabled={!selectedRunId}
+                onClick={async () => {
+                  if (!selectedRunId) { message.warning('Select a run first'); return }
+                  setClusterLoading(true)
+                  try {
+                    await api.post('/jobs/meta-analysis/sentiment-cluster-discovery', {
+                      project_id: selectedProject, run_id: selectedRunId,
+                      sample_size: 300, batch_size: 50,
+                      model: metaModel, max_workers: metaWorkers,
+                    }, { timeout: 600000 })
+                    message.success('Discovery clustering complete')
+                    fetchStatus(selectedRunId)
+                  } catch { message.error('Discovery clustering failed') }
+                  finally { setClusterLoading(false) }
+                }}>Run</Button>}>
+              <Paragraph type="secondary" style={{ fontSize: 11, marginBottom: 4 }}>
+                Samples high-sentiment items and sequentially refines clusters across batches. Keeps representative quotes.
+              </Paragraph>
+            </Card>
+          </div>
         </Card>
       </div>
 
@@ -5386,22 +5667,63 @@ function MetaAnalysisConfigTab({ selectedProject, contextProjectId, contextRunId
                 const r = await api.post('/jobs/meta-analysis/build-thread-index', {
                   project_id: selectedProject,
                 }, { timeout: 120000 })
-                setIndexStatus({ indexed: true, threads_indexed: r.data.threads_indexed, files_indexed: 0 })
-                message.success(`Indexed ${r.data.threads_indexed.toLocaleString()} threads in ${r.data.elapsed_seconds}s`)
+                setIndexStatus({ indexed: true, in_memory: true, persisted: true, threads_indexed: r.data.threads_indexed, last_built: new Date().toISOString() })
+                message.success(`Indexed ${r.data.threads_indexed.toLocaleString()} threads (${r.data.files_scanned} files) in ${r.data.elapsed_seconds}s`)
               } catch { message.error('Index build failed') }
               finally { setIndexLoading(false) }
             }}>Build Index</Button>}>
           <Paragraph type="secondary" style={{ fontSize: 12 }}>
-            Pre-loads all scraped posts &amp; comments from staging into an in-memory index.
-            This makes viewing original thread content in Co-Mention and other pages instant instead of scanning large files each time.
+            Builds a persistent URL lookup index from all scraped posts &amp; comments in staging.
+            The index is saved to disk and auto-loaded on demand, so it survives server restarts.
           </Paragraph>
           {indexStatus && indexStatus.indexed && (
-            <Tag color="green" style={{ fontSize: 10 }}>
-              {indexStatus.threads_indexed.toLocaleString()} threads cached
-            </Tag>
+            <Space direction="vertical" size={4}>
+              <Tag color="green" style={{ fontSize: 10 }}>
+                {indexStatus.threads_indexed.toLocaleString()} threads indexed
+                {indexStatus.last_built && ` · built ${new Date(indexStatus.last_built).toLocaleString()}`}
+              </Tag>
+              <Space size={8}>
+                {indexStatus.persisted && <Tag color="blue" style={{ fontSize: 10 }}>Persisted to disk</Tag>}
+                {indexStatus.in_memory && <Tag color="cyan" style={{ fontSize: 10 }}>In memory</Tag>}
+                {indexStatus.persisted && !indexStatus.in_memory && <Tag color="default" style={{ fontSize: 10 }}>Will auto-load on first use</Tag>}
+              </Space>
+            </Space>
           )}
           {indexStatus && !indexStatus.indexed && (
             <Tag color="default" style={{ fontSize: 10 }}>Not built yet</Tag>
+          )}
+        </Card>
+      </div>
+
+      {/* Co-Mention Pair Comparison */}
+      <div style={{ marginTop: 16 }}>
+        <Card size="small" title="Semantic Sentiment Map"
+          extra={<Button type="primary" size="small" icon={<ThunderboltOutlined />}
+            loading={semanticLoading} disabled={!selectedRunId}
+            onClick={async () => {
+              setSemanticLoading(true)
+              try {
+                const r = await api.post('/jobs/semantic-map/build-embeddings', {
+                  project_id: selectedProject, run_id: selectedRunId,
+                  min_abs_score: 0.5, include_comments: true, max_items: 5000,
+                }, { timeout: 300000 })
+                message.success(`Embedded ${r.data.items} items`)
+                await api.post('/jobs/semantic-map/build-umap', { run_id: selectedRunId }, { timeout: 120000 })
+                message.success('UMAP projection complete')
+                setSemanticStatus({ has_embeddings: true, has_umap: true, n_items: r.data.items })
+              } catch (e) { message.error(e.response?.data?.detail || 'Build failed') }
+              finally { setSemanticLoading(false) }
+            }}>Build Embeddings + UMAP</Button>}>
+          <Paragraph type="secondary" style={{ fontSize: 12 }}>
+            Generates Ada text embeddings for entity sentiment items (evidence text), then runs UMAP 3D projection.
+            Results power the Semantic Map visualization tab. No LLM calls — uses the Ada embedding API.
+          </Paragraph>
+          {semanticStatus && (
+            <Space style={{ marginTop: 8 }}>
+              {semanticStatus.has_embeddings && <Tag color="green" style={{ fontSize: 10 }}>Embeddings: {semanticStatus.n_items} items</Tag>}
+              {semanticStatus.has_umap && <Tag color="blue" style={{ fontSize: 10 }}>UMAP ready</Tag>}
+              {!semanticStatus.has_embeddings && <Tag color="default" style={{ fontSize: 10 }}>Not built</Tag>}
+            </Space>
           )}
         </Card>
       </div>
@@ -5568,7 +5890,7 @@ function MetaAnalysisConfigTab({ selectedProject, contextProjectId, contextRunId
                 try {
                   const r = await api.post('/jobs/meta-analysis/dimension-cells', {
                     project_id: selectedProject, run_id: selectedRunId,
-                    model: metaModel, max_workers: metaWorkers,
+                    model: metaModel, max_workers: metaWorkers, target_only: dimCellTargetOnly,
                   }, { timeout: 300000 })
                   setDimCellResult(r.data)
                   message.success(`Generated ${r.data.total} cell summaries`)
@@ -5584,7 +5906,7 @@ function MetaAnalysisConfigTab({ selectedProject, contextProjectId, contextRunId
                 try {
                   const r = await api.post('/jobs/meta-analysis/dimension-cell-tags', {
                     project_id: selectedProject, run_id: selectedRunId,
-                    model: metaModel, max_workers: metaWorkers,
+                    model: metaModel, max_workers: metaWorkers, target_only: dimCellTargetOnly,
                   }, { timeout: 300000 })
                   setDimTagsResult(r.data)
                   message.success(`Tagged ${r.data.total} cells`)
@@ -5601,13 +5923,13 @@ function MetaAnalysisConfigTab({ selectedProject, contextProjectId, contextRunId
                 try {
                   const r1 = await api.post('/jobs/meta-analysis/dimension-cells', {
                     project_id: selectedProject, run_id: selectedRunId,
-                    model: metaModel, max_workers: metaWorkers,
+                    model: metaModel, max_workers: metaWorkers, target_only: dimCellTargetOnly,
                   }, { timeout: 300000 })
                   setDimCellResult(r1.data)
                   setDimCellLoading(false)
                   const r2 = await api.post('/jobs/meta-analysis/dimension-cell-tags', {
                     project_id: selectedProject, run_id: selectedRunId,
-                    model: metaModel, max_workers: metaWorkers,
+                    model: metaModel, max_workers: metaWorkers, target_only: dimCellTargetOnly,
                   }, { timeout: 300000 })
                   setDimTagsResult(r2.data)
                   message.success('Summaries + tags generated')
@@ -5620,6 +5942,11 @@ function MetaAnalysisConfigTab({ selectedProject, contextProjectId, contextRunId
             Pre-generate AI summaries and topic tags for every dimension × entity cell (excluding irrelevant score=0 posts).
             Summaries appear in the Dimensions page drawer; tags appear as filterable facets.
           </Paragraph>
+          <div style={{ marginTop: 8 }}>
+            <Checkbox checked={dimCellTargetOnly} onChange={e => setDimCellTargetOnly(e.target.checked)}>
+              <Text style={{ fontSize: 12 }}>Target entity only</Text>
+            </Checkbox>
+          </div>
           <Space style={{ marginTop: 8 }}>
             {dimCellResult && (
               <Tag color="green" style={{ fontSize: 10 }}>
@@ -5657,6 +5984,16 @@ function MetaAnalysisConfigTab({ selectedProject, contextProjectId, contextRunId
               onClick={() => setBatchSelected(BATCH_ITEMS.map(b => b.key))}>Select All</Button>
             <Button size="small" style={{ marginLeft: 8 }} disabled={batchRunning}
               onClick={() => setBatchSelected([])}>Clear</Button>
+          </div>
+          <div style={{ marginTop: 8 }}>
+            <Space>
+              <Text type="secondary" style={{ fontSize: 11 }}>Heatmap entity scope:</Text>
+              <Select size="small" style={{ width: 140 }} value={heatmapEntityScope} onChange={setHeatmapEntityScope}
+                options={[
+                  { value: 'all', label: 'All Entities' },
+                  { value: 'target', label: 'Target Only' },
+                ]} />
+            </Space>
           </div>
           {batchProgress && (
             <div style={{ marginTop: 8 }}>

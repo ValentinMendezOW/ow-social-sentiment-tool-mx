@@ -1123,6 +1123,7 @@ class RedditScraper(BaseScraper):
         session = get_session()
         count = 0
         batch = 0
+        total_to_combine = len(kept_urls)
 
         for url in kept_urls:
             ft = fetched_map.get(url)
@@ -1202,6 +1203,9 @@ class RedditScraper(BaseScraper):
                 if batch >= 10:
                     session.commit()
                     batch = 0
+                if count % 500 == 0:
+                    logger.info(f"Combine progress: {count}/{total_to_combine} "
+                                f"({count*100//total_to_combine}%)")
             except Exception as e:
                 logger.error(f"DB write failed for {url}: {e}")
 

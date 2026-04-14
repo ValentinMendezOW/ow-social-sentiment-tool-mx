@@ -725,23 +725,33 @@ function TopicsTab({ data }) {
 // =====================================================
 function ComparisonsTab({ data }) {
   const all = collectByType(data, 'pairwise_comparison')
-  // Build pairwise tally: entity_a vs entity_b — wins, losses, ties
+  // Build pairwise tally: entity_a vs entity_b — wins, losses, ties per topic
   const pairMap = {}
   for (const a of all) {
     for (const c of (a.result?.comparisons || [])) {
       if (c.source_type && c.source_type !== 'thread') continue // thread-level only for aggregation
       const key = [c.entity_a, c.entity_b].sort().join(' vs ')
-      if (!pairMap[key]) pairMap[key] = { pair: key, entity_a: c.entity_a, entity_b: c.entity_b, a_wins: 0, b_wins: 0, ties: 0, total: 0, dimensions: {} }
+      if (!pairMap[key]) pairMap[key] = { pair: key, entity_a: c.entity_a, entity_b: c.entity_b, a_wins: 0, b_wins: 0, ties: 0, total: 0, topics: {} }
       const entry = pairMap[key]
       entry.total++
-      const dim = c.dimension || 'overall'
-      if (!entry.dimensions[dim]) entry.dimensions[dim] = { a_wins: 0, b_wins: 0, ties: 0 }
+      // Support both new topics[] and old dimension string
+      const topicList = c.topics?.length > 0 ? c.topics : [c.dimension || 'overall']
+      for (const topic of topicList) {
+        if (!entry.topics[topic]) entry.topics[topic] = { a_wins: 0, b_wins: 0, ties: 0 }
+        if (c.winner === c.entity_a || c.winner === entry.entity_a) {
+          entry.topics[topic].a_wins++
+        } else if (c.winner === c.entity_b || c.winner === entry.entity_b) {
+          entry.topics[topic].b_wins++
+        } else {
+          entry.topics[topic].ties++
+        }
+      }
       if (c.winner === c.entity_a || c.winner === entry.entity_a) {
-        entry.a_wins++; entry.dimensions[dim].a_wins++
+        entry.a_wins++
       } else if (c.winner === c.entity_b || c.winner === entry.entity_b) {
-        entry.b_wins++; entry.dimensions[dim].b_wins++
+        entry.b_wins++
       } else {
-        entry.ties++; entry.dimensions[dim].ties++
+        entry.ties++
       }
     }
   }
@@ -753,10 +763,10 @@ function ComparisonsTab({ data }) {
       <Table dataSource={pairs} rowKey="pair" size="small" pagination={{ pageSize: 20 }}
         expandable={{
           expandedRowRender: record => (
-            <Table dataSource={Object.entries(record.dimensions).map(([dim, d]) => ({ dim, ...d }))}
-              rowKey="dim" size="small" pagination={false}
+            <Table dataSource={Object.entries(record.topics).map(([topic, d]) => ({ topic, ...d }))}
+              rowKey="topic" size="small" pagination={false}
               columns={[
-                { title: 'Dimension', dataIndex: 'dim' },
+                { title: 'Topic', dataIndex: 'topic' },
                 { title: `${record.entity_a} wins`, dataIndex: 'a_wins', render: v => <Text strong style={{ color: '#52c41a' }}>{v}</Text> },
                 { title: `${record.entity_b} wins`, dataIndex: 'b_wins', render: v => <Text strong style={{ color: '#ff4d4f' }}>{v}</Text> },
                 { title: 'Ties', dataIndex: 'ties' },
@@ -770,9 +780,9 @@ function ComparisonsTab({ data }) {
           { title: `B wins`, dataIndex: 'b_wins', width: 90, render: (v, r) => <Tooltip title={r.entity_b}><Text strong style={{ color: '#ff4d4f' }}>{v}</Text></Tooltip> },
           { title: 'Ties', dataIndex: 'ties', width: 60 },
           { title: 'Total', dataIndex: 'total', width: 70, sorter: (a, b) => a.total - b.total, defaultSortOrder: 'descend' },
-          { title: 'Dimensions', width: 300, render: (_, r) => (
+          { title: 'Topics', width: 300, render: (_, r) => (
             <Space wrap size={2}>
-              {Object.keys(r.dimensions).map(d => <Tag key={d}>{d}</Tag>)}
+              {Object.keys(r.topics).map(d => <Tag key={d}>{d}</Tag>)}
             </Space>
           )},
         ]}
@@ -949,7 +959,7 @@ function MetaAnalysisTab({ data, projectId, runId }) {
                 {(compContextResult.comparisons || []).map((c, i) => (
                   <Card key={i} size="small" style={{ marginBottom: 8, background: '#fafafa' }}>
                     <Text strong>{c.entity_a} vs {c.entity_b}</Text>
-                    {c.dimension && <Tag style={{ marginLeft: 8 }}>{c.dimension}</Tag>}
+                    {(c.topics || (c.dimension ? [c.dimension] : [])).map(t => <Tag key={t} style={{ marginLeft: 4 }}>{t}</Tag>)}
                     <div style={{ marginTop: 4 }}>
                       <Text type="secondary">Winner: </Text><Text strong>{c.winner}</Text>
                     </div>

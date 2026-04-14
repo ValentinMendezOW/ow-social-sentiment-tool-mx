@@ -1,9 +1,9 @@
 import { useEffect, useState, useMemo, useCallback } from 'react'
 import { Card, Spin, Select, Empty, Space, Typography, Table, Tag, Tooltip, Radio,
-  Drawer, Divider, List, Collapse, Button, Input, Slider, Checkbox, Switch } from 'antd'
+  Drawer, Divider, List, Collapse, Button, Input, Slider, Checkbox, Switch, Modal } from 'antd'
 import { useOutletContext } from 'react-router-dom'
 import { LinkOutlined, SendOutlined, HistoryOutlined, InfoCircleOutlined,
-  BulbOutlined, SearchOutlined, SortAscendingOutlined, ReloadOutlined } from '@ant-design/icons'
+  BulbOutlined, SearchOutlined, SortAscendingOutlined, ReloadOutlined, ExpandOutlined } from '@ant-design/icons'
 import ReactMarkdown from 'react-markdown'
 import api from '../api/client'
 import ExportHtmlButton from '../components/ExportHtmlButton'
@@ -90,6 +90,20 @@ export default function Dimensions() {
   const [history, setHistory] = useState([])
   const [historyOpen, setHistoryOpen] = useState(false)
 
+  // Cell-scoped AI Q&A (drawer)
+  const [cellChatQuestion, setCellChatQuestion] = useState('')
+  const [cellChatLoading, setCellChatLoading] = useState(false)
+  const [cellChatResult, setCellChatResult] = useState(null)
+  const [cellChatModel, setCellChatModel] = useState('gpt-5.4-mini')
+  const [cellChatHistory, setCellChatHistory] = useState([])
+  const [cellHistoryOpen, setCellHistoryOpen] = useState(false)
+
+  // Expand Q&A modal
+  const [expandedQA, setExpandedQA] = useState(null)
+
+  // Expanded summary sections
+  const [expandedSections, setExpandedSections] = useState({})
+
   // Pairwise entity comparison
   const [pairDim, setPairDim] = useState(null)
   const [pairA, setPairA] = useState(null)
@@ -159,13 +173,24 @@ export default function Dimensions() {
     setDrawerTagFilter([])
     setDrawerMinRelevance(0)
     setDrawerSort('strongest')
+    setCellChatQuestion('')
+    setCellChatResult(null)
+    setCellChatHistory([])
+    setExpandedSections({})
     const params = { run_id: runId, dimension: dimName, limit: 200 }
     if (entity) params.entity = entity
     api.get('/analysis/dimension-threads', { params })
       .then(r => { setDrawerItems(r.data.items || []); setDrawerTotal(r.data.total || 0) })
       .catch(() => { setDrawerItems([]); setDrawerTotal(0) })
       .finally(() => setDrawerLoading(false))
-  }, [runId])
+    // Load cell chat history
+    if (entity && runId) {
+      api.get('/analysis/dimension-cell-chat-history', {
+        params: { project_id: projectId, run_id: runId, dimension: dimName, entity }
+      }).then(r => setCellChatHistory(Array.isArray(r.data) ? r.data : []))
+        .catch(() => setCellChatHistory([]))
+    }
+  }, [runId, projectId])
 
   // Get tags for current drawer cell
   const drawerCellTags = useMemo(() => {
@@ -239,6 +264,26 @@ export default function Dimensions() {
         .catch(() => {})
     } catch { setChatResult({ error: 'Failed to get answer' }) }
     finally { setChatLoading(false) }
+  }
+
+  // Cell-scoped AI Chat submit
+  const handleCellChatSubmit = async () => {
+    if (!cellChatQuestion.trim() || !runId || !drawerDim || !drawerEntity) return
+    setCellChatLoading(true)
+    setCellChatResult(null)
+    try {
+      const r = await api.post('/analysis/dimension-cell-chat', {
+        project_id: projectId, run_id: runId,
+        dimension: drawerDim, entity: drawerEntity,
+        question: cellChatQuestion, model: cellChatModel,
+      }, { timeout: 120000 })
+      setCellChatResult(r.data)
+      api.get('/analysis/dimension-cell-chat-history', {
+        params: { project_id: projectId, run_id: runId, dimension: drawerDim, entity: drawerEntity }
+      }).then(r => setCellChatHistory(Array.isArray(r.data) ? r.data : []))
+        .catch(() => {})
+    } catch { setCellChatResult({ error: 'Failed to get answer' }) }
+    finally { setCellChatLoading(false) }
   }
 
   // Load pre-run pair comparisons
@@ -734,21 +779,100 @@ export default function Dimensions() {
                         <Tag color="blue">n={drawerCellSummary.n}</Tag>
                       </Space>
                       {drawerCellSummary.positive_drivers && drawerCellSummary.positive_drivers !== 'N/A' && (
-                        <div style={{ marginBottom: 4 }}>
+                        <div style={{ marginBottom: 6, cursor: 'pointer' }}
+                          onClick={() => setExpandedSections(prev => ({ ...prev, positive: !prev.positive }))}>
                           <Text strong style={{ color: '#52c41a', fontSize: 11 }}>Positive: </Text>
-                          <Text style={{ fontSize: 12 }}>{stripCitations(drawerCellSummary.positive_drivers)}</Text>
+                          {expandedSections.positive || stripCitations(drawerCellSummary.positive_drivers).length <= 150 ? (
+                            <Text style={{ fontSize: 12 }}>{stripCitations(drawerCellSummary.positive_drivers)}</Text>
+                          ) : (
+                            <Text style={{ fontSize: 12 }}>
+                              {stripCitations(drawerCellSummary.positive_drivers).slice(0, 150)}...
+                              <a style={{ fontSize: 11, marginLeft: 4 }}>show more</a>
+                            </Text>
+                          )}
                         </div>
                       )}
                       {drawerCellSummary.negative_drivers && drawerCellSummary.negative_drivers !== 'N/A' && (
-                        <div style={{ marginBottom: 4 }}>
+                        <div style={{ marginBottom: 6, cursor: 'pointer' }}
+                          onClick={() => setExpandedSections(prev => ({ ...prev, negative: !prev.negative }))}>
                           <Text strong style={{ color: '#f5222d', fontSize: 11 }}>Negative: </Text>
-                          <Text style={{ fontSize: 12 }}>{stripCitations(drawerCellSummary.negative_drivers)}</Text>
+                          {expandedSections.negative || stripCitations(drawerCellSummary.negative_drivers).length <= 150 ? (
+                            <Text style={{ fontSize: 12 }}>{stripCitations(drawerCellSummary.negative_drivers)}</Text>
+                          ) : (
+                            <Text style={{ fontSize: 12 }}>
+                              {stripCitations(drawerCellSummary.negative_drivers).slice(0, 150)}...
+                              <a style={{ fontSize: 11, marginLeft: 4 }}>show more</a>
+                            </Text>
+                          )}
                         </div>
                       )}
                       {drawerCellSummary.pattern && drawerCellSummary.pattern !== 'N/A' && (
-                        <div>
+                        <div style={{ cursor: 'pointer' }}
+                          onClick={() => setExpandedSections(prev => ({ ...prev, pattern: !prev.pattern }))}>
                           <Text strong style={{ color: '#1890ff', fontSize: 11 }}>Pattern: </Text>
-                          <Text style={{ fontSize: 12 }}>{stripCitations(drawerCellSummary.pattern)}</Text>
+                          {expandedSections.pattern || stripCitations(drawerCellSummary.pattern).length <= 150 ? (
+                            <Text style={{ fontSize: 12 }}>{stripCitations(drawerCellSummary.pattern)}</Text>
+                          ) : (
+                            <Text style={{ fontSize: 12 }}>
+                              {stripCitations(drawerCellSummary.pattern).slice(0, 150)}...
+                              <a style={{ fontSize: 11, marginLeft: 4 }}>show more</a>
+                            </Text>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  ),
+                }]}
+              />
+            )}
+
+            {/* Cell-scoped Ask AI */}
+            {drawerEntity && (
+              <Collapse
+                size="small"
+                style={{ marginBottom: 12 }}
+                items={[{
+                  key: 'cell-ai',
+                  label: <span><SendOutlined style={{ marginRight: 6 }} />Ask AI about {drawerEntity} × {drawerDim}</span>,
+                  extra: cellChatHistory.length > 0 ? (
+                    <Button size="small" type="text" icon={<HistoryOutlined />}
+                      onClick={e => { e.stopPropagation(); setCellHistoryOpen(true) }}>
+                      {cellChatHistory.length}
+                    </Button>
+                  ) : null,
+                  children: (
+                    <div>
+                      <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
+                        <Input.TextArea
+                          value={cellChatQuestion}
+                          onChange={e => setCellChatQuestion(e.target.value)}
+                          placeholder={`e.g. "What are the main complaints about ${drawerEntity} for ${drawerDim}?"`}
+                          autoSize={{ minRows: 2, maxRows: 4 }}
+                          style={{ flex: 1, fontSize: 12 }}
+                          onPressEnter={e => { if (!e.shiftKey) { e.preventDefault(); handleCellChatSubmit() } }}
+                        />
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4/*, alignSelf: 'flex-end'*/ }}>
+                          <Select size="small" value={cellChatModel} onChange={setCellChatModel}
+                            style={{ width: 120, fontSize: 11 }}
+                            options={MODEL_OPTIONS.map(m => ({ value: m, label: m }))} />
+                          <Button type="primary" size="small" icon={<SendOutlined />}
+                            loading={cellChatLoading} onClick={handleCellChatSubmit}>Ask</Button>
+                        </div>
+                      </div>
+                      {cellChatResult && (
+                        <div style={{ padding: 10, background: '#fafafa', borderRadius: 6, fontSize: 12 }}>
+                          {cellChatResult.error ? (
+                            <Text type="danger">{cellChatResult.error}</Text>
+                          ) : (
+                            <>
+                              {cellChatResult.excerpt_count != null && (
+                                <Tag style={{ marginBottom: 8, fontSize: 10 }}>{cellChatResult.excerpt_count} excerpts analyzed</Tag>
+                              )}
+                              <div style={{ whiteSpace: 'pre-wrap', lineHeight: '1.6' }}>
+                                {cellChatResult.answer}
+                              </div>
+                            </>
+                          )}
                         </div>
                       )}
                     </div>
@@ -936,8 +1060,11 @@ export default function Dimensions() {
       >
         {history.map(h => (
           <Card key={h.id} size="small" style={{ marginBottom: 8 }}
-            title={<Text style={{ fontSize: 12 }}>{h.question}</Text>}
-            extra={<Text type="secondary" style={{ fontSize: 10 }}>{h.created_at?.slice(0, 16)}</Text>}>
+            title={<Tooltip title={h.question} placement="topLeft"><Text style={{ fontSize: 12, display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 340 }}>{h.question}</Text></Tooltip>}
+            extra={<Space size={4}>
+              <Tooltip title="Expand"><Button type="text" size="small" icon={<ExpandOutlined />} onClick={() => setExpandedQA(h)} /></Tooltip>
+              <Text type="secondary" style={{ fontSize: 10 }}>{h.created_at?.slice(0, 16)}</Text>
+            </Space>}>
             <div style={{ whiteSpace: 'pre-wrap', fontSize: 12, lineHeight: '1.5', maxHeight: 200, overflow: 'auto' }}>
               {h.answer}
             </div>
@@ -945,6 +1072,56 @@ export default function Dimensions() {
         ))}
         {history.length === 0 && <Empty description="No history yet" />}
       </Drawer>
+
+      {/* Cell Chat History Drawer */}
+      <Drawer
+        title={`Q&A History — ${drawerEntity} × ${drawerDim}`}
+        open={cellHistoryOpen}
+        onClose={() => setCellHistoryOpen(false)}
+        placement="right"
+        width={500}
+      >
+        {cellChatHistory.map(h => (
+          <Card key={h.id} size="small" style={{ marginBottom: 8 }}
+            title={<Tooltip title={h.question} placement="topLeft"><Text style={{ fontSize: 12, display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 340 }}>{h.question}</Text></Tooltip>}
+            extra={<Space size={4}>
+              <Tooltip title="Expand"><Button type="text" size="small" icon={<ExpandOutlined />} onClick={() => setExpandedQA(h)} /></Tooltip>
+              <Text type="secondary" style={{ fontSize: 10 }}>{h.created_at?.slice(0, 16)}</Text>
+            </Space>}>
+            <div style={{ whiteSpace: 'pre-wrap', fontSize: 12, lineHeight: '1.5', maxHeight: 200, overflow: 'auto' }}>
+              {h.answer}
+            </div>
+          </Card>
+        ))}
+        {cellChatHistory.length === 0 && <Empty description="No questions asked yet for this cell" />}
+      </Drawer>
+
+      {/* Expanded Q&A Modal */}
+      <Modal
+        title={<span style={{ fontSize: 14 }}>Q&A Detail</span>}
+        open={!!expandedQA}
+        onCancel={() => setExpandedQA(null)}
+        footer={<Button onClick={() => setExpandedQA(null)}>Close</Button>}
+        width={700}
+      >
+        {expandedQA && (
+          <div>
+            <div style={{ marginBottom: 12 }}>
+              <Text type="secondary" style={{ fontSize: 11 }}>Question — {expandedQA.created_at?.slice(0, 16)}</Text>
+              <div style={{ marginTop: 4, padding: '8px 12px', background: '#f5f5f5', borderRadius: 6, fontSize: 13, whiteSpace: 'pre-wrap', userSelect: 'text' }}>
+                {expandedQA.question}
+              </div>
+            </div>
+            <Divider style={{ margin: '8px 0' }} />
+            <div>
+              <Text type="secondary" style={{ fontSize: 11 }}>Answer</Text>
+              <div style={{ marginTop: 4, padding: '8px 12px', background: '#fafafa', borderRadius: 6, fontSize: 13, lineHeight: '1.6', whiteSpace: 'pre-wrap', userSelect: 'text' }}>
+                {expandedQA.answer}
+              </div>
+            </div>
+          </div>
+        )}
+      </Modal>
     </div>
   )
 }

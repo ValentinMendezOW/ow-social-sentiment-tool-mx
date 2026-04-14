@@ -15,7 +15,8 @@ router = APIRouter()
 
 
 def _safe_parse_result(raw_json: str | None, fallback=None):
-    """Parse result_json, always returning a dict (or fallback). Tolerates list/None."""
+    """Parse result_json, always returning a dict (or fallback). Tolerates list/None.
+    Also sanitises 'items' lists: strips non-dict entries and replaces None with []."""
     if fallback is None:
         fallback = {}
     if not raw_json:
@@ -26,6 +27,13 @@ def _safe_parse_result(raw_json: str | None, fallback=None):
         return fallback
     if not isinstance(parsed, dict):
         return fallback
+    # Sanitise items arrays — some LLM responses have None or string entries
+    for key in ("items", "comparisons", "dimensions", "flagged_comments"):
+        val = parsed.get(key)
+        if val is None:
+            parsed[key] = []
+        elif isinstance(val, list):
+            parsed[key] = [v for v in val if isinstance(v, dict)]
     return parsed
 
 
@@ -539,8 +547,13 @@ def _heatmap_cell_key(entity: str, topic: str) -> str:
     return f"{entity}|||{topic}"
 
 
-def _load_heatmap_cell_cache(run_id: int) -> dict:
-    path = DATA_DIR / "logs" / "meta_analysis" / str(run_id) / "heatmap_cell_insights.json"
+def _heatmap_cache_filename(source_level: str = "all") -> str:
+    suffix = f"_{source_level}" if source_level != "all" else ""
+    return f"heatmap_cell_insights{suffix}.json"
+
+
+def _load_heatmap_cell_cache(run_id: int, source_level: str = "all") -> dict:
+    path = DATA_DIR / "logs" / "meta_analysis" / str(run_id) / _heatmap_cache_filename(source_level)
     if not path.exists():
         return {}
     try:
@@ -550,8 +563,8 @@ def _load_heatmap_cell_cache(run_id: int) -> dict:
         return {}
 
 
-def _save_heatmap_cell_cache(run_id: int, cache: dict):
-    path = DATA_DIR / "logs" / "meta_analysis" / str(run_id) / "heatmap_cell_insights.json"
+def _save_heatmap_cell_cache(run_id: int, cache: dict, source_level: str = "all"):
+    path = DATA_DIR / "logs" / "meta_analysis" / str(run_id) / _heatmap_cache_filename(source_level)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         json_module.dumps(list(cache.values()), ensure_ascii=False, indent=2),
@@ -564,9 +577,10 @@ def get_heatmap_cell_insight(
     run_id: int = Query(...),
     entity: str = Query(""),
     topic: str = Query(""),
+    source_level: str = Query("all"),
 ):
     """Read a cached heatmap cell insight."""
-    cache = _load_heatmap_cell_cache(run_id)
+    cache = _load_heatmap_cell_cache(run_id, source_level)
     if entity and topic:
         key = _heatmap_cell_key(entity, topic)
         item = cache.get(key)
@@ -1799,7 +1813,7 @@ def create_comention_summary(req: CoMentionSummaryRequest):
         answer = run_gpt(client, model_name, [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
-        ], response_type="text", max_tokens=2048)
+        ], response_type="text", max_tokens=4096)
 
         if isinstance(answer, dict) and "error" in answer:
             raise HTTPException(status_code=500, detail=answer.get("error", "LLM error"))
@@ -2726,7 +2740,13 @@ def pipeline_entity_sentiment_summary(
                     continue
                 total_items += 1
                 score = it.get("score")
-                label = it.get("sentiment", "neutral")
+                raw_label = (it.get("sentiment") or "neutral").strip().lower()
+                label = (
+                    "positive" if "positive" in raw_label else
+                    "negative" if "negative" in raw_label else
+                    "neutral" if "neutral" in raw_label else
+                    "mixed"
+                )
                 if score is not None:
                     scores.append(score)
                 label_counts[label] += 1
@@ -3226,7 +3246,7 @@ def comention_chat(req: CoMentionChatRequest):
         answer = run_gpt(client, model_name, [
             {"role": "system", "content": "You are an expert analyst providing insights from social media co-mention data. Be direct and evidence-based."},
             {"role": "user", "content": answer_prompt},
-        ], response_type="text", max_tokens=2048)
+        ], response_type="text", max_tokens=4096)
 
         if isinstance(answer, dict) and "error" in answer:
             answer = f"Error generating answer: {answer.get('error', 'unknown')}"
@@ -3375,7 +3395,7 @@ def comention_pair_chat(req: CoMentionPairChatRequest):
                 "Be direct and evidence-based."
             )},
             {"role": "user", "content": answer_prompt},
-        ], response_type="text", max_tokens=2048)
+        ], response_type="text", max_tokens=4096)
 
         if isinstance(answer, dict) and "error" in answer:
             answer = f"Error generating answer: {answer.get('error', 'unknown')}"
@@ -3454,13 +3474,24 @@ def comention_pair_chat_history(
 #  Original Post + Comments by source_url
 # -------------------------------------------------------
 
-# Cache: project_id → {normalized_url → {title, body, author, subreddit, score, num_comments, source_created_date, comments}}
+# Cache: project_id → {normalized_url → {title, body, author, ...}} (full in-memory)
 _thread_content_cache = {}  # project_id → dict
 _thread_content_cache_files = {}  # project_id → set of file paths already indexed
 
+# Lightweight persistent index: project_id → {normalized_url → (file_path, byte_offset)}
+_thread_offset_index = {}  # project_id → dict
+
+def _get_index_path(project_id):
+    from ...db.store import DATA_DIR
+    return DATA_DIR / "logs" / "meta_analysis" / f"thread_index_{project_id}.json"
+
 
 def _build_thread_index(project_id, session):
-    """Build or update in-memory URL index for a project's staging files."""
+    """Build or update in-memory URL index for a project's staging files.
+
+    First tries to load a persisted offset index from disk (fast).
+    Falls back to scanning JSONL staging files (slow first time, then cached).
+    """
     import re as _re
     from ...db.store import DATA_DIR
     from ...db.models import ScrapeJob
@@ -3470,11 +3501,39 @@ def _build_thread_index(project_id, session):
             return ""
         return _re.sub(r'^https?://(old|www|new)\.reddit\.com', '', url).rstrip('/').lower()
 
-    if project_id not in _thread_content_cache:
-        _thread_content_cache[project_id] = {}
-        _thread_content_cache_files[project_id] = set()
+    # If we already have a full in-memory cache, reuse it
+    if project_id in _thread_content_cache and _thread_content_cache[project_id]:
+        return _thread_content_cache[project_id]
+
+    # Try to load persisted offset index (lightweight)
+    if project_id not in _thread_offset_index:
+        idx_path = _get_index_path(project_id)
+        if idx_path.exists():
+            try:
+                raw = json_module.loads(idx_path.read_text(encoding="utf-8"))
+                _thread_offset_index[project_id] = raw.get("offsets", {})
+                _thread_content_cache_files[project_id] = set(raw.get("files", []))
+            except Exception:
+                _thread_offset_index[project_id] = {}
+                _thread_content_cache_files.setdefault(project_id, set())
+        else:
+            _thread_offset_index[project_id] = {}
+            _thread_content_cache_files.setdefault(project_id, set())
+
+    # If we have a persisted offset index, build a lazy wrapper and return it
+    if _thread_offset_index.get(project_id):
+        if project_id not in _thread_content_cache or not _thread_content_cache[project_id]:
+            _thread_content_cache[project_id] = _OffsetBackedCache(project_id)
+        return _thread_content_cache[project_id]
+
+    # No persisted index — scan JSONL files and build full in-memory cache
+    _thread_content_cache.setdefault(project_id, {})
+    _thread_content_cache_files.setdefault(project_id, set())
 
     cache = _thread_content_cache[project_id]
+    if isinstance(cache, _OffsetBackedCache):
+        cache = {}
+        _thread_content_cache[project_id] = cache
     indexed = _thread_content_cache_files[project_id]
 
     jobs = session.query(ScrapeJob).filter_by(project_id=project_id).all()
@@ -3522,6 +3581,127 @@ def _build_thread_index(project_id, session):
             indexed.add(disc_str)
 
     return cache
+
+
+def _build_and_persist_offset_index(project_id, session):
+    """Scan all JSONL staging files and build a {url → (file, offset)} index.
+
+    Persists the index to disk for fast reload on server restart.
+    Returns (offset_dict, file_set, total_threads).
+    """
+    import re as _re
+    from ...db.store import DATA_DIR
+    from ...db.models import ScrapeJob
+
+    def _norm(url):
+        if not url:
+            return ""
+        return _re.sub(r'^https?://(old|www|new)\.reddit\.com', '', url).rstrip('/').lower()
+
+    offsets = {}  # normalized_url → [file_path, byte_offset]
+    files_indexed = set()
+
+    def _scan_file(disc_path):
+        disc_str = str(disc_path)
+        if disc_str in files_indexed or not disc_path.exists():
+            return
+        try:
+            with open(disc_path, "r", encoding="utf-8") as f:
+                while True:
+                    pos = f.tell()
+                    line = f.readline()
+                    if not line:
+                        break
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        item = json_module.loads(line)
+                    except Exception:
+                        continue
+                    url_norm = _norm(item.get("url", ""))
+                    if url_norm and url_norm not in offsets:
+                        offsets[url_norm] = [disc_str, pos]
+        except Exception:
+            pass
+        files_indexed.add(disc_str)
+
+    jobs = session.query(ScrapeJob).filter_by(project_id=project_id).all()
+    for job in jobs:
+        disc_path = DATA_DIR / "projects" / str(project_id) / "staging" / str(job.id) / "discovered.jsonl"
+        _scan_file(disc_path)
+
+    staging_base = DATA_DIR / "staging"
+    if staging_base.exists():
+        for subdir in staging_base.iterdir():
+            if not subdir.is_dir() or subdir.name == "analysis-runs":
+                continue
+            _scan_file(subdir / "discovered.jsonl")
+
+    # Persist to disk
+    idx_path = _get_index_path(project_id)
+    idx_path.parent.mkdir(parents=True, exist_ok=True)
+    idx_path.write_text(json_module.dumps({
+        "project_id": project_id,
+        "threads": len(offsets),
+        "files": sorted(files_indexed),
+        "offsets": offsets,
+        "built_at": __import__("datetime").datetime.now(
+            tz=__import__("datetime").timezone.utc
+        ).isoformat(),
+    }, ensure_ascii=False), encoding="utf-8")
+
+    # Update in-memory state
+    _thread_offset_index[project_id] = offsets
+    _thread_content_cache_files[project_id] = files_indexed
+    # Replace any existing full cache with offset-backed one
+    _thread_content_cache[project_id] = _OffsetBackedCache(project_id)
+
+    return offsets, files_indexed, len(offsets)
+
+
+class _OffsetBackedCache:
+    """Dict-like object that reads thread data on-demand from JSONL files
+    using a persisted {url → (file, byte_offset)} index.
+    Behaves like a dict for .get() calls used by the existing code.
+    """
+
+    def __init__(self, project_id):
+        self._project_id = project_id
+        self._hot = {}  # recently accessed items cached in memory
+
+    @property
+    def _offsets(self):
+        return _thread_offset_index.get(self._project_id, {})
+
+    def get(self, key, default=None):
+        # Check hot cache first
+        if key in self._hot:
+            return self._hot[key]
+        offset_entry = self._offsets.get(key)
+        if not offset_entry:
+            return default
+        file_path, byte_offset = offset_entry
+        try:
+            with open(file_path, "r", encoding="utf-8") as f:
+                f.seek(byte_offset)
+                line = f.readline()
+                if line:
+                    item = json_module.loads(line.strip())
+                    self._hot[key] = item
+                    return item
+        except Exception:
+            pass
+        return default
+
+    def __contains__(self, key):
+        return key in self._hot or key in self._offsets
+
+    def __len__(self):
+        return len(self._offsets)
+
+    def __bool__(self):
+        return bool(self._offsets)
 
 
 @router.get("/thread-content")
@@ -3996,11 +4176,16 @@ def dimension_chat(req: DimensionChatRequest):
                     if sc != 0 and ent in all_entities:
                         score_parts.append(f"{ent}={sc:+.1f}")
                 url_id = row.source_url.rstrip("/").split("/")[-1] if row.source_url else ""
-                excerpts.append(
-                    f"[dim:{name}] [post:{url_id}] [{', '.join(score_parts)}] {ev[:250]}"
-                )
-            if len(excerpts) >= 400:
-                break
+                # Extract max |score| for this excerpt for ranking
+                max_abs = max((abs(sc2) for _e2, sc2, _ev2 in _iter_dimension_entries(dim) if _e2 in all_entities), default=0)
+                excerpts.append({
+                    "text": f"[dim:{name}] [post:{url_id}] [{', '.join(score_parts)}] {ev[:250]}",
+                    "abs_score": max_abs,
+                })
+
+        # Sort by |score| descending so strongest sentiments come first, then take top 1000
+        excerpts.sort(key=lambda x: x["abs_score"], reverse=True)
+        excerpt_texts = [e["text"] for e in excerpts[:1000]]
 
         # Step 1: Interpret the question
         interpret_prompt = (
@@ -4023,9 +4208,9 @@ def dimension_chat(req: DimensionChatRequest):
             f"Target company: {target}\n"
             f"Entities: {', '.join(all_entities)}\n"
             f"Dimensions: {', '.join(sorted(dim_names))}\n"
-            f"Total excerpts: {len(excerpts)}\n\n"
+            f"Total excerpts: {len(excerpt_texts)}\n\n"
             f"User question: {req.question}\n\n"
-            f"DIMENSION DATA:\n" + "\n".join(excerpts[:300]) + "\n\n"
+            f"DIMENSION DATA (sorted by relevance — strongest sentiments first):\n" + "\n".join(excerpt_texts[:800]) + "\n\n"
             "Provide a clear, structured answer with key findings.\n"
             "IMPORTANT: Reference specific post IDs using [post:ID] format "
             "so the reader can verify your claims against actual data.\n"
@@ -4035,7 +4220,7 @@ def dimension_chat(req: DimensionChatRequest):
             {"role": "system", "content": "You are an expert analyst providing insights from dimension analysis data. "
              "Be direct, evidence-based, and always cite post IDs."},
             {"role": "user", "content": answer_prompt},
-        ], response_type="text", max_tokens=2048)
+        ], response_type="text", max_tokens=4096)
 
         if isinstance(answer, dict) and "error" in answer:
             answer = f"Error: {answer.get('error', 'unknown')}"
@@ -4047,7 +4232,7 @@ def dimension_chat(req: DimensionChatRequest):
             question=req.question,
             filters_json=json_module.dumps({
                 "interpretation": interpreted.get("description", ""),
-                "excerpt_count": len(excerpts),
+                "excerpt_count": len(excerpt_texts),
             }, ensure_ascii=False),
             answer=answer or "",
         )
@@ -4058,7 +4243,7 @@ def dimension_chat(req: DimensionChatRequest):
             "id": chat.id,
             "question": req.question,
             "interpretation": interpreted,
-            "excerpt_count": len(excerpts),
+            "excerpt_count": len(excerpt_texts),
             "answer": answer,
         }
     except Exception as e:
@@ -4088,6 +4273,170 @@ def dimension_chat_history(
                 "question": c.question,
                 "answer": c.answer,
                 "created_at": str(c.created_at) if c.created_at else None,
+            }
+            for c in chats
+        ]
+    finally:
+        session.close()
+
+
+# ---------------------------------------------------------------------------
+# Dimension Cell-Scoped Chat (specific dimension × entity)
+# ---------------------------------------------------------------------------
+
+class DimensionCellChatRequest(_BaseModel):
+    project_id: int
+    run_id: int
+    dimension: str
+    entity: str
+    question: str
+    model: str = "gpt-5.4-mini"
+
+
+@router.post("/dimension-cell-chat")
+def dimension_cell_chat(req: DimensionCellChatRequest):
+    """AI Q&A scoped to a specific dimension × entity cell.
+
+    Collects only evidence for the given dimension+entity, sends to LLM.
+    Results are persisted for later review.
+    """
+    from ...llm.gpt_tools import get_client, run_gpt
+    from ...db.models import DimensionCellChat
+
+    from ...llm.gpt_config import (
+        azure_api, azure_api_mini, azure_api_nano,
+        azure_api_5_mini, azure_api_5_4_mini, azure_api_5,
+    )
+    model_map = {
+        "gpt-4.1": azure_api, "gpt-4.1-mini": azure_api_mini,
+        "gpt-4.1-nano": azure_api_nano, "gpt-5-mini": azure_api_5_mini,
+        "gpt-5.4-mini": azure_api_5_4_mini, "gpt-5.1": azure_api_5,
+    }
+    api_cfg = model_map.get(req.model, azure_api_5_4_mini)
+    client = get_client(api_cfg)
+    model_name = api_cfg["deployment"]
+
+    session = get_session()
+    try:
+        # Load dimension results
+        rows = session.query(ThreadAnalysisResult).filter_by(
+            analysis_run_id=req.run_id, analysis_type="dimension",
+        ).filter(
+            (ThreadAnalysisResult.error.is_(None)) | (ThreadAnalysisResult.error == ""),
+            ThreadAnalysisResult.result_json.isnot(None),
+        ).all()
+
+        # Check for consolidated dims
+        from ...db.models import AnalysisRun as _ARCellChat
+        use_consolidated = False
+        run_obj = session.query(_ARCellChat).get(req.run_id)
+        if run_obj and getattr(run_obj, "has_consolidated_dims", 0):
+            use_consolidated = True
+
+        # Collect excerpts for this specific dimension × entity cell
+        excerpts = []
+        for row in rows:
+            try:
+                result = _safe_parse_result(row.result_json)
+            except Exception:
+                continue
+            for dim in result.get("dimensions") or []:
+                if use_consolidated and "consolidated_name" in dim:
+                    name = dim["consolidated_name"]
+                else:
+                    name = dim.get("name", "")
+                if not name or name != req.dimension:
+                    continue
+                for ent, sc, ev in _iter_dimension_entries(dim):
+                    if ent != req.entity or not ev:
+                        continue
+                    url_id = row.source_url.rstrip("/").split("/")[-1] if row.source_url else ""
+                    excerpts.append({
+                        "text": f"[post:{url_id}] [score:{sc:+.1f}] {ev[:300]}",
+                        "abs_score": abs(sc),
+                    })
+
+        # Sort by |score| descending so strongest sentiments come first, take top 1000
+        excerpts.sort(key=lambda x: x["abs_score"], reverse=True)
+        excerpt_texts = [e["text"] for e in excerpts[:1000]]
+
+        # Generate answer
+        answer_prompt = (
+            f"You are a senior analyst examining social media discussions about "
+            f"'{req.entity}' specifically in the context of '{req.dimension}'.\n"
+            f"Total excerpts: {len(excerpt_texts)}\n\n"
+            f"User question: {req.question}\n\n"
+            f"EVIDENCE DATA (sorted by relevance — strongest sentiments first):\n" + "\n".join(excerpt_texts[:800]) + "\n\n"
+            "Provide a clear, structured answer with key findings.\n"
+            "IMPORTANT: Reference specific post IDs using [post:ID] format "
+            "so the reader can verify your claims against actual data.\n"
+            "Use bullet points for clarity. Be evidence-based."
+        )
+        answer = run_gpt(client, model_name, [
+            {"role": "system", "content": (
+                f"You are an expert analyst examining social media discussions about "
+                f"'{req.entity}' in the context of the '{req.dimension}' dimension. "
+                "Be direct, evidence-based, and always cite post IDs."
+            )},
+            {"role": "user", "content": answer_prompt},
+        ], response_type="text", max_tokens=4096)
+
+        if isinstance(answer, dict) and "error" in answer:
+            answer = f"Error: {answer.get('error', 'unknown')}"
+
+        # Store in history
+        chat = DimensionCellChat(
+            project_id=req.project_id,
+            analysis_run_id=req.run_id,
+            dimension=req.dimension,
+            entity=req.entity,
+            question=req.question,
+            filters_json=json_module.dumps({
+                "excerpt_count": len(excerpt_texts),
+            }, ensure_ascii=False),
+            answer=answer or "",
+        )
+        session.add(chat)
+        session.commit()
+
+        return {
+            "id": chat.id,
+            "question": req.question,
+            "dimension": req.dimension,
+            "entity": req.entity,
+            "excerpt_count": len(excerpt_texts),
+            "answer": answer,
+        }
+    except Exception as e:
+        session.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        session.close()
+
+
+@router.get("/dimension-cell-chat-history")
+def dimension_cell_chat_history(
+    project_id: int = Query(...),
+    run_id: int = Query(...),
+    dimension: str = Query(...),
+    entity: str = Query(...),
+):
+    """Retrieve chat history for a specific dimension × entity cell."""
+    from ...db.models import DimensionCellChat
+    session = get_session()
+    try:
+        chats = session.query(DimensionCellChat).filter_by(
+            project_id=project_id,
+            analysis_run_id=run_id,
+            dimension=dimension,
+            entity=entity,
+        ).order_by(DimensionCellChat.created_at.desc()).limit(50).all()
+        return [
+            {
+                "id": c.id,
+                "question": c.question,
+                "answer": c.answer,
+                "created_at": c.created_at.isoformat() if c.created_at else "",
             }
             for c in chats
         ]
@@ -5423,11 +5772,19 @@ def pipeline_overview(run_id: int = Query(...)):
 
         # --- Sentiment distribution (from entity_sentiment items) ---
         sent_dist = defaultdict(int)
+        _SENT_NORMALIZE = {
+            "positive": "positive", "negative": "negative", "neutral": "neutral", "mixed": "mixed",
+            "very positive": "positive", "slightly positive": "positive", "mildly positive": "positive",
+            "very negative": "negative", "slightly negative": "negative", "mildly negative": "negative",
+        }
         for row in es_rows:
             result = _safe_parse_result(row.result_json)
             if not result: continue
             for it in result.get("items") or []:
-                label = it.get("sentiment", "neutral")
+                raw_label = (it.get("sentiment") or "neutral").strip().lower()
+                label = _SENT_NORMALIZE.get(raw_label, "neutral" if "neutral" in raw_label else
+                         "positive" if "positive" in raw_label else
+                         "negative" if "negative" in raw_label else "mixed")
                 sent_dist[label] += 1
         sentiment_dist = [{"label": k, "count": v} for k, v in sent_dist.items()]
 

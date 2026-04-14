@@ -194,7 +194,7 @@ def review_tag(project_id: int, tag_id: int, body: dict):
 
 @router.post("/{project_id}/{tag_id}/resolve-uncertain")
 def resolve_uncertain(project_id: int, tag_id: int, body: dict):
-    """Bulk-resolve ALL remaining uncertain (0.5) thread tags to 0 or 1."""
+    """Bulk-resolve ALL remaining uncertain (0.5) or failed (-1) thread tags to 0 or 1."""
     new_score = float(body.get("score", 0))
     if new_score not in (0.0, 1.0):
         from fastapi import HTTPException
@@ -202,7 +202,7 @@ def resolve_uncertain(project_id: int, tag_id: int, body: dict):
     session = get_session()
     tags = session.query(ThreadTag).filter(
         ThreadTag.tag_definition_id == tag_id,
-        ThreadTag.score == 0.5,
+        ThreadTag.score.in_([0.5, -1.0]),
         ThreadTag.reviewed == False,
     ).all()
     for tt in tags:
@@ -457,14 +457,16 @@ def _build_tag_system_prompt(user_prompt: str) -> str:
     """Build the full system prompt for LLM tagging, combining user prompt with standard instructions."""
     return (
         f"{user_prompt}\n\n"
-        "Based on the above, decide whether to KEEP or DISCARD this thread.\n\n"
-        "Respond with ONLY a JSON object: {\"score\": N} where N is one of:\n"
-        "  1 = Yes — the thread is relevant and should be retained\n"
-        "  0 = No — the thread is irrelevant and should be discarded\n"
-        "  0.5 = Maybe — you are uncertain and this needs human review\n\n"
-        "Default to Yes (1) if the thread is even partially relevant. "
-        "Only score 0 if the thread has genuinely nothing to do with the topic.\n"
-        "Do NOT include any other fields or explanation, only the JSON object."
+        "Your task: decide whether to KEEP or DISCARD this thread.\n\n"
+        "KEEP (score 1) if ANY of the following are true:\n"
+        "  - The post title, body, or ANY comment mentions or discusses a relevant topic\n"
+        "  - A relevant entity is mentioned even briefly or in passing "
+        "(e.g. as a recommendation, comparison, or personal anecdote)\n"
+        "  - The thread is posted in a subreddit dedicated to a relevant entity\n\n"
+        "DISCARD (score 0) ONLY if the thread has genuinely nothing to do with the topic — "
+        "no mention, no reference, no indirect discussion in any part of the thread.\n\n"
+        "When in doubt, KEEP. Err heavily on the side of inclusion.\n\n"
+        "Respond with ONLY a JSON object: {\"score\": N} where N is 1 (keep) or 0 (discard)."
     )
 
 
@@ -503,31 +505,29 @@ def _run_llm_tagging(session, td: TagDefinition, posts: list, data_source: str =
 
         results = parallel_run_gpt(
             client=client, model_name=model, messages_list=messages_list,
-            response_type="json", max_tokens=20, max_workers=8,
+            response_type="json", max_tokens=500, max_workers=8,
         )
 
         for post, result in zip(batch, results):
             try:
                 parsed = parse_json_string(result) if isinstance(result, str) else result
-                raw_score = float(parsed.get("score", 0.0)) if isinstance(parsed, dict) else 0.0
-                # Snap to 0, 0.5, or 1
-                if raw_score >= 0.75:
-                    score = 1.0
-                elif raw_score >= 0.25:
-                    score = 0.5
-                else:
-                    score = 0.0
+                if not isinstance(parsed, dict) or "score" not in parsed:
+                    raise ValueError(f"Unparseable response: {str(result)[:200]}")
+                raw_score = float(parsed["score"])
+                score = 1.0 if raw_score >= 0.5 else 0.0
                 is_match = score >= 1.0
-            except Exception:
+                reason = ""
+            except Exception as e:
                 is_match = False
-                score = 0.0
+                score = -1.0  # distinguishable from real 0
+                reason = f"parse_error: {str(e)[:200]}"
                 _tag_progress[td.id]["errors"] += 1
 
             tt = ThreadTag(
                 tag_definition_id=td.id,
                 matched=is_match,
                 score=score,
-                reason="",
+                reason=reason,
             )
             if data_source == "fetched":
                 tt.source_url = post.get("url", "")

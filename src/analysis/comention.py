@@ -11,7 +11,8 @@ logger = logging.getLogger(__name__)
 
 
 def extract_keywords(project_id: int = None, max_words: int = 50, max_phrases: int = 30,
-                     min_df: int = 2, max_df: float = 0.8, analysis_run_id: int = None):
+                     min_df: int = 2, max_df: float = 0.8, analysis_run_id: int = None,
+                     allowed_post_ids: set[int] = None):
     """
     Extract top keywords and phrases from all posts using TF-IDF.
     Stores results in the keywords table with per-post sentiment context.
@@ -21,14 +22,16 @@ def extract_keywords(project_id: int = None, max_words: int = 50, max_phrases: i
     # Scope posts to project via ScrapeJob
     if project_id:
         from ..db.models import ScrapeJob
-        posts = (
+        query = (
             session.query(RawPost)
             .join(ScrapeJob, RawPost.scrape_job_id == ScrapeJob.id)
             .filter(ScrapeJob.project_id == project_id)
-            .all()
         )
     else:
-        posts = session.query(RawPost).all()
+        query = session.query(RawPost)
+    if allowed_post_ids is not None:
+        query = query.filter(RawPost.id.in_(allowed_post_ids))
+    posts = query.all()
 
     if not posts:
         session.close()

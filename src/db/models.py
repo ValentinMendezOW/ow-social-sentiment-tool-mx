@@ -447,6 +447,26 @@ class DimensionChat(Base):
     )
 
 
+class DimensionCellChat(Base):
+    """Stores AI Q&A history scoped to a specific dimension × entity cell."""
+    __tablename__ = "dimension_cell_chats"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    analysis_run_id = Column(Integer, ForeignKey("analysis_runs.id"), nullable=False)
+    dimension = Column(String(255), nullable=False)
+    entity = Column(String(255), nullable=False)
+    question = Column(Text, default="")
+    filters_json = Column(Text, default="{}")
+    answer = Column(Text, default="")
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+    __table_args__ = (
+        Index("ix_dimcellchat_proj_run", "project_id", "analysis_run_id"),
+        Index("ix_dimcellchat_cell", "dimension", "entity"),
+    )
+
+
 class InsightsRun(Base):
     """Stores results of user-driven insight analysis runs (map/refine LLM approach)."""
     __tablename__ = "insights_runs"

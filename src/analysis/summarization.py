@@ -49,10 +49,20 @@ Leverage the pre-extracted analysis data (entities, claims, narrative tags) to i
 
 
 def summarize_threads(project_id: int, max_threads: int = None, batch_size: int = 10,
-                      project_context: str = "", analysis_run_id: int = None) -> int:
+                      project_context: str = "", analysis_run_id: int = None,
+                      allowed_post_ids: set[int] = None) -> int:
     """Summarize individual threads. Stores results per-thread."""
     session = get_session()
-    posts = session.query(RawPost).order_by(RawPost.id).all()
+    from ..db.models import ScrapeJob
+    query = (
+        session.query(RawPost)
+        .join(ScrapeJob, RawPost.scrape_job_id == ScrapeJob.id)
+        .filter(ScrapeJob.project_id == project_id)
+        .order_by(RawPost.id)
+    )
+    if allowed_post_ids is not None:
+        query = query.filter(RawPost.id.in_(allowed_post_ids))
+    posts = query.all()
 
     # Build analysis lookup for enrichment — scope to run if available
     analysis_map = {}
@@ -337,12 +347,14 @@ def summarize_overall(project_id: int, project_context: str = "", analysis_run_i
 # -------------------------------------------------------
 
 def run_full_summarization(project_id: int, max_threads: int = None,
-                           project_context: str = "", analysis_run_id: int = None) -> dict:
+                           project_context: str = "", analysis_run_id: int = None,
+                           allowed_post_ids: set[int] = None) -> dict:
     """Run the complete 3-level summarization: threads → categories → overall."""
     logger.info(f"Starting full summarization for project {project_id} (run {analysis_run_id})...")
 
     n_threads = summarize_threads(project_id, max_threads=max_threads,
-                                  project_context=project_context, analysis_run_id=analysis_run_id)
+                                  project_context=project_context, analysis_run_id=analysis_run_id,
+                                  allowed_post_ids=allowed_post_ids)
     logger.info(f"Thread summaries: {n_threads}")
 
     n_cats = summarize_categories(project_id, analysis_run_id=analysis_run_id)
