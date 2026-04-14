@@ -4919,6 +4919,8 @@ function MetaAnalysisConfigTab({ selectedProject, contextProjectId, contextRunId
   const [pairLoading, setPairLoading] = useState(false)
   const [pairResult, setPairResult] = useState(null)
   const [pairMaxContexts, setPairMaxContexts] = useState(400)
+  const [pairMinComentions, setPairMinComentions] = useState(1)
+  const [pairTargetOnly, setPairTargetOnly] = useState(false)
 
   // Dimension cell meta-analysis
   const [dimCellLoading, setDimCellLoading] = useState(false)
@@ -5104,7 +5106,7 @@ function MetaAnalysisConfigTab({ selectedProject, contextProjectId, contextRunId
     { key: 'heatmap_cells_comment', label: 'Heatmap Cell Insights — Comment', hasLLM: true },
     { key: 'heatmap_cells_all', label: 'Heatmap Cell Insights — All', hasLLM: true },
     { key: 'thread_index', label: 'Thread Content Index', hasLLM: false },
-    { key: 'semantic_map', label: 'Semantic Map (Ada Embeddings + UMAP)', hasLLM: false },
+    { key: 'semantic_map', label: 'Semantic Map (Ada Embeddings + PCA)', hasLLM: false },
     { key: 'backfill_dates', label: 'Backfill Dates', hasLLM: false },
   ]
 
@@ -5145,7 +5147,8 @@ function MetaAnalysisConfigTab({ selectedProject, contextProjectId, contextRunId
           const sl = key.replace('comention_pairs_', '')
           await api.post('/jobs/meta-analysis/comention-pairs', {
             project_id: selectedProject, run_id: selectedRunId,
-            source_level: sl, max_contexts: pairMaxContexts, model: metaModel, max_workers: metaWorkers,
+            source_level: sl, max_contexts: pairMaxContexts, min_comentions: pairMinComentions,
+            target_only: pairTargetOnly, model: metaModel, max_workers: metaWorkers,
           }, { timeout: 300000 })
         } else if (key === 'dimension_cells') {
           await api.post('/jobs/meta-analysis/dimension-cells', {
@@ -5709,19 +5712,19 @@ function MetaAnalysisConfigTab({ selectedProject, contextProjectId, contextRunId
                 }, { timeout: 300000 })
                 message.success(`Embedded ${r.data.items} items`)
                 await api.post('/jobs/semantic-map/build-umap', { run_id: selectedRunId }, { timeout: 120000 })
-                message.success('UMAP projection complete')
+                message.success('3D projection complete')
                 setSemanticStatus({ has_embeddings: true, has_umap: true, n_items: r.data.items })
               } catch (e) { message.error(e.response?.data?.detail || 'Build failed') }
               finally { setSemanticLoading(false) }
-            }}>Build Embeddings + UMAP</Button>}>
+            }}>Build Embeddings + 3D Projection</Button>}>
           <Paragraph type="secondary" style={{ fontSize: 12 }}>
-            Generates Ada text embeddings for entity sentiment items (evidence text), then runs UMAP 3D projection.
+            Generates Ada text embeddings for entity sentiment items (evidence text), then runs PCA 3D projection.
             Results power the Semantic Map visualization tab. No LLM calls — uses the Ada embedding API.
           </Paragraph>
           {semanticStatus && (
             <Space style={{ marginTop: 8 }}>
               {semanticStatus.has_embeddings && <Tag color="green" style={{ fontSize: 10 }}>Embeddings: {semanticStatus.n_items} items</Tag>}
-              {semanticStatus.has_umap && <Tag color="blue" style={{ fontSize: 10 }}>UMAP ready</Tag>}
+              {semanticStatus.has_umap && <Tag color="blue" style={{ fontSize: 10 }}>3D ready</Tag>}
               {!semanticStatus.has_embeddings && <Tag color="default" style={{ fontSize: 10 }}>Not built</Tag>}
             </Space>
           )}
@@ -5734,6 +5737,8 @@ function MetaAnalysisConfigTab({ selectedProject, contextProjectId, contextRunId
           extra={<Space>
             <Text type="secondary" style={{ fontSize: 11 }}>Max contexts:</Text>
             <InputNumber size="small" min={5} max={1000} value={pairMaxContexts} onChange={v => setPairMaxContexts(v ?? 400)} style={{ width: 65 }} />
+            <Text type="secondary" style={{ fontSize: 11 }}>Min co-mentions:</Text>
+            <InputNumber size="small" min={1} max={100} value={pairMinComentions} onChange={v => setPairMinComentions(v ?? 1)} style={{ width: 55 }} />
             <Button type="primary" size="small" icon={<ThunderboltOutlined />}
               loading={pairLoading} disabled={!selectedRunId}
               onClick={async () => {
@@ -5742,7 +5747,8 @@ function MetaAnalysisConfigTab({ selectedProject, contextProjectId, contextRunId
                 try {
                   const r = await api.post('/jobs/meta-analysis/comention-pairs', {
                     project_id: selectedProject, run_id: selectedRunId,
-                    max_contexts: pairMaxContexts, model: metaModel, max_workers: metaWorkers,
+                    max_contexts: pairMaxContexts, min_comentions: pairMinComentions,
+                    target_only: pairTargetOnly, model: metaModel, max_workers: metaWorkers,
                   }, { timeout: 300000 })
                   setPairResult(r.data)
                   message.success(`Compared ${r.data.total_pairs} entity pairs`)
@@ -5752,9 +5758,14 @@ function MetaAnalysisConfigTab({ selectedProject, contextProjectId, contextRunId
               }}>Compare Pairs</Button>
           </Space>}>
           <Paragraph type="secondary" style={{ fontSize: 12 }}>
-            For every entity pair that co-occurs in ≥1 threads, generate an LLM comparison of how they are discussed together.
+            For every entity pair that co-occurs in threads, generate an LLM comparison of how they are discussed together.
             When a pair has more contexts than the max, a random sample is used. Results include sentiment winner, key themes, and a comparative summary per pair.
           </Paragraph>
+          <div style={{ marginTop: 8 }}>
+            <Checkbox checked={pairTargetOnly} onChange={e => setPairTargetOnly(e.target.checked)}>
+              <Text style={{ fontSize: 12 }}>Target entity only</Text>
+            </Checkbox>
+          </div>
           {pairResult && (
             <div style={{ marginTop: 8 }}>
               <Tag color="green" style={{ fontSize: 10 }}>

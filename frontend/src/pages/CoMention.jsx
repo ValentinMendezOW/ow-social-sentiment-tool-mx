@@ -7,6 +7,7 @@ import { useOutletContext } from 'react-router-dom'
 import api from '../api/client'
 import { downloadCSV } from '../utils/csvExport'
 import ExportHtmlButton from '../components/ExportHtmlButton'
+import VerifiedQuoteRenderer from '../utils/VerifiedQuoteRenderer'
 
 const { Text, Paragraph } = Typography
 
@@ -88,6 +89,13 @@ export default function CoMention() {
   const [pairChatHistory, setPairChatHistory] = useState([])
   const [pairHistoryOpen, setPairHistoryOpen] = useState(false)
 
+  // Tag pre-filter for AI chat
+  const [availableTags, setAvailableTags] = useState([])
+  const [chatTagIds, setChatTagIds] = useState([])
+  const [pairChatTagIds, setPairChatTagIds] = useState([])
+  const [chatRequestQuotes, setChatRequestQuotes] = useState(false)
+  const [pairChatRequestQuotes, setPairChatRequestQuotes] = useState(false)
+
   // Detail thread topic filter + sort
   const [detailTopicFilter, setDetailTopicFilter] = useState(null)
   const [detailSort, setDetailSort] = useState('gap_desc')
@@ -96,6 +104,14 @@ export default function CoMention() {
   const hasPipeline = selectedRun?.steps?.includes('pipeline') || false
   const useConsolidated = selectedRun?.has_consolidated_tags === 1
   const targetCompany = project?.target_company || ''
+
+  // Fetch available tags for project
+  useEffect(() => {
+    if (!projectId) { setAvailableTags([]); return }
+    api.get(`/tags/${projectId}`)
+      .then(r => setAvailableTags((Array.isArray(r.data) ? r.data : []).filter(t => t.total_matched > 0)))
+      .catch(() => setAvailableTags([]))
+  }, [projectId])
 
   // Fetch subreddits + topics for filter sidebar + pair comparisons
   useEffect(() => {
@@ -257,6 +273,8 @@ export default function CoMention() {
         level,
         subreddits: selSubs.length < subreddits.length ? selSubs : null,
         topics: selTopics.length < topicsList.length ? selTopics : null,
+        tag_ids: pairChatTagIds.length ? pairChatTagIds : null,
+        request_quotes: pairChatRequestQuotes,
         model: pairChatModel,
       }, { timeout: 120000 })
       setPairChatResult(r.data)
@@ -283,6 +301,8 @@ export default function CoMention() {
         subreddits: usePageFilters ? (selSubs.length < subreddits.length ? selSubs : null) : null,
         topics: usePageFilters ? (selTopics.length < topicsList.length ? selTopics : null) : null,
         use_page_filters: usePageFilters,
+        tag_ids: chatTagIds.length ? chatTagIds : null,
+        request_quotes: chatRequestQuotes,
         model: chatModel,
       }, { timeout: 120000 })
       setChatResult(r.data)
@@ -445,8 +465,19 @@ export default function CoMention() {
           {/* AI Q&A Section */}
           <Card size="small" title="AI Co-Mention Analysis" style={{ marginTop: 12 }}
             extra={<Space>
+              {availableTags.length > 0 && (
+                <Select size="small" mode="multiple" allowClear
+                  placeholder="Filter by tag"
+                  value={chatTagIds} onChange={setChatTagIds}
+                  style={{ minWidth: 140, maxWidth: 260, fontSize: 11 }}
+                  maxTagCount={1} maxTagTextLength={12}
+                  options={availableTags.map(t => ({ value: t.id, label: t.name }))} />
+              )}
               <Checkbox checked={usePageFilters} onChange={e => setUsePageFilters(e.target.checked)}>
                 <Text style={{ fontSize: 11 }}>Apply page filters</Text>
+              </Checkbox>
+              <Checkbox checked={chatRequestQuotes} onChange={e => setChatRequestQuotes(e.target.checked)}>
+                <Text style={{ fontSize: 11 }}>Verify quotes</Text>
               </Checkbox>
               <Select size="small" value={chatModel} onChange={setChatModel} style={{ width: 130 }}
                 options={['gpt-4.1', 'gpt-4.1-mini', 'gpt-5-mini', 'gpt-5.4-mini', 'gpt-5.1'].map(m => ({ value: m, label: m }))} />
@@ -477,9 +508,7 @@ export default function CoMention() {
                         <Tag>{chatResult.excerpt_count} excerpts analyzed</Tag>
                       </div>
                     )}
-                    <div style={{ whiteSpace: 'pre-wrap', fontSize: 13, lineHeight: '1.6' }}>
-                      {chatResult.answer}
-                    </div>
+                    <VerifiedQuoteRenderer text={chatResult.answer} />
                   </>
                 )}
               </div>
@@ -516,8 +545,21 @@ export default function CoMention() {
             <Card size="small" style={{ marginBottom: 12, background: '#f6f0ff', border: '1px solid #d3adf7' }}
               title={<span style={{ fontSize: 12 }}><RobotOutlined style={{ marginRight: 6 }} />Ask about {detailPair.a} vs {detailPair.b}</span>}
               extra={
-                <Select size="small" value={pairChatModel} onChange={setPairChatModel} style={{ width: 120, fontSize: 11 }}
-                  options={['gpt-4.1', 'gpt-4.1-mini', 'gpt-5-mini', 'gpt-5.4-mini', 'gpt-5.1'].map(m => ({ value: m, label: m }))} />
+                <Space size={4}>
+                  {availableTags.length > 0 && (
+                    <Select size="small" mode="multiple" allowClear
+                      placeholder="Filter by tag"
+                      value={pairChatTagIds} onChange={setPairChatTagIds}
+                      style={{ minWidth: 120, maxWidth: 200, fontSize: 10 }}
+                      maxTagCount={1} maxTagTextLength={10}
+                      options={availableTags.map(t => ({ value: t.id, label: t.name }))} />
+                  )}
+                  <Checkbox checked={pairChatRequestQuotes} onChange={e => setPairChatRequestQuotes(e.target.checked)}>
+                    <Text style={{ fontSize: 10 }}>Verify quotes</Text>
+                  </Checkbox>
+                  <Select size="small" value={pairChatModel} onChange={setPairChatModel} style={{ width: 120, fontSize: 11 }}
+                    options={['gpt-4.1', 'gpt-4.1-mini', 'gpt-5-mini', 'gpt-5.4-mini', 'gpt-5.1'].map(m => ({ value: m, label: m }))} />
+                </Space>
               }>
               <div style={{ display: 'flex', gap: 8 }}>
                 <Input.TextArea value={pairChatQuestion} onChange={e => setPairChatQuestion(e.target.value)}
@@ -536,7 +578,7 @@ export default function CoMention() {
                       <div style={{ marginBottom: 6 }}>
                         <Tag>{pairChatResult.excerpt_count} excerpts analyzed</Tag>
                       </div>
-                      <div style={{ whiteSpace: 'pre-wrap', lineHeight: '1.6' }}>{pairChatResult.answer}</div>
+                      <VerifiedQuoteRenderer text={pairChatResult.answer} />
                     </>
                   )}
                 </div>
@@ -685,6 +727,20 @@ export default function CoMention() {
             ...commentB.map(i => i.comment_id),
           ].filter(Boolean))
 
+          // Build a helper that finds a threadContent comment by id OR author fallback
+          const findComment = (cid) => {
+            const comments = threadContent?.comments || []
+            // Try exact comment_id match first
+            let match = comments.find(c => c.comment_id === cid || String(c.comment_id) === String(cid))
+            if (match) return match
+            // Fallback: LLM may have used author name as comment_id
+            match = comments.find(c => c.author === cid || c.author === `u/${cid}`)
+            if (match) return match
+            // Fallback: partial match (comment_id contains cid or vice versa)
+            match = comments.find(c => (c.comment_id && cid && (String(c.comment_id).includes(cid) || cid.includes(String(c.comment_id)))))
+            return match || null
+          }
+
           const renderSentiment = (item, entity) => (
             <div style={{ borderLeft: `3px solid ${(item.score || 0) < 0 ? '#ff4d4f' : (item.score || 0) > 0 ? '#52c41a' : '#d9d9d9'}`,
               paddingLeft: 8, marginBottom: 4, marginTop: 4 }}>
@@ -712,7 +768,7 @@ export default function CoMention() {
                 title={<Text strong style={{ fontSize: 13, whiteSpace: 'normal', wordBreak: 'break-word' }}>{threadContent?.title || 'Post'}</Text>}
                 extra={threadContent?.author && <Text type="secondary" style={{ fontSize: 11, whiteSpace: 'nowrap' }}>u/{threadContent.author}</Text>}>
                 <div style={{ fontSize: 13, lineHeight: 1.6, whiteSpace: 'pre-wrap', maxHeight: 300, overflow: 'auto' }}>
-                  {threadContent?.body || '(Loading…)'}
+                  {threadContentLoading ? '(Loading…)' : (threadContent?.body || '(No post body — this may be a link post)')}
                 </div>
                 {(aItems.filter(i => i.source_type === 'thread').length > 0 || bItems.filter(i => i.source_type === 'thread').length > 0) && (
                   <div style={{ marginTop: 8, padding: '6px 0', borderTop: '1px solid #f0f0f0' }}>
@@ -733,8 +789,14 @@ export default function CoMention() {
                   </Divider>
                   <Collapse size="small" defaultActiveKey={[...mentionedCommentIds].slice(0, 3)}
                     items={[...mentionedCommentIds].map(cid => {
-                      const comment = threadContent?.comments?.find(c =>
-                        c.comment_id === cid || String(c.comment_id) === String(cid))
+                      const comment = findComment(cid)
+                      // Also check analysis items for author info (LLM may have author in items)
+                      const allItems = [...commentA.filter(i => i.comment_id === cid), ...commentB.filter(i => i.comment_id === cid)]
+                      const authorFromItems = allItems.find(i => i.author)?.author
+                      const commentByAuthor = !comment && authorFromItems
+                        ? threadContent?.comments?.find(c => c.author === authorFromItems)
+                        : null
+                      const resolved = comment || commentByAuthor
                       const ca = commentA.filter(i => i.comment_id === cid)
                       const cb = commentB.filter(i => i.comment_id === cid)
                       return {
@@ -742,8 +804,8 @@ export default function CoMention() {
                         label: (
                           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%', gap: 8 }}>
                             <Text style={{ fontSize: 11, color: '#555', flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                              {comment ? (comment.body || '').slice(0, 100) : `Comment ${cid}`}
-                              {comment?.body?.length > 100 ? '…' : ''}
+                              {resolved ? (resolved.body || '').slice(0, 100) : `Comment ${cid}`}
+                              {resolved?.body?.length > 100 ? '…' : ''}
                             </Text>
                             <Space size={4} style={{ flexShrink: 0 }} wrap={false}>
                               {ca.length > 0 && <Tag style={{ fontSize: 10, whiteSpace: 'nowrap' }} color={(ca[0].score || 0) < 0 ? 'red' : 'green'}>
@@ -757,11 +819,11 @@ export default function CoMention() {
                         ),
                         children: (
                           <div>
-                            {comment && (
+                            {resolved && (
                               <div style={{ fontSize: 12, lineHeight: 1.5, whiteSpace: 'pre-wrap', marginBottom: 8,
                                 padding: 8, background: '#fafafa', borderRadius: 4 }}>
-                                {comment.author && <Text type="secondary" style={{ fontSize: 10 }}>u/{comment.author} · score {comment.score}</Text>}
-                                <div style={{ marginTop: 4 }}>{comment.body}</div>
+                                {resolved.author && <Text type="secondary" style={{ fontSize: 10 }}>u/{resolved.author} · score {resolved.score}</Text>}
+                                <div style={{ marginTop: 4 }}>{resolved.body}</div>
                               </div>
                             )}
                             <Text type="secondary" style={{ fontSize: 10, display: 'block', marginBottom: 4 }}>Entity mentions:</Text>
@@ -799,9 +861,9 @@ export default function CoMention() {
                   <Tag style={{ fontSize: 10 }}>{item.filters.excerpt_count} excerpts</Tag>
                 </div>
               )}
-              <Paragraph style={{ fontSize: 12, whiteSpace: 'pre-wrap', margin: 0 }}
+              <Paragraph style={{ fontSize: 12, margin: 0 }}
                 ellipsis={{ rows: 4, expandable: true, symbol: 'Show more' }}>
-                {item.answer}
+                <VerifiedQuoteRenderer text={item.answer} />
               </Paragraph>
             </div>
           </List.Item>
@@ -826,9 +888,9 @@ export default function CoMention() {
                   <Tag style={{ fontSize: 10 }}>{item.filters.excerpt_count || 0} excerpts</Tag>
                 </div>
               )}
-              <Paragraph style={{ fontSize: 12, whiteSpace: 'pre-wrap', margin: 0 }}
+              <Paragraph style={{ fontSize: 12, margin: 0 }}
                 ellipsis={{ rows: 4, expandable: true, symbol: 'Show more' }}>
-                {item.answer}
+                <VerifiedQuoteRenderer text={item.answer} />
               </Paragraph>
             </div>
           </List.Item>

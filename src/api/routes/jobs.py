@@ -3279,7 +3279,7 @@ def meta_summarize(req: MetaRequest):
     raw = run_gpt(client, model, [
         {"role": "system", "content": sys_prompt},
         {"role": "user", "content": "\n".join(prompt_parts)},
-    ], response_type="json", max_tokens=4096)
+    ], response_type="json", max_tokens=8000)
 
     parsed = parse_json_string(raw, client, model) if raw else {}
     summaries = parsed.get("summaries", {}) if isinstance(parsed, dict) else {}
@@ -3345,7 +3345,7 @@ def meta_comparison_context(req: MetaRequest):
     raw = run_gpt(client, model, [
         {"role": "system", "content": sys_prompt},
         {"role": "user", "content": "\n".join(prompt_parts)},
-    ], response_type="json", max_tokens=4096)
+    ], response_type="json", max_tokens=8000)
 
     parsed = parse_json_string(raw, client, model) if raw else {}
     comp_list = parsed.get("comparisons", []) if isinstance(parsed, dict) else []
@@ -3438,7 +3438,7 @@ def meta_tag_consolidate(req: TagConsolidateRequest):
     raw = run_gpt(client, model, [
         {"role": "system", "content": sys_prompt},
         {"role": "user", "content": cat_prompt},
-    ], response_type="json", max_tokens=4096)
+    ], response_type="json", max_tokens=8000)
     parsed = parse_json_string(raw, client, model) if raw else {}
     categories = parsed.get("categories", []) if isinstance(parsed, dict) else []
 
@@ -3722,7 +3722,7 @@ def meta_tag_cleanup(req: MetaRequest):
     raw = run_gpt(client, model, [
         {"role": "system", "content": "You are a data quality expert. Clean up tag taxonomies."},
         {"role": "user", "content": prompt},
-    ], response_type="json", max_tokens=4096)
+    ], response_type="json", max_tokens=8000)
 
     parsed = parse_json_string(raw, client, model) if raw else {}
     mappings = parsed.get("mappings", []) if isinstance(parsed, dict) else []
@@ -3982,7 +3982,7 @@ def meta_keyword_cleanup(req: MetaRequest):
         raw = run_gpt(client, model, [
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": prompt},
-        ], response_type="json", max_tokens=4096)
+        ], response_type="json", max_tokens=8000)
 
         parsed = parse_json_string(raw, client, model) if raw else {}
         word_results = parsed.get("words", []) if isinstance(parsed, dict) else []
@@ -4432,7 +4432,7 @@ def meta_sentiment_cluster_tags(req: TagClusterRequest):
             raw = run_gpt(client, model_name, [
                 {"role": "system", "content": "You are an expert at organising and consolidating tag taxonomies."},
                 {"role": "user", "content": consolidation_prompt},
-            ], response_type="json", max_tokens=4096)
+            ], response_type="json", max_tokens=8000)
             mappings = {}
             try:
                 parsed = parse_json_string(raw, client, model_name) if raw else {}
@@ -4737,6 +4737,8 @@ class CoMentionPairRequest(BaseModel):
     run_id: int
     source_level: str = "all"  # "all", "post", "comment"
     max_contexts: int = 400
+    min_comentions: int = 1
+    target_only: bool = False
     model: str = "gpt-5.4-mini"
     max_workers: int = 6
 
@@ -4816,8 +4818,15 @@ def meta_comention_pairs(req: CoMentionPairRequest):
                             "b_context": best_b["context"],
                         })
 
-        # Include all pairs with >=1 co-mention
-        pairs = {k: v for k, v in pair_data.items() if len(v) >= 1}
+        # Filter pairs by min co-mention count
+        pairs = {k: v for k, v in pair_data.items() if len(v) >= req.min_comentions}
+
+        # If target_only, keep only pairs where at least one entity is the target
+        if req.target_only:
+            target = project.target_company or "" if project else ""
+            if target:
+                pairs = {k: v for k, v in pairs.items() if target in k}
+
         if not pairs:
             return {"pairs": [], "message": "No entity pairs with co-mentions found"}
 
@@ -4926,7 +4935,11 @@ def meta_comention_pairs(req: CoMentionPairRequest):
 def get_comention_pairs(run_id: int = Query(...), source_level: str = Query("all")):
     """Retrieve previously computed co-mention pair comparisons."""
     level_suffix = f"_{source_level}" if source_level != "all" else ""
-    out_file = DATA_DIR / "logs" / "meta_analysis" / str(run_id) / f"comention_pairs{level_suffix}.json"
+    base_dir = DATA_DIR / "logs" / "meta_analysis" / str(run_id)
+    out_file = base_dir / f"comention_pairs{level_suffix}.json"
+    # Fall back to the "all" file if level-specific file doesn't exist
+    if not out_file.exists() and source_level != "all":
+        out_file = base_dir / "comention_pairs.json"
     if not out_file.exists():
         return {"pairs": []}
     try:
@@ -5864,7 +5877,7 @@ def meta_dimension_cell_tags(req: DimensionCellTagsRequest):
 
         raw_results = parallel_run_gpt(
             client, model_name, messages_list,
-            response_type="json", max_tokens=4096,
+            response_type="json", max_tokens=8000,
             max_workers=min(req.max_workers, len(messages_list)),
         )
 
@@ -6339,9 +6352,6 @@ class BuildEmbeddingsRequest(BaseModel):
 
 class BuildUmapRequest(BaseModel):
     run_id: int
-    n_neighbors: int = 15
-    min_dist: float = 0.1
-    sample_size: int = 3000  # for UMAP fitting if too many points
 
 
 def _semantic_map_dir(run_id: int) -> Path:
@@ -6474,8 +6484,9 @@ def build_semantic_map_embeddings(req: BuildEmbeddingsRequest):
 
 @router.post("/semantic-map/build-umap")
 def build_semantic_map_umap(req: BuildUmapRequest):
-    """Run UMAP 3D projection on previously generated embeddings."""
+    """Run PCA 3D projection on previously generated embeddings."""
     import numpy as np
+    from sklearn.decomposition import PCA
 
     out_dir = _semantic_map_dir(req.run_id)
     emb_path = out_dir / "embeddings.npy"
@@ -6485,32 +6496,22 @@ def build_semantic_map_umap(req: BuildUmapRequest):
     embeddings = np.load(str(emb_path))
     n_items = embeddings.shape[0]
 
-    # UMAP
-    import umap
-    reducer = umap.UMAP(
-        n_components=3,
-        n_neighbors=min(req.n_neighbors, n_items - 1) if n_items > req.n_neighbors else max(2, n_items - 1),
-        min_dist=req.min_dist,
-        metric="cosine",
-        random_state=42,
-    )
+    n_components = min(3, n_items, embeddings.shape[1])
+    pca = PCA(n_components=n_components, random_state=42)
+    coords_3d = pca.fit_transform(embeddings)
 
-    if n_items > req.sample_size:
-        # Fit on sample, transform all
-        import random
-        indices = sorted(random.sample(range(n_items), req.sample_size))
-        sample = embeddings[indices]
-        reducer.fit(sample)
-        coords_3d = reducer.transform(embeddings)
-    else:
-        coords_3d = reducer.fit_transform(embeddings)
+    # Pad to 3 columns if fewer components than 3
+    if n_components < 3:
+        pad = np.zeros((n_items, 3 - n_components), dtype=np.float32)
+        coords_3d = np.hstack([coords_3d, pad])
 
-    # Save coordinates
+    # Save coordinates (keep filename for backward compat)
     np.save(str(out_dir / "umap_3d.npy"), coords_3d.astype(np.float32))
 
     return {
         "items": n_items,
-        "umap_shape": list(coords_3d.shape),
+        "shape": list(coords_3d.shape),
+        "explained_variance": [round(float(v), 4) for v in pca.explained_variance_ratio_],
     }
 
 

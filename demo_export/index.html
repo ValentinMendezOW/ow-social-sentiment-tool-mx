@@ -1,0 +1,1860 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Social Sentiment Dashboard — Interactive Demo</title>
+<script src="https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js"></script>
+<style>
+/* ── Reset & Base ── */
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f5f5f5;color:#333;font-size:14px;line-height:1.6}
+a{color:#1677ff;text-decoration:none}
+a:hover{text-decoration:underline}
+h1,h2,h3,h4{font-weight:600}
+
+/* ── Layout ── */
+.header{background:#fff;border-bottom:3px solid #d4a843;padding:0 24px;height:56px;display:flex;align-items:center;gap:16px;position:sticky;top:0;z-index:100}
+.header h1{font-size:18px;white-space:nowrap;margin-right:8px}
+.header select{padding:4px 8px;border:1px solid #d9d9d9;border-radius:4px;font-size:13px}
+.header .spacer{flex:1}
+.header .date-range{color:#888;font-size:12px}
+
+.app-layout{display:flex;min-height:calc(100vh - 56px)}
+.sidebar{width:220px;background:#fff;border-right:1px solid #f0f0f0;flex-shrink:0;padding-top:8px}
+.sidebar .nav-item{display:flex;align-items:center;gap:8px;padding:10px 16px;cursor:pointer;font-size:13px;transition:all .15s;border-left:3px solid transparent}
+.sidebar .nav-item:hover{background:#fafafa}
+.sidebar .nav-item.active{background:#fffbe6;border-left-color:#d4a843;font-weight:600;color:#b8860b}
+.sidebar .nav-icon{width:16px;text-align:center;opacity:.6}
+.content{flex:1;padding:24px;overflow-x:hidden;min-width:0}
+
+/* ── Page sections ── */
+.page{display:none}
+.page.active{display:block}
+.page-title{font-size:16px;font-weight:600;margin-bottom:16px;display:flex;justify-content:space-between;align-items:center}
+
+/* ── Cards ── */
+.card{background:#fff;border-radius:8px;border:1px solid #f0f0f0;padding:16px;margin-bottom:16px;box-shadow:0 1px 3px rgba(0,0,0,.04)}
+.card-title{font-size:13px;color:#888;margin-bottom:8px;font-weight:500;text-transform:uppercase;letter-spacing:.3px}
+
+/* ── KPI Row ── */
+.kpi-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:12px;margin-bottom:16px}
+.kpi{background:#fff;border-radius:8px;border:1px solid #f0f0f0;padding:12px 16px;text-align:left}
+.kpi-value{font-size:24px;font-weight:700;color:#333}
+.kpi-label{font-size:12px;color:#888;margin-top:2px}
+.kpi-icon{font-size:14px;color:#d4a843}
+
+/* ── Grids ── */
+.row{display:flex;gap:16px;flex-wrap:wrap}
+.col-6{flex:1;min-width:320px}
+.col-4{flex:0 0 33%;min-width:280px}
+.col-8{flex:0 0 66%;min-width:400px}
+
+/* ── Charts ── */
+.chart-box{height:320px;width:100%}
+.chart-box-sm{height:240px;width:100%}
+.chart-box-lg{height:400px;width:100%}
+.chart-box-xl{height:420px;width:100%}
+
+/* ── Tables ── */
+table.data-table{width:100%;border-collapse:collapse;font-size:12px}
+table.data-table th{background:#fafafa;border-bottom:2px solid #f0f0f0;padding:8px 10px;text-align:left;font-weight:600;color:#666;text-transform:uppercase;letter-spacing:.3px;font-size:11px}
+table.data-table td{padding:8px 10px;border-bottom:1px solid #f5f5f5}
+table.data-table tr:hover{background:#fafafa}
+
+/* ── Tags ── */
+.tag{display:inline-block;padding:1px 8px;border-radius:4px;font-size:11px;font-weight:500;line-height:20px}
+.tag-green{background:#f6ffed;color:#52c41a;border:1px solid #b7eb8f}
+.tag-red{background:#fff2f0;color:#ff4d4f;border:1px solid #ffccc7}
+.tag-blue{background:#e6f7ff;color:#1677ff;border:1px solid #91d5ff}
+.tag-gold{background:#fffbe6;color:#faad14;border:1px solid #ffe58f}
+.tag-gray{background:#fafafa;color:#8c8c8c;border:1px solid #d9d9d9}
+.tag-purple{background:#f9f0ff;color:#722ed1;border:1px solid #d3adf7}
+
+/* ── Sentiment bar ── */
+.sent-bar{display:flex;height:16px;border-radius:3px;overflow:hidden;font-size:10px;color:#fff;line-height:16px;text-align:center}
+
+/* ── Heatmap table ── */
+.heatmap-table{font-size:11px;border-collapse:collapse}
+.heatmap-table th,.heatmap-table td{padding:6px 8px;text-align:center;border:1px solid #f0f0f0;min-width:48px}
+.heatmap-table th{background:#fafafa;font-weight:600;color:#666}
+.heatmap-cell{border-radius:3px;cursor:pointer;transition:transform .1s}
+.heatmap-cell:hover{transform:scale(1.08);box-shadow:0 2px 6px rgba(0,0,0,.15)}
+
+/* ── Co-mention matrix ── */
+.matrix-table{font-size:11px;border-collapse:collapse}
+.matrix-table th,.matrix-table td{padding:5px 7px;text-align:center;border:1px solid #eee;min-width:50px}
+.matrix-table th{background:#fafafa;font-weight:600}
+.matrix-cell{border-radius:2px;cursor:pointer;font-weight:600}
+
+/* ── Drilldown layers ── */
+.layer-cols{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+.layer-col .layer-header{padding:8px;text-align:center;color:#fff;border-radius:6px 6px 0 0;font-weight:600;font-size:12px}
+.layer-item{padding:8px 12px;margin:2px 0;border-radius:4px;background:#fafafa;border:1px solid #eee;cursor:pointer;display:flex;justify-content:space-between;align-items:center;font-size:12px;transition:all .15s}
+.layer-item:hover{background:#fffbe6;border-color:#d4a843}
+.layer-item.selected{background:#d4a843;color:#fff;border-color:#d4a843}
+
+/* ── Insights ── */
+.insight-card{background:#fff;border-radius:6px;border:1px solid #f0f0f0;padding:12px;margin-bottom:8px}
+.insight-category{font-weight:600;font-size:13px;margin-bottom:4px;color:#1677ff}
+.insight-text{font-size:12px;line-height:1.5}
+.insight-posts{font-size:11px;color:#888;margin-top:4px}
+
+/* ── Dimension table ── */
+.dim-cell{padding:6px 10px;text-align:center;border-radius:4px;cursor:pointer;font-size:12px;line-height:18px;transition:all .1s}
+.dim-cell:hover{box-shadow:0 2px 6px rgba(0,0,0,.12)}
+
+/* ── Thread card ── */
+.thread-card{background:#fff;border:1px solid #f0f0f0;border-radius:6px;padding:12px;margin-bottom:8px}
+.thread-title{font-weight:600;font-size:13px;color:#333}
+.thread-meta{font-size:11px;color:#999;margin-top:4px}
+.thread-body{font-size:12px;color:#555;margin-top:8px;max-height:100px;overflow:hidden;position:relative}
+.thread-body::after{content:'';position:absolute;bottom:0;left:0;right:0;height:30px;background:linear-gradient(transparent,#fff)}
+
+/* ── Period comparison ── */
+.comparison-panel{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.period-box{padding:16px;border-radius:6px}
+.period-a{background:#e6f7ff;border:1px solid #91d5ff}
+.period-b{background:#f6ffed;border:1px solid #b7eb8f}
+
+/* ── Posts table ── */
+.post-row td{vertical-align:top}
+.post-title-col{max-width:300px}
+.post-title-col .summary{font-size:11px;color:#888;margin-top:2px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+
+/* ── Semantic map placeholder ── */
+.semantic-placeholder{width:100%;height:400px;background:linear-gradient(135deg,#667eea 0%,#764ba2 100%);border-radius:8px;display:flex;align-items:center;justify-content:center;color:#fff;font-size:18px;font-weight:600;letter-spacing:1px;position:relative;overflow:hidden}
+.semantic-dots{position:absolute;width:100%;height:100%}
+.semantic-dot{position:absolute;border-radius:50%;opacity:.7}
+
+/* ── Badges ── */
+.badge{display:inline-block;padding:2px 6px;border-radius:4px;font-size:11px;font-weight:600;color:#fff}
+
+/* ── Buttons ── */
+.btn{display:inline-flex;align-items:center;gap:6px;padding:5px 12px;border:1px solid #d9d9d9;border-radius:6px;background:#fff;font-size:13px;cursor:pointer;transition:all .15s}
+.btn:hover{border-color:#d4a843;color:#d4a843}
+.btn-primary{background:#d4a843;color:#fff;border-color:#d4a843}
+.btn-primary:hover{background:#c49a3a}
+.btn-disabled{opacity:.5;cursor:not-allowed !important;position:relative}
+.btn-disabled:hover{border-color:#d9d9d9;color:inherit}
+.btn-disabled.btn-primary:hover{background:#d4a843;color:#fff}
+.btn-disabled::after{content:'\1F6AB';position:absolute;font-size:16px;right:-8px;top:-8px}
+
+/* ── Callout ── */
+.callout{background:#fffbe6;border:1px solid #ffe58f;border-radius:6px;padding:12px 16px;margin-bottom:16px;font-size:13px;display:flex;align-items:flex-start;gap:8px}
+.callout-icon{font-size:16px}
+
+/* ── Tooltip on hover ── */
+[data-tooltip]{position:relative;cursor:help}
+[data-tooltip]:hover::after{content:attr(data-tooltip);position:absolute;bottom:100%;left:50%;transform:translateX(-50%);background:#333;color:#fff;padding:4px 8px;border-radius:4px;font-size:11px;white-space:nowrap;z-index:10}
+
+/* ── Responsive ── */
+@media(max-width:1024px){.sidebar{width:180px}.layer-cols{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:768px){.sidebar{display:none}.content{padding:12px}.row{flex-direction:column}.col-6,.col-4,.col-8{flex:1;min-width:100%}}
+
+/* ── Scrollable ── */
+.scroll-x{overflow-x:auto}
+
+/* ── Filter sidebar panel (inline on page) ── */
+.filter-sidebar{width:200px;flex-shrink:0;display:flex;flex-direction:column;gap:12px}
+.filter-panel{background:#fff;border:1px solid #f0f0f0;border-radius:8px;padding:10px 12px;font-size:12px}
+.filter-panel-title{font-weight:600;font-size:12px;color:#666;margin-bottom:6px;display:flex;justify-content:space-between;align-items:center}
+.filter-panel-title span{font-weight:400;color:#999;font-size:11px}
+.filter-list{max-height:200px;overflow-y:auto;display:flex;flex-direction:column;gap:2px}
+.filter-item{display:flex;align-items:center;gap:6px;padding:3px 4px;border-radius:3px;cursor:default;font-size:12px;color:#444}
+.filter-item input[type=checkbox]{accent-color:#d4a843;flex-shrink:0}
+.filter-item .filter-count{margin-left:auto;color:#bbb;font-size:11px}
+.page-with-sidebar{display:flex;gap:16px}
+.page-with-sidebar .page-main{flex:1;min-width:0}
+
+/* ── AI Summary cards ── */
+.ai-summary{background:#f9f0ff;border:1px solid #d3adf7;border-radius:6px;padding:12px;margin-top:12px;font-size:12px;line-height:1.6}
+.ai-summary h4{color:#722ed1;font-size:13px;margin-bottom:6px}
+
+/* ── Clickable indicator ── */
+.clickable{cursor:pointer;position:relative}
+.clickable::after{content:'⟩';position:absolute;right:6px;top:50%;transform:translateY(-50%);color:#d4a843;font-size:14px;font-weight:700;opacity:0;transition:opacity .15s}
+.clickable:hover::after{opacity:1}
+.clickable:hover{background:#fffbe6 !important}
+table.data-table tr.clickable:hover{background:#fffbe6}
+table.data-table tr.clickable td:first-child{border-left:3px solid transparent;transition:border-color .15s}
+table.data-table tr.clickable:hover td:first-child{border-left-color:#d4a843}
+
+/* ── Drawer overlay ── */
+.drawer-overlay{position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.35);z-index:200;opacity:0;pointer-events:none;transition:opacity .25s}
+.drawer-overlay.open{opacity:1;pointer-events:auto}
+.drawer-panel{position:fixed;top:0;right:-520px;width:520px;height:100%;background:#fff;z-index:201;box-shadow:-4px 0 24px rgba(0,0,0,.15);transition:right .3s ease;display:flex;flex-direction:column}
+.drawer-panel.open{right:0}
+.drawer-header{padding:16px 20px;border-bottom:1px solid #f0f0f0;display:flex;justify-content:space-between;align-items:center;flex-shrink:0}
+.drawer-header h3{font-size:15px;margin:0}
+.drawer-close{background:none;border:none;font-size:20px;cursor:pointer;color:#999;padding:4px 8px;border-radius:4px}
+.drawer-close:hover{background:#f5f5f5;color:#333}
+.drawer-body{flex:1;overflow-y:auto;padding:16px 20px}
+
+/* ── AI Chat box inside drawer ── */
+.ai-chat-box{background:#fafafa;border:1px solid #f0f0f0;border-radius:6px;padding:12px;margin-bottom:16px}
+.ai-chat-box textarea{width:100%;border:1px solid #d9d9d9;border-radius:4px;padding:8px;font-size:12px;resize:vertical;min-height:60px;font-family:inherit}
+.ai-chat-box .chat-controls{display:flex;gap:8px;align-items:center;margin-top:8px}
+.ai-chat-box .chat-controls select{padding:3px 6px;border:1px solid #d9d9d9;border-radius:4px;font-size:12px}
+
+/* ── Quote blocks (like screenshot) ── */
+.quote-block{border-left:3px solid #52c41a;background:#f6ffed;padding:8px 12px;margin:8px 0;border-radius:0 4px 4px 0;font-style:italic;font-size:12px;line-height:1.5;position:relative}
+.quote-block.negative{border-left-color:#ff4d4f;background:#fff2f0}
+.quote-block .relevance{font-style:normal;font-weight:600;margin-left:8px;font-size:11px}
+.quote-block .relevance.high{color:#52c41a}
+.quote-block .relevance.medium{color:#faad14}
+.quote-block .post-ref{font-style:normal;font-size:11px;color:#999;margin-left:6px;background:#f5f5f5;padding:1px 6px;border-radius:3px}
+.quote-icon{display:inline-block;width:16px;height:16px;border-radius:50%;text-align:center;line-height:16px;font-size:10px;font-style:normal;margin-right:6px;color:#fff}
+.quote-icon.pos{background:#52c41a}
+.quote-icon.neg{background:#ff4d4f}
+
+/* ── Verified quote checkbox ── */
+.verify-check{display:flex;align-items:center;gap:6px;margin-bottom:10px;font-size:12px}
+.verify-check input{accent-color:#52c41a}
+
+/* ── Section headers in AI response ── */
+.ai-response h4{font-size:13px;margin:12px 0 6px;color:#333}
+.ai-response p,.ai-response li{font-size:12px;line-height:1.6}
+.ai-response ul{padding-left:16px;margin:4px 0}
+.ai-response .excerpt-count{background:#f0f0f0;padding:3px 10px;border-radius:12px;font-size:11px;color:#666;display:inline-block;margin-bottom:12px}
+
+/* ── Demo banner ── */
+.demo-banner{background:linear-gradient(135deg,#d4a843 0%,#b8860b 100%);color:#fff;text-align:center;padding:10px;font-size:13px;font-weight:500}
+.demo-banner a{color:#fff;text-decoration:underline}
+</style>
+</head>
+<body>
+
+<!-- Demo Banner -->
+<div class="demo-banner">
+  ⚡ Interactive Demo — All data is sample/synthetic. This showcases the Social Sentiment Dashboard's analysis capabilities.
+</div>
+
+<!-- Header -->
+<div class="header">
+  <h1>SOCIAL SENTIMENT DASHBOARD</h1>
+  <select id="project-select">
+    <option>Acme Financial Services</option>
+  </select>
+  <select id="run-select">
+    <option>Full Analysis (run #3)</option>
+    <option>Initial Scan (run #1)</option>
+  </select>
+  <div class="spacer"></div>
+  <div class="date-range">📅 Jan 1, 2026 — Apr 14, 2026</div>
+</div>
+
+<!-- Main Layout -->
+<div class="app-layout">
+
+<!-- Sidebar -->
+<div class="sidebar" id="sidebar">
+  <div class="nav-item active" data-page="overview">
+    <span class="nav-icon">📊</span> Data Overview
+  </div>
+  <div class="nav-item" data-page="trends">
+    <span class="nav-icon">📈</span> Trends
+  </div>
+  <div class="nav-item" data-page="sentiment">
+    <span class="nav-icon">😊</span> Sentiment & Rating
+  </div>
+  <div class="nav-item" data-page="heatmap">
+    <span class="nav-icon">🔥</span> Heat Map
+  </div>
+  <div class="nav-item" data-page="comention">
+    <span class="nav-icon">🔗</span> Entity Co-Mention
+  </div>
+  <div class="nav-item" data-page="drilldown">
+    <span class="nav-icon">🌳</span> Phrase Co-Mention
+  </div>
+  <div class="nav-item" data-page="dimensions">
+    <span class="nav-icon">📐</span> Dimensions
+  </div>
+  <div class="nav-item" data-page="entities">
+    <span class="nav-icon">👥</span> Entities
+  </div>
+  <div class="nav-item" data-page="insights">
+    <span class="nav-icon">💡</span> Insights
+  </div>
+  <div class="nav-item" data-page="comparison">
+    <span class="nav-icon">🔄</span> Period Comparison
+  </div>
+  <div class="nav-item" data-page="semantic">
+    <span class="nav-icon">🗺️</span> Semantic Map
+  </div>
+  <div class="nav-item" data-page="posts">
+    <span class="nav-icon">💬</span> Posts
+  </div>
+  <div class="nav-item" data-page="config">
+    <span class="nav-icon">⚙️</span> Configuration
+  </div>
+</div>
+
+<!-- Content Area -->
+<div class="content">
+
+<!-- ================================================================ -->
+<!-- PAGE: Data Overview -->
+<!-- ================================================================ -->
+<div class="page active" id="page-overview">
+  <div class="page-title">
+    Data Overview
+    <button class="btn">📥 Export HTML</button>
+  </div>
+
+  <!-- KPI Cards -->
+  <div class="kpi-row">
+    <div class="kpi"><div class="kpi-icon">📄</div><div class="kpi-value">847</div><div class="kpi-label">Threads</div></div>
+    <div class="kpi"><div class="kpi-icon">💬</div><div class="kpi-value">2,314</div><div class="kpi-label">Posts</div></div>
+    <div class="kpi"><div class="kpi-icon">🗨️</div><div class="kpi-value">14,892</div><div class="kpi-label">Comments</div></div>
+    <div class="kpi"><div class="kpi-icon">📅</div><div class="kpi-value">104</div><div class="kpi-label">Days Covered</div></div>
+    <div class="kpi"><div class="kpi-icon">👥</div><div class="kpi-value">12</div><div class="kpi-label">Entities Tracked</div></div>
+    <div class="kpi"><div class="kpi-icon">🏷️</div><div class="kpi-value">38</div><div class="kpi-label">Topics Tagged</div></div>
+  </div>
+
+  <div class="row">
+    <div class="col-6">
+      <div class="card">
+        <div class="card-title">Daily Volume</div>
+        <div class="chart-box" id="chart-daily-volume"></div>
+      </div>
+    </div>
+    <div class="col-6">
+      <div class="card">
+        <div class="card-title">Sentiment Distribution</div>
+        <div class="chart-box" id="chart-sentiment-pie"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="row">
+    <div class="col-6">
+      <div class="card">
+        <div class="card-title">Top Subreddits</div>
+        <div class="chart-box" id="chart-subreddits"></div>
+      </div>
+    </div>
+    <div class="col-6">
+      <div class="card">
+        <div class="card-title">Entity Mentions (Stacked by Sentiment)</div>
+        <div class="chart-box" id="chart-entity-mentions"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ================================================================ -->
+<!-- PAGE: Trends -->
+<!-- ================================================================ -->
+<div class="page" id="page-trends">
+  <div class="page-title">
+    Trends
+    <div style="display:flex;gap:8px;align-items:center">
+      <select class="btn" style="font-size:12px"><option>Weekly</option><option>Daily</option><option>Monthly</option></select>
+      <select class="btn" style="font-size:12px"><option>Thread-level</option><option>Post-level</option><option>All</option></select>
+      <button class="btn">📥 Export</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">Overall Sentiment Trend</div>
+    <div class="chart-box-lg" id="chart-sentiment-trend"></div>
+  </div>
+
+  <div class="row">
+    <div class="col-6">
+      <div class="card">
+        <div class="card-title">Entity Sentiment Over Time</div>
+        <div class="chart-box" id="chart-entity-trend"></div>
+      </div>
+    </div>
+    <div class="col-6">
+      <div class="card">
+        <div class="card-title">Topic Volume Trend</div>
+        <div class="chart-box" id="chart-topic-trend"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ================================================================ -->
+<!-- PAGE: Sentiment & Rating -->
+<!-- ================================================================ -->
+<div class="page" id="page-sentiment">
+  <div class="page-title">
+    Sentiment & Rating
+    <div style="display:flex;gap:8px;align-items:center">
+      <select class="btn" style="font-size:12px"><option>Acme Financial</option><option>BankCo</option><option>FinTrust</option></select>
+      <select class="btn" style="font-size:12px"><option>Post-level</option><option>Comment-level</option></select>
+      <button class="btn">📥 Export</button>
+    </div>
+  </div>
+
+  <div class="kpi-row">
+    <div class="kpi"><div class="kpi-value" style="color:#52c41a">+0.24</div><div class="kpi-label">Avg Score</div></div>
+    <div class="kpi"><div class="kpi-value">1,847</div><div class="kpi-label">Total Mentions</div></div>
+    <div class="kpi"><div class="kpi-value" style="color:#52c41a">42%</div><div class="kpi-label">Positive</div></div>
+    <div class="kpi"><div class="kpi-value" style="color:#ff4d4f">18%</div><div class="kpi-label">Negative</div></div>
+  </div>
+
+  <div style="display:flex;gap:16px;align-items:flex-start">
+    <div style="flex:0 0 340px">
+      <div class="card">
+        <div class="card-title">Sentiment Distribution — Acme Financial</div>
+        <div class="chart-box-sm" id="chart-entity-donut"></div>
+      </div>
+    </div>
+    <div style="flex:1;min-width:0">
+      <div class="card">
+        <div class="card-title">Sentiment Clusters</div>
+        <div style="display:flex;gap:8px;margin-bottom:10px">
+          <span class="tag tag-blue" style="cursor:pointer">Polarity</span>
+          <span class="tag tag-purple" style="cursor:pointer">Tag-Based</span>
+          <span class="tag tag-gold" style="cursor:pointer">Discovery</span>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+          <div>
+            <h4 style="color:#52c41a;font-size:12px;margin-bottom:6px">High Sentiment</h4>
+            <div class="insight-card">
+              <div class="insight-text"><strong>Mobile App Advocates</strong> — Praising biometric login, fast transfers, improved notifications. Avg: +0.72</div>
+              <div class="insight-posts">23 threads · r/personalfinance, r/banking</div>
+            </div>
+            <div class="insight-card">
+              <div class="insight-text"><strong>Customer Service Praise</strong> — Positive dispute resolution and proactive outreach. Avg: +0.65</div>
+              <div class="insight-posts">18 threads · r/banking</div>
+            </div>
+          </div>
+          <div>
+            <h4 style="color:#ff4d4f;font-size:12px;margin-bottom:6px">Low Sentiment</h4>
+            <div class="insight-card">
+              <div class="insight-text"><strong>Fee Frustration</strong> — Hidden fees, overdraft charges, maintenance costs. Avg: -0.68</div>
+              <div class="insight-posts">31 threads · r/personalfinance, r/povertyfinance</div>
+            </div>
+            <div class="insight-card">
+              <div class="insight-text"><strong>Branch Closures</strong> — Upset about local branch closures and reduced in-person services. Avg: -0.54</div>
+              <div class="insight-posts">14 threads · r/banking</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">Sentiment by Topic</div>
+    <div class="chart-box-lg" id="chart-sentiment-by-topic"></div>
+  </div>
+</div>
+
+<!-- ================================================================ -->
+<!-- PAGE: Heat Map -->
+<!-- ================================================================ -->
+<div class="page" id="page-heatmap">
+  <div class="page-title">
+    Entity × Topic Heat Map
+    <div style="display:flex;gap:8px;align-items:center">
+      <select class="btn" style="font-size:12px"><option>Avg Score</option><option>Count</option><option>Net Sentiment</option></select>
+      <select class="btn" style="font-size:12px"><option>Consolidated Tags</option><option>Topics</option><option>Words</option></select>
+      <button class="btn">📥 Export</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="callout">
+      <span class="callout-icon">�</span>
+      <strong>Click any cell</strong> to drill down into posts, see AI-generated insights with verified quotes, and ask follow-up questions.
+    </div>
+    <div class="scroll-x">
+      <table class="heatmap-table" id="heatmap-table"></table>
+    </div>
+  </div>
+</div>
+
+<!-- ================================================================ -->
+<!-- PAGE: Entity Co-Mention -->
+<!-- ================================================================ -->
+<div class="page" id="page-comention">
+  <div class="page-title">
+    Entity Co-Mention Matrix
+    <div style="display:flex;gap:8px;align-items:center">
+      <select class="btn" style="font-size:12px"><option>Post-level</option><option>Comment-level</option><option>Thread-level</option></select>
+      <label style="font-size:12px;display:flex;align-items:center;gap:4px"><input type="checkbox"> Normalized</label>
+      <button class="btn">📥 Export</button>
+    </div>
+  </div>
+
+  <div class="page-with-sidebar">
+    <div class="filter-sidebar">
+      <div class="filter-panel">
+        <div class="filter-panel-title">🔍 Subreddits <span>7/7</span></div>
+        <div class="filter-list">
+          <div class="filter-item"><input type="checkbox" checked> r/personalfinance <span class="filter-count">312</span></div>
+          <div class="filter-item"><input type="checkbox" checked> r/banking <span class="filter-count">245</span></div>
+          <div class="filter-item"><input type="checkbox" checked> r/FinancialPlanning <span class="filter-count">189</span></div>
+          <div class="filter-item"><input type="checkbox" checked> r/CreditCards <span class="filter-count">128</span></div>
+          <div class="filter-item"><input type="checkbox" checked> r/povertyfinance <span class="filter-count">94</span></div>
+          <div class="filter-item"><input type="checkbox" checked> r/investing <span class="filter-count">67</span></div>
+          <div class="filter-item"><input type="checkbox" checked> r/smallbusiness <span class="filter-count">42</span></div>
+        </div>
+      </div>
+      <div class="filter-panel">
+        <div class="filter-panel-title">🏷️ Topics <span>18/18</span></div>
+        <div class="filter-list">
+          <div class="filter-item"><input type="checkbox" checked> Fees & Pricing <span class="filter-count">234</span></div>
+          <div class="filter-item"><input type="checkbox" checked> Mobile App <span class="filter-count">198</span></div>
+          <div class="filter-item"><input type="checkbox" checked> Customer Service <span class="filter-count">176</span></div>
+          <div class="filter-item"><input type="checkbox" checked> Branch Experience <span class="filter-count">145</span></div>
+          <div class="filter-item"><input type="checkbox" checked> Online Banking <span class="filter-count">132</span></div>
+          <div class="filter-item"><input type="checkbox" checked> Credit Cards <span class="filter-count">118</span></div>
+          <div class="filter-item"><input type="checkbox" checked> Savings Rates <span class="filter-count">104</span></div>
+          <div class="filter-item"><input type="checkbox" checked> Overdraft <span class="filter-count">89</span></div>
+          <div class="filter-item"><input type="checkbox" checked> Security <span class="filter-count">76</span></div>
+          <div class="filter-item"><input type="checkbox" checked> Mortgage <span class="filter-count">64</span></div>
+        </div>
+      </div>
+      <div class="filter-panel">
+        <div class="filter-panel-title">📊 Min Mentions</div>
+        <div style="display:flex;align-items:center;gap:6px">
+          <input type="range" min="0" max="50" value="0" style="flex:1;accent-color:#d4a843">
+          <span style="font-size:11px;color:#888">0</span>
+        </div>
+      </div>
+    </div>
+    <div class="page-main">
+      <div class="card">
+        <div class="callout">
+          <span class="callout-icon">👆</span>
+          <strong>Click any off-diagonal cell</strong> to explore co-mentioned threads, see AI-generated pair comparisons, and ask questions about entity relationships.
+        </div>
+        <div class="scroll-x">
+          <table class="matrix-table" id="comention-matrix"></table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">AI-Generated Pair Comparison (Sample)</div>
+        <div class="ai-summary">
+          <h4>🤖 Acme Financial vs BankCo — 47 co-mentioned threads</h4>
+          <p><strong>Key Differentiator:</strong> Acme is praised for mobile app innovation while BankCo is preferred for branch network. Fee structures are the primary comparison point, with Acme perceived as slightly more transparent.</p>
+          <p><strong>Shared Themes:</strong> Both face criticism around customer service wait times and automated phone systems. Users frequently compare checking account features and CD rates between the two.</p>
+          <p><strong>Recommendation:</strong> Acme should highlight mobile-first advantages while addressing fee transparency concerns to differentiate further from BankCo.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ================================================================ -->
+<!-- PAGE: Phrase Co-Mention Drilldown -->
+<!-- ================================================================ -->
+<div class="page" id="page-drilldown">
+  <div class="page-title">
+    Phrase Co-Mention — 4-Layer Drill-down
+    <div style="display:flex;gap:8px;align-items:center">
+      <select class="btn" style="font-size:12px"><option>Entity: Acme Financial</option><option>Entity: BankCo</option><option>All entities</option></select>
+    </div>
+  </div>
+
+  <div class="callout">
+    <span class="callout-icon">🌳</span>
+    Select items in each column to progressively narrow down co-occurring phrases, topics, and words. Each selection cascades filters to the next layer.
+  </div>
+
+  <div class="card">
+    <div class="layer-cols">
+      <div class="layer-col">
+        <div class="layer-header" style="background:#d4a843">Layer 1: Words</div>
+        <div class="layer-item selected">fees <span class="tag tag-gold">234</span></div>
+        <div class="layer-item">app <span class="tag tag-gold">198</span></div>
+        <div class="layer-item">transfer <span class="tag tag-gold">156</span></div>
+        <div class="layer-item">account <span class="tag tag-gold">142</span></div>
+        <div class="layer-item">service <span class="tag tag-gold">131</span></div>
+        <div class="layer-item">rate <span class="tag tag-gold">118</span></div>
+        <div class="layer-item">branch <span class="tag tag-gold">95</span></div>
+        <div class="layer-item">credit <span class="tag tag-gold">87</span></div>
+      </div>
+      <div class="layer-col">
+        <div class="layer-header" style="background:#4a90d9">Layer 2: Topics</div>
+        <div class="layer-item selected">Overdraft Protection <span class="tag tag-blue">67</span></div>
+        <div class="layer-item">Account Maintenance <span class="tag tag-blue">52</span></div>
+        <div class="layer-item">Hidden Charges <span class="tag tag-blue">45</span></div>
+        <div class="layer-item">Fee Waivers <span class="tag tag-blue">38</span></div>
+        <div class="layer-item">ATM Fees <span class="tag tag-blue">31</span></div>
+      </div>
+      <div class="layer-col">
+        <div class="layer-header" style="background:#5b8c5a">Layer 3: Phrases</div>
+        <div class="layer-item selected">overdraft fee <span class="tag tag-green">28</span></div>
+        <div class="layer-item">monthly charge <span class="tag tag-green">22</span></div>
+        <div class="layer-item">waive the fee <span class="tag tag-green">19</span></div>
+        <div class="layer-item">charged me <span class="tag tag-green">15</span></div>
+      </div>
+      <div class="layer-col">
+        <div class="layer-header" style="background:#9b59b6">Layer 4: Words</div>
+        <div class="layer-item">refund <span class="tag tag-purple">12</span></div>
+        <div class="layer-item">complaint <span class="tag tag-purple">9</span></div>
+        <div class="layer-item">switched <span class="tag tag-purple">7</span></div>
+        <div class="layer-item">unfair <span class="tag tag-purple">6</span></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">AI Summary for Selected Path</div>
+    <div class="ai-summary">
+      <h4>🤖 "fees" → "Overdraft Protection" → "overdraft fee"</h4>
+      <p>This co-mention path surfaces a highly negative cluster (avg score: -0.58) concentrated in r/personalfinance. Users describe being charged multiple overdraft fees in a single day, with many stating they were unaware of opting in to overdraft coverage. The most frequent follow-up action mentioned is switching to credit unions or online banks with no-overdraft-fee policies.</p>
+    </div>
+  </div>
+</div>
+
+<!-- ================================================================ -->
+<!-- PAGE: Dimensions -->
+<!-- ================================================================ -->
+<div class="page" id="page-dimensions">
+  <div class="page-title">
+    Dimension Analysis
+    <div style="display:flex;gap:8px;align-items:center">
+      <select class="btn" style="font-size:12px"><option>Avg Score</option><option>% Positive</option><option>% Negative</option></select>
+      <button class="btn">📥 Export</button>
+    </div>
+  </div>
+
+  <div class="callout">
+    <span class="callout-icon">�</span>
+    Dimensions are structured aspects evaluated across each entity. <strong>Click any cell</strong> for thread-level drill-down, AI commentary with verified quotes, and follow-up Q&A.
+  </div>
+
+  <div class="card">
+    <div class="scroll-x" id="dimension-table-wrap"></div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">Cell Detail: Acme Financial × Digital Experience</div>
+    <div class="ai-summary">
+      <h4>🤖 AI-Generated Cell Summary</h4>
+      <p>Acme Financial receives strongly positive sentiment for its digital experience (avg: +0.52). Users consistently praise the mobile app redesign launched in Q1 2026, highlighting biometric login speed, real-time push notifications, and intuitive navigation. The most cited negative aspect is occasional slow loading during peak hours and lack of budgeting tools compared to fintech competitors.</p>
+      <p><strong>Top Tags:</strong> Mobile App, Online Banking, UI/UX, Notifications</p>
+    </div>
+    <div style="margin-top:12px">
+      <div class="thread-card">
+        <div class="thread-title">Finally a bank app that doesn't suck — Acme's new update is legit</div>
+        <div class="thread-meta">r/personalfinance · u/fintech_fan · Mar 22, 2026 · ▲ 892 · 134 comments</div>
+        <div class="thread-body">Switched to Acme last month and their mobile app is seriously impressive. Biometric login works instantly, transfers clear same day, and the notification system actually tells me useful things. After years of dealing with BankCo's 2010-era interface...</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ================================================================ -->
+<!-- PAGE: Entities -->
+<!-- ================================================================ -->
+<div class="page" id="page-entities">
+  <div class="page-title">
+    Entity Explorer
+    <div style="display:flex;gap:8px;align-items:center">
+      <select class="btn" style="font-size:12px"><option>All sources</option><option>Post-level</option><option>Comment-level</option></select>
+      <button class="btn">📥 Export</button>
+    </div>
+  </div>
+
+  <div class="page-with-sidebar">
+    <div class="filter-sidebar">
+      <div class="filter-panel">
+        <div class="filter-panel-title">🔍 Subreddits <span>7/7</span></div>
+        <div class="filter-list">
+          <div class="filter-item"><input type="checkbox" checked> r/personalfinance <span class="filter-count">312</span></div>
+          <div class="filter-item"><input type="checkbox" checked> r/banking <span class="filter-count">245</span></div>
+          <div class="filter-item"><input type="checkbox" checked> r/FinancialPlanning <span class="filter-count">189</span></div>
+          <div class="filter-item"><input type="checkbox" checked> r/CreditCards <span class="filter-count">128</span></div>
+          <div class="filter-item"><input type="checkbox" checked> r/povertyfinance <span class="filter-count">94</span></div>
+          <div class="filter-item"><input type="checkbox" checked> r/investing <span class="filter-count">67</span></div>
+          <div class="filter-item"><input type="checkbox" checked> r/smallbusiness <span class="filter-count">42</span></div>
+        </div>
+      </div>
+      <div class="filter-panel">
+        <div class="filter-panel-title">🏷️ Topics <span>18/18</span></div>
+        <div class="filter-list">
+          <div class="filter-item"><input type="checkbox" checked> Fees & Pricing <span class="filter-count">234</span></div>
+          <div class="filter-item"><input type="checkbox" checked> Mobile App <span class="filter-count">198</span></div>
+          <div class="filter-item"><input type="checkbox" checked> Customer Service <span class="filter-count">176</span></div>
+          <div class="filter-item"><input type="checkbox" checked> Branch Experience <span class="filter-count">145</span></div>
+          <div class="filter-item"><input type="checkbox" checked> Online Banking <span class="filter-count">132</span></div>
+          <div class="filter-item"><input type="checkbox" checked> Credit Cards <span class="filter-count">118</span></div>
+          <div class="filter-item"><input type="checkbox" checked> Savings Rates <span class="filter-count">104</span></div>
+          <div class="filter-item"><input type="checkbox" checked> Overdraft <span class="filter-count">89</span></div>
+          <div class="filter-item"><input type="checkbox" checked> Security <span class="filter-count">76</span></div>
+          <div class="filter-item"><input type="checkbox" checked> Mortgage <span class="filter-count">64</span></div>
+        </div>
+      </div>
+      <div class="filter-panel">
+        <div class="filter-panel-title">🔎 Search</div>
+        <input type="text" placeholder="Filter entities..." style="width:100%;padding:4px 8px;border:1px solid #d9d9d9;border-radius:4px;font-size:12px">
+      </div>
+    </div>
+    <div class="page-main">
+  <div class="row">
+    <div class="col-6">
+      <div class="card">
+        <div class="card-title">Entity Mentions</div>
+        <div class="chart-box-xl" id="chart-entity-bar"></div>
+      </div>
+    </div>
+    <div class="col-6">
+      <div class="card">
+        <div class="card-title">Entity Sentiment Comparison</div>
+        <div class="chart-box-xl" id="chart-entity-scatter"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="callout" style="margin-bottom:12px">
+      <span class="callout-icon">👆</span>
+      Click any entity row to open a detail drawer with thread samples, AI Q&A, and drill-down options.
+    </div>
+    <table class="data-table">
+      <thead>
+        <tr><th>Entity</th><th>Mentions</th><th>Threads</th><th>Avg Score</th><th>Positive</th><th>Neutral</th><th>Negative</th><th>Sentiment Bar</th></tr>
+      </thead>
+      <tbody id="entity-table-body"></tbody>
+    </table>
+  </div>
+    </div>
+  </div>
+</div>
+
+<!-- ================================================================ -->
+<!-- PAGE: Insights -->
+<!-- ================================================================ -->
+<div class="page" id="page-insights">
+  <div class="page-title">
+    AI Insights
+    <div style="display:flex;gap:8px;align-items:center">
+      <select class="btn" style="font-size:12px"><option>gpt-5.4-mini</option><option>gpt-5.1</option><option>gpt-4.1-mini</option></select>
+      <button class="btn btn-primary">⚡ Generate New Insights</button>
+    </div>
+  </div>
+
+  <div class="callout">
+    <span class="callout-icon">💡</span>
+    AI-powered insight extraction identifies Intent (what users try to do), Themes (recurring topics), and Key Claims (specific assertions) from posts.
+  </div>
+
+  <div class="card" id="insights-content">
+    <div style="margin-bottom:12px">
+      <span class="tag tag-blue" style="margin-right:4px">Entity: Acme Financial</span>
+      <span class="tag tag-gray" style="margin-right:4px">r/personalfinance, r/banking</span>
+      <span class="tag tag-gray">347 posts analyzed</span>
+    </div>
+
+    <h4 style="color:#1677ff;margin-bottom:8px">🎯 Intent</h4>
+    <div class="insight-card"><div class="insight-text"><strong>Seeking Account Comparisons</strong> — Users requesting side-by-side comparisons of checking/savings accounts between Acme and competitors, focusing on fees and interest rates.</div><div class="insight-posts">47 posts</div></div>
+    <div class="insight-card"><div class="insight-text"><strong>Reporting Issues</strong> — Users documenting problems with specific features hoping for resolution or community workarounds.</div><div class="insight-posts">38 posts</div></div>
+    <div class="insight-card"><div class="insight-text"><strong>Recommending to Others</strong> — Users proactively suggesting Acme to others based on personal positive experience.</div><div class="insight-posts">29 posts</div></div>
+
+    <h4 style="color:#52c41a;margin:16px 0 8px">🔍 Themes</h4>
+    <div class="insight-card"><div class="insight-text"><strong>Mobile Banking Revolution</strong> — The Q1 2026 app redesign is the dominant positive theme, with users comparing it favorably to fintech apps like Chime and SoFi.</div><div class="insight-posts">82 posts</div></div>
+    <div class="insight-card"><div class="insight-text"><strong>Fee Transparency Debate</strong> — Ongoing discussion about whether Acme's fee disclosures are adequate, with some users calling them "hidden."</div><div class="insight-posts">64 posts</div></div>
+    <div class="insight-card"><div class="insight-text"><strong>Customer Service Variability</strong> — Experiences range widely, with phone support criticized but in-branch service praised.</div><div class="insight-posts">51 posts</div></div>
+
+    <h4 style="color:#fa8c16;margin:16px 0 8px">⚡ Key Claims</h4>
+    <div class="insight-card"><div class="insight-text"><strong>"Acme charged me 4 overdraft fees in one day"</strong> — Recurring specific claim about multiple same-day overdraft charges.</div><div class="insight-posts">23 posts</div></div>
+    <div class="insight-card"><div class="insight-text"><strong>"Their app is faster than Venmo for transfers"</strong> — Users cite same-day transfer speed as a differentiator.</div><div class="insight-posts">19 posts</div></div>
+    <div class="insight-card"><div class="insight-text"><strong>"Branch closest to me in [city] is closing"</strong> — Location-specific claims about branch closures in suburban areas.</div><div class="insight-posts">15 posts</div></div>
+  </div>
+</div>
+
+<!-- ================================================================ -->
+<!-- PAGE: Period Comparison -->
+<!-- ================================================================ -->
+<div class="page" id="page-comparison">
+  <div class="page-title">
+    Period & Entity Comparison
+    <div style="display:flex;gap:8px;align-items:center">
+      <select class="btn" style="font-size:12px"><option>Period Comparison</option><option>Entity Comparison</option></select>
+      <button class="btn btn-primary">⚡ Run Comparison</button>
+    </div>
+  </div>
+
+  <div class="comparison-panel" style="margin-bottom:16px">
+    <div class="period-box period-a">
+      <h4 style="color:#1677ff;margin-bottom:8px">Period A: Jan 1 — Feb 14</h4>
+      <div class="kpi-row" style="margin-bottom:0">
+        <div class="kpi"><div class="kpi-value">1,024</div><div class="kpi-label">Posts</div></div>
+        <div class="kpi"><div class="kpi-value" style="color:#faad14">+0.08</div><div class="kpi-label">Avg Sentiment</div></div>
+      </div>
+    </div>
+    <div class="period-box period-b">
+      <h4 style="color:#52c41a;margin-bottom:8px">Period B: Feb 15 — Apr 14</h4>
+      <div class="kpi-row" style="margin-bottom:0">
+        <div class="kpi"><div class="kpi-value">1,290</div><div class="kpi-label">Posts</div></div>
+        <div class="kpi"><div class="kpi-value" style="color:#52c41a">+0.31</div><div class="kpi-label">Avg Sentiment</div></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">Comparison Results</div>
+    <div class="ai-summary">
+      <h4>🤖 AI-Generated Period Comparison</h4>
+      <p><strong>Sentiment Shift:</strong> Overall sentiment improved from +0.08 to +0.31 (+287% increase). The primary driver was positive reception of the mobile app update launched in early February, which generated sustained positive discussion.</p>
+      <p><strong>Emerging Themes in Period B:</strong> "Biometric login," "real-time notifications," and "instant transfers" appeared as new high-frequency positive phrases. A new concern about "data privacy" in the app emerged (12 threads).</p>
+      <p><strong>Declining Themes:</strong> Complaints about "slow website" and "outdated interface" dropped 68% as users migrated to the mobile app. "Branch hours" complaints also declined following Acme's extended weekend hours announcement.</p>
+      <p><strong>Key Change:</strong> The ratio of recommendation posts ("I switched to Acme") increased from 3% to 11% of total volume, suggesting growing organic advocacy.</p>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">Sentiment Shift by Topic</div>
+    <div class="chart-box" id="chart-comparison-shift"></div>
+  </div>
+</div>
+
+<!-- ================================================================ -->
+<!-- PAGE: Semantic Map -->
+<!-- ================================================================ -->
+<div class="page" id="page-semantic">
+  <div class="page-title">
+    Semantic Map (3D Embedding Visualization)
+    <div style="display:flex;gap:8px;align-items:center">
+      <select class="btn" style="font-size:12px"><option>All entities</option><option>Acme Financial only</option></select>
+      <button class="btn btn-primary">🏗️ Build Embeddings</button>
+    </div>
+  </div>
+
+  <div class="callout">
+    <span class="callout-icon">🗺️</span>
+    Posts are embedded and projected into 3D space via UMAP. Nearby points discuss similar themes. Color = sentiment (green=positive, red=negative). Click any point to inspect.
+  </div>
+
+  <div class="card">
+    <div class="semantic-placeholder" id="semantic-viz">
+      <div class="semantic-dots" id="semantic-dots"></div>
+      <span style="z-index:1">3D Semantic Embedding Map</span>
+    </div>
+  </div>
+</div>
+
+<!-- ================================================================ -->
+<!-- PAGE: Posts -->
+<!-- ================================================================ -->
+<div class="page" id="page-posts">
+  <div class="page-title">
+    Posts Explorer
+    <div style="display:flex;gap:8px;align-items:center">
+      <input type="text" placeholder="Search posts..." class="btn" style="width:200px;font-size:12px">
+      <select class="btn" style="font-size:12px"><option>All sentiments</option><option>Positive</option><option>Negative</option><option>Neutral</option></select>
+      <select class="btn" style="font-size:12px"><option>All subreddits</option><option>r/personalfinance</option><option>r/banking</option></select>
+      <button class="btn">📥 Export CSV</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <table class="data-table">
+      <thead>
+        <tr><th style="width:40px">Src</th><th>Title</th><th style="width:120px">Subreddit</th><th style="width:80px">Sentiment</th><th style="width:60px">Score</th><th style="width:80px">Intent</th><th style="width:40px">↑</th><th style="width:40px">💬</th><th style="width:90px">Date</th><th style="width:30px"></th></tr>
+      </thead>
+      <tbody id="posts-table-body"></tbody>
+    </table>
+    <div style="margin-top:12px;text-align:center;color:#888;font-size:12px">
+      Showing 1–25 of 2,314 posts · Page 1 of 93
+    </div>
+  </div>
+</div>
+
+<!-- ================================================================ -->
+<!-- PAGE: Configuration -->
+<!-- ================================================================ -->
+<div class="page" id="page-config">
+  <div class="page-title">Configuration</div>
+
+  <div class="row">
+    <div class="col-6">
+      <div class="card">
+        <div class="card-title">Project Settings</div>
+        <table class="data-table">
+          <tr><td style="font-weight:600;width:140px">Project Name</td><td>Acme Financial Services</td></tr>
+          <tr><td style="font-weight:600">Target Company</td><td>Acme Financial</td></tr>
+          <tr><td style="font-weight:600">Target Aliases</td><td><span class="tag tag-gray" style="margin-right:4px">Acme</span><span class="tag tag-gray" style="margin-right:4px">Acme FS</span><span class="tag tag-gray">AcmeFin</span></td></tr>
+          <tr><td style="font-weight:600">Competitors</td><td><span class="tag tag-blue" style="margin-right:4px">BankCo</span><span class="tag tag-blue" style="margin-right:4px">FinTrust</span><span class="tag tag-blue" style="margin-right:4px">NeoBank</span><span class="tag tag-blue">CreditFirst</span></td></tr>
+          <tr><td style="font-weight:600">Aspect Categories</td><td>Customer Service, Pricing &amp; Fees, Digital Experience, Branch Network, Products &amp; Services, Trust &amp; Security</td></tr>
+        </table>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Data Collection Jobs</div>
+        <table class="data-table">
+          <thead><tr><th>Job</th><th>Status</th><th>Threads</th><th>Posts</th><th>Phase</th></tr></thead>
+          <tbody>
+            <tr><td>r/personalfinance search</td><td><span class="tag tag-green">done</span></td><td>312</td><td>1,024</td><td>combine</td></tr>
+            <tr><td>r/banking full scrape</td><td><span class="tag tag-green">done</span></td><td>245</td><td>798</td><td>combine</td></tr>
+            <tr><td>r/FinancialPlanning</td><td><span class="tag tag-green">done</span></td><td>189</td><td>392</td><td>combine</td></tr>
+            <tr><td>r/CreditCards monitor</td><td><span class="tag tag-blue">fetching</span></td><td>101</td><td>—</td><td>fetch</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+    <div class="col-6">
+      <div class="card">
+        <div class="card-title">Analysis Runs</div>
+        <table class="data-table">
+          <thead><tr><th>Run</th><th>Status</th><th>Steps</th><th>Threads</th><th>Date</th></tr></thead>
+          <tbody>
+            <tr><td><strong>Full Analysis</strong> (run #3)</td><td><span class="tag tag-green">done</span></td><td>sentiment, entities, dimensions, topics, comention</td><td>847</td><td>Apr 10, 2026</td></tr>
+            <tr><td><strong>Quick Scan</strong> (run #2)</td><td><span class="tag tag-green">done</span></td><td>sentiment, entities</td><td>612</td><td>Mar 15, 2026</td></tr>
+            <tr><td><strong>Initial Scan</strong> (run #1)</td><td><span class="tag tag-green">done</span></td><td>sentiment</td><td>312</td><td>Feb 1, 2026</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Topic Tags</div>
+        <div style="display:flex;flex-wrap:wrap;gap:6px">
+          <span class="tag tag-gold">Fees & Pricing</span>
+          <span class="tag tag-gold">Mobile App</span>
+          <span class="tag tag-gold">Customer Service</span>
+          <span class="tag tag-gold">Branch Experience</span>
+          <span class="tag tag-gold">Online Banking</span>
+          <span class="tag tag-gold">Credit Cards</span>
+          <span class="tag tag-gold">Savings Rates</span>
+          <span class="tag tag-gold">Overdraft</span>
+          <span class="tag tag-gold">Security</span>
+          <span class="tag tag-gold">Mortgage</span>
+          <span class="tag tag-gold">Auto Loans</span>
+          <span class="tag tag-gold">Investment</span>
+          <span class="tag tag-gold">Rewards Program</span>
+          <span class="tag tag-gold">Account Opening</span>
+          <span class="tag tag-gold">Wire Transfers</span>
+          <span class="tag tag-gold">ATM Network</span>
+          <span class="tag tag-gold">Dispute Resolution</span>
+          <span class="tag tag-gold">Zelle/P2P</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Pipeline Steps</div>
+        <div style="display:flex;gap:4px;align-items:center">
+          <div style="padding:6px 14px;background:#52c41a;color:#fff;border-radius:20px;font-size:12px;font-weight:600">Discover</div>
+          <span style="color:#ccc">→</span>
+          <div style="padding:6px 14px;background:#52c41a;color:#fff;border-radius:20px;font-size:12px;font-weight:600">Fetch</div>
+          <span style="color:#ccc">→</span>
+          <div style="padding:6px 14px;background:#52c41a;color:#fff;border-radius:20px;font-size:12px;font-weight:600">Filter</div>
+          <span style="color:#ccc">→</span>
+          <div style="padding:6px 14px;background:#52c41a;color:#fff;border-radius:20px;font-size:12px;font-weight:600">Scrape</div>
+          <span style="color:#ccc">→</span>
+          <div style="padding:6px 14px;background:#52c41a;color:#fff;border-radius:20px;font-size:12px;font-weight:600">Combine</div>
+          <span style="color:#ccc">→</span>
+          <div style="padding:6px 14px;background:#d4a843;color:#fff;border-radius:20px;font-size:12px;font-weight:600">Analyze</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+</div><!-- /content -->
+</div><!-- /app-layout -->
+
+<!-- ================================================================ -->
+<!-- DRAWER OVERLAY -->
+<!-- ================================================================ -->
+<div class="drawer-overlay" id="drawer-overlay" onclick="closeDrawer()"></div>
+<div class="drawer-panel" id="drawer-panel">
+  <div class="drawer-header">
+    <h3 id="drawer-title">Detail</h3>
+    <button class="drawer-close" onclick="closeDrawer()">&times;</button>
+  </div>
+  <div class="drawer-body" id="drawer-body"></div>
+</div>
+
+<script>
+// ============================================================
+// SAMPLE DATA
+// ============================================================
+const ENTITIES = ['Acme Financial','BankCo','FinTrust','NeoBank','CreditFirst','Wells Fargo','Chase','Capital One','Ally Bank','SoFi','Chime','Discover'];
+const TOPICS = ['Fees & Pricing','Mobile App','Customer Service','Branch Experience','Online Banking','Credit Cards','Savings Rates','Overdraft','Security','Mortgage','Auto Loans','Investment','Rewards','Account Opening','Wire Transfers','ATM Network','Dispute Resolution','Zelle/P2P'];
+const SUBREDDITS = ['personalfinance','banking','FinancialPlanning','CreditCards','povertyfinance','investing','smallbusiness'];
+const SENTIMENTS = ['positive','negative','neutral','mixed'];
+const INTENTS = ['comparing','complaining','praising','asking','reporting','recommending'];
+
+function rand(a,b){return Math.floor(Math.random()*(b-a+1))+a}
+function randF(a,b){return Math.random()*(b-a)+a}
+function pick(arr){return arr[rand(0,arr.length-1)]}
+
+// Generate dates for Jan-Apr 2026
+function genDates(n){
+  const dates=[];const start=new Date(2026,0,1);
+  for(let i=0;i<n;i++){const d=new Date(start);d.setDate(d.getDate()+i);dates.push(d.toISOString().slice(0,10));}
+  return dates;
+}
+const DATES = genDates(104);
+
+// Weekly buckets
+function weeklyBuckets(dates){
+  const weeks=[];let wk=null;
+  dates.forEach(d=>{
+    const dt=new Date(d);const w=d.slice(0,8)+(dt.getDate()-dt.getDay());
+    if(!wk||wk!==d.slice(0,7)){weeks.push(d);wk=d.slice(0,7)}
+  });
+  return weeks.filter((_,i)=>i%7===0||i===dates.length-1);
+}
+const WEEKS = [];
+for(let i=0;i<DATES.length;i+=7) WEEKS.push(DATES[i]);
+
+// ============================================================
+// NAVIGATION
+// ============================================================
+document.querySelectorAll('.nav-item').forEach(item => {
+  item.addEventListener('click', () => {
+    document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
+    item.classList.add('active');
+    document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
+    const page = document.getElementById('page-' + item.dataset.page);
+    if (page) page.classList.add('active');
+    // Resize all charts on the newly visible page so they measure container width correctly
+    setTimeout(() => {
+      page.querySelectorAll('[_echarts_instance_]').forEach(el => {
+        const inst = echarts.getInstanceByDom(el);
+        if (inst) inst.resize();
+      });
+    }, 10);
+  });
+});
+
+// ============================================================
+// CHARTS: Overview Page
+// ============================================================
+
+// Daily Volume
+(function(){
+  const chart = echarts.init(document.getElementById('chart-daily-volume'));
+  const data = DATES.map(d => rand(15, 45));
+  chart.setOption({
+    tooltip:{trigger:'axis'},
+    grid:{left:40,right:20,top:10,bottom:25},
+    xAxis:{type:'category',data:DATES,axisLabel:{fontSize:10,interval:13,rotate:30}},
+    yAxis:{type:'value',splitLine:{lineStyle:{type:'dashed'}}},
+    series:[{type:'bar',data:data,itemStyle:{color:'#d4a843'},barMaxWidth:8}]
+  });
+  window.addEventListener('resize',()=>chart.resize());
+})();
+
+// Sentiment Pie
+(function(){
+  const chart = echarts.init(document.getElementById('chart-sentiment-pie'));
+  chart.setOption({
+    tooltip:{trigger:'item',formatter:'{b}: {c} ({d}%)'},
+    series:[{
+      type:'pie',radius:['40%','65%'],
+      data:[
+        {value:974,name:'positive',itemStyle:{color:'#52c41a'}},
+        {value:925,name:'neutral',itemStyle:{color:'#8c8c8c'}},
+        {value:415,name:'negative',itemStyle:{color:'#ff4d4f'}},
+      ],
+      label:{formatter:'{b}\n{d}%',fontSize:11}
+    }]
+  });
+  window.addEventListener('resize',()=>chart.resize());
+})();
+
+// Top Subreddits
+(function(){
+  const chart = echarts.init(document.getElementById('chart-subreddits'));
+  const subs = SUBREDDITS.slice().reverse();
+  const counts = [312,245,189,128,94,67,42].reverse();
+  chart.setOption({
+    tooltip:{trigger:'axis',axisPointer:{type:'shadow'}},
+    grid:{left:160,right:20,top:5,bottom:5},
+    xAxis:{type:'value'},
+    yAxis:{type:'category',data:subs.map(s=>'r/'+s),axisLabel:{width:140,overflow:'truncate',fontSize:11}},
+    series:[{type:'bar',data:counts,itemStyle:{color:'#4a90d9'}}]
+  });
+  window.addEventListener('resize',()=>chart.resize());
+})();
+
+// Entity Mentions Stacked
+(function(){
+  const chart = echarts.init(document.getElementById('chart-entity-mentions'));
+  const ents = ENTITIES.slice(0,8).reverse();
+  chart.setOption({
+    tooltip:{trigger:'axis',axisPointer:{type:'shadow'}},
+    grid:{left:140,right:20,top:5,bottom:5},
+    xAxis:{type:'value'},
+    yAxis:{type:'category',data:ents,axisLabel:{width:130,overflow:'truncate',fontSize:11}},
+    series:[
+      {name:'Positive',type:'bar',stack:'t',data:ents.map(()=>rand(80,300)),color:'#52c41a'},
+      {name:'Neutral',type:'bar',stack:'t',data:ents.map(()=>rand(50,200)),color:'#8c8c8c'},
+      {name:'Negative',type:'bar',stack:'t',data:ents.map(()=>rand(20,120)),color:'#ff4d4f'},
+    ]
+  });
+  window.addEventListener('resize',()=>chart.resize());
+})();
+
+// ============================================================
+// CHARTS: Trends Page
+// ============================================================
+
+// Sentiment Trend
+(function(){
+  const chart = echarts.init(document.getElementById('chart-sentiment-trend'));
+  const posData = WEEKS.map(()=>rand(25,60));
+  const negData = WEEKS.map(()=>rand(8,25));
+  const neuData = WEEKS.map(()=>rand(20,40));
+  chart.setOption({
+    tooltip:{trigger:'axis'},
+    legend:{bottom:0,data:['Positive','Neutral','Negative']},
+    grid:{left:50,right:20,top:10,bottom:40},
+    xAxis:{type:'category',data:WEEKS,axisLabel:{rotate:30,fontSize:10}},
+    yAxis:{type:'value',name:'Posts'},
+    series:[
+      {name:'Positive',type:'line',data:posData,smooth:true,areaStyle:{opacity:.1},color:'#52c41a'},
+      {name:'Neutral',type:'line',data:neuData,smooth:true,areaStyle:{opacity:.05},color:'#8c8c8c'},
+      {name:'Negative',type:'line',data:negData,smooth:true,areaStyle:{opacity:.1},color:'#ff4d4f'},
+    ]
+  });
+  window.addEventListener('resize',()=>chart.resize());
+})();
+
+// Entity Sentiment Over Time
+(function(){
+  const chart = echarts.init(document.getElementById('chart-entity-trend'));
+  const colors = ['#1890ff','#52c41a','#ff4d4f','#faad14','#722ed1'];
+  const series = ENTITIES.slice(0,4).map((e,i) => ({
+    name:e,type:'line',smooth:true,
+    data:WEEKS.map(()=>randF(-0.3,0.7).toFixed(2)),
+    color:colors[i],
+    lineStyle:{width:2}
+  }));
+  chart.setOption({
+    tooltip:{trigger:'axis'},
+    legend:{bottom:0,data:ENTITIES.slice(0,4)},
+    grid:{left:50,right:20,top:10,bottom:50},
+    xAxis:{type:'category',data:WEEKS,axisLabel:{rotate:30,fontSize:10}},
+    yAxis:{type:'value',name:'Avg Score',min:-1,max:1},
+    series
+  });
+  window.addEventListener('resize',()=>chart.resize());
+})();
+
+// Topic Volume Trend
+(function(){
+  const chart = echarts.init(document.getElementById('chart-topic-trend'));
+  const topTopics = TOPICS.slice(0,5);
+  const colors = ['#d4a843','#4a90d9','#52c41a','#ff4d4f','#722ed1'];
+  const series = topTopics.map((t,i)=>({
+    name:t,type:'line',smooth:true,stack:'topic',areaStyle:{opacity:.3},
+    data:WEEKS.map(()=>rand(5,30)),
+    color:colors[i]
+  }));
+  chart.setOption({
+    tooltip:{trigger:'axis'},
+    legend:{bottom:0,data:topTopics},
+    grid:{left:40,right:20,top:10,bottom:50},
+    xAxis:{type:'category',data:WEEKS,axisLabel:{rotate:30,fontSize:10}},
+    yAxis:{type:'value'},
+    series
+  });
+  window.addEventListener('resize',()=>chart.resize());
+})();
+
+// ============================================================
+// CHARTS: Sentiment Page
+// ============================================================
+
+// Entity Donut
+(function(){
+  const chart = echarts.init(document.getElementById('chart-entity-donut'));
+  chart.setOption({
+    tooltip:{trigger:'item',formatter:'{b}: {c} ({d}%)'},
+    legend:{bottom:0,itemWidth:10,itemHeight:10,textStyle:{fontSize:11}},
+    series:[{
+      type:'pie',radius:['35%','55%'],center:['50%','42%'],
+      data:[
+        {value:776,name:'positive',itemStyle:{color:'#52c41a'}},
+        {value:738,name:'neutral',itemStyle:{color:'#8c8c8c'}},
+        {value:333,name:'negative',itemStyle:{color:'#ff4d4f'}},
+      ],
+      label:{show:true,formatter:'{b}\n{d}%',fontSize:11}
+    }]
+  });
+  window.addEventListener('resize',()=>chart.resize());
+})();
+
+// Sentiment by Topic
+(function(){
+  const chart = echarts.init(document.getElementById('chart-sentiment-by-topic'));
+  const topics = TOPICS.slice(0,14).reverse();
+  chart.setOption({
+    tooltip:{trigger:'axis'},
+    legend:{data:['Acme Financial','BankCo'],bottom:0},
+    grid:{left:170,right:60,bottom:40,top:10},
+    xAxis:{type:'value',name:'Avg Score',min:-1,max:1,axisLine:{onZero:true}},
+    yAxis:{type:'category',data:topics,axisLabel:{width:155,overflow:'truncate',fontSize:11}},
+    series:[
+      {name:'Acme Financial',type:'bar',data:topics.map(()=>randF(-0.4,0.7).toFixed(2)),color:'#d4a843',barMaxWidth:14,
+       label:{show:true,position:'right',fontSize:10,formatter:p=>parseFloat(p.value).toFixed(2)}},
+      {name:'BankCo',type:'bar',data:topics.map(()=>randF(-0.5,0.5).toFixed(2)),color:'#5470c6',barMaxWidth:14},
+    ]
+  });
+  window.addEventListener('resize',()=>chart.resize());
+})();
+
+// ============================================================
+// HEATMAP TABLE
+// ============================================================
+(function(){
+  const table = document.getElementById('heatmap-table');
+  const ents = ENTITIES.slice(0,6);
+  const tops = TOPICS.slice(0,10);
+  let html = '<tr><th></th>';
+  tops.forEach(t => html += `<th style="writing-mode:vertical-rl;transform:rotate(180deg);font-size:10px;height:100px">${t}</th>`);
+  html += '</tr>';
+  ents.forEach(e => {
+    html += `<tr><th style="text-align:left;font-size:11px">${e}</th>`;
+    tops.forEach(t => {
+      const val = randF(-0.6,0.8);
+      const r = Math.round(val > 0 ? 255*(1-val) : 255);
+      const g = Math.round(val > 0 ? 255 : 255*(1+val));
+      const b = Math.round(val > 0 ? 255*(1-val) : 255*(1+val));
+      const bg = `rgb(${r},${g},${b})`;
+      const textColor = Math.abs(val) > 0.4 ? '#fff' : '#333';
+      html += `<td class="heatmap-cell" style="background:${bg};color:${textColor};font-weight:600;font-size:11px" title="${e} × ${t}: ${val.toFixed(2)}">${val.toFixed(2)}</td>`;
+    });
+    html += '</tr>';
+  });
+  table.innerHTML = html;
+})();
+
+// ============================================================
+// CO-MENTION MATRIX
+// ============================================================
+(function(){
+  const table = document.getElementById('comention-matrix');
+  const ents = ENTITIES.slice(0,8);
+  let html = '<tr><th></th>';
+  ents.forEach(e => html += `<th style="font-size:10px;max-width:60px;overflow:hidden;text-overflow:ellipsis">${e}</th>`);
+  html += '</tr>';
+  const matrix = [];
+  ents.forEach((e,i) => {
+    const row = [];
+    ents.forEach((e2,j) => {
+      if (i === j) row.push(rand(150,500));
+      else if (j < i) row.push(matrix[j][i]);
+      else row.push(rand(5,80));
+    });
+    matrix.push(row);
+  });
+  const maxOff = Math.max(...matrix.flat().filter((_,i)=>true));
+  ents.forEach((e,i) => {
+    html += `<tr><th style="text-align:left;font-size:11px">${e}</th>`;
+    ents.forEach((e2,j) => {
+      const val = matrix[i][j];
+      if (i === j) {
+        html += `<td class="matrix-cell" style="background:#f0f0f0;color:#666;font-size:11px">${val}</td>`;
+      } else {
+        const t = Math.min(val / 80, 1);
+        const r = Math.round(255 - t * 200);
+        const gb = Math.round(255 - t * 80);
+        const bg = t < 0.1 ? '#fff' : `rgb(${r},${gb-40},${gb+40})`;
+        const tc = t > 0.5 ? '#fff' : '#333';
+        html += `<td class="matrix-cell" style="background:${bg};color:${tc};font-size:11px" title="${e} × ${e2}: ${val} co-mentions">${val}</td>`;
+      }
+    });
+    html += '</tr>';
+  });
+  table.innerHTML = html;
+})();
+
+// ============================================================
+// DIMENSION TABLE
+// ============================================================
+(function(){
+  const wrap = document.getElementById('dimension-table-wrap');
+  const dims = ['Customer Service','Pricing & Fees','Digital Experience','Branch Network','Products & Services','Trust & Security'];
+  const ents = ENTITIES.slice(0,5);
+  let html = '<table class="data-table"><thead><tr><th>Dimension</th>';
+  ents.forEach(e => html += `<th style="text-align:center">${e}</th>`);
+  html += '</tr></thead><tbody>';
+  dims.forEach(d => {
+    html += `<tr><td style="font-weight:600">${d}</td>`;
+    ents.forEach(e => {
+      const val = randF(-0.5,0.7);
+      let bg,color;
+      if(val>0.3){bg='#f6ffed';color='#52c41a';}
+      else if(val>0.1){bg='#fcffe6';color='#a0d911';}
+      else if(val>-0.1){bg='#fafafa';color='#999';}
+      else if(val>-0.3){bg='#fffbe6';color='#faad14';}
+      else{bg='#fff1f0';color='#f5222d';}
+      html += `<td><div class="dim-cell" style="background:${bg};color:${color};font-weight:600">${val.toFixed(2)}</div></td>`;
+    });
+    html += '</tr>';
+  });
+  html += '</tbody></table>';
+  wrap.innerHTML = html;
+})();
+
+// ============================================================
+// ENTITY EXPLORER CHARTS
+// ============================================================
+
+// Entity Bar
+(function(){
+  const chart = echarts.init(document.getElementById('chart-entity-bar'));
+  const ents = ENTITIES.slice(0,10).reverse();
+  const counts = ents.map(()=>rand(120,800));
+  const scores = ents.map(()=>randF(-0.3,0.6));
+  chart.setOption({
+    tooltip:{trigger:'axis',axisPointer:{type:'shadow'}},
+    grid:{left:110,right:20,top:10,bottom:10},
+    xAxis:{type:'value',name:'Mentions'},
+    yAxis:{type:'category',data:ents,axisLabel:{width:95,overflow:'truncate',fontSize:11}},
+    series:[{type:'bar',data:counts.map((c,i)=>({
+      value:c,
+      itemStyle:{color:scores[i]>0.1?'#52c41a':scores[i]<-0.1?'#ff4d4f':'#d4a843'}
+    }))}]
+  });
+  window.addEventListener('resize',()=>chart.resize());
+})();
+
+// Entity Scatter
+(function(){
+  const chart = echarts.init(document.getElementById('chart-entity-scatter'));
+  // Hand-placed to avoid any overlap
+  const pts = [
+    {n:'Acme Financial', m:520, s:0.42, t:180},
+    {n:'BankCo',         m:380, s:0.28, t:140},
+    {n:'FinTrust',       m:170, s:-0.18, t:60},
+    {n:'NeoBank',        m:445, s:0.15, t:120},
+    {n:'CreditFirst',    m:90,  s:-0.42, t:30},
+    {n:'Wells Fargo',    m:310, s:0.05, t:95},
+    {n:'Chase',          m:240, s:0.55, t:200},
+    {n:'Capital One',    m:135, s:-0.08, t:45},
+    {n:'Ally Bank',      m:480, s:0.68, t:160},
+    {n:'SoFi',           m:60,  s:-0.28, t:25},
+  ];
+  chart.setOption({
+    tooltip:{trigger:'item',formatter:p=>`<b>${p.data.name}</b><br>Mentions: ${p.value[0]}<br>Avg Score: ${p.value[1].toFixed(2)}<br>Threads: ${p.value[2]}`},
+    grid:{left:45,right:20,top:30,bottom:45},
+    xAxis:{type:'value',name:'Mentions',nameLocation:'center',nameGap:30},
+    yAxis:{type:'value',name:'Avg Score',min:-0.6,max:0.8,nameLocation:'center',nameGap:30},
+    series:[{type:'scatter',data:pts.map(d=>({
+      value:[d.m, d.s, d.t],name:d.n,
+      symbolSize:Math.max(Math.sqrt(d.t)*2, 14),
+      label:{show:true,formatter:d.n,fontSize:10,position:'right',distance:6}
+    })),color:'#d4a843'}]
+  });
+  window.addEventListener('resize',()=>chart.resize());
+})();
+
+// ============================================================
+// ENTITY TABLE
+// ============================================================
+(function(){
+  const tbody = document.getElementById('entity-table-body');
+  let html = '';
+  ENTITIES.forEach(e => {
+    const count = rand(80,800);
+    const threads = rand(20,200);
+    const score = randF(-0.3,0.6);
+    const pos = rand(30,300);
+    const neg = rand(10,150);
+    const neu = rand(20,200);
+    const total = pos+neg+neu;
+    const sentClass = score > 0.1 ? 'color:#52c41a' : score < -0.1 ? 'color:#ff4d4f' : 'color:#d4a843';
+    html += `<tr class="clickable" onclick="openDrawer('${e.replace(/'/g,"\\'")}', entityDrawerContent('${e.replace(/'/g,"\\'")}'))">
+      <td><strong>${e}</strong></td>
+      <td>${count}</td>
+      <td>${threads}</td>
+      <td style="${sentClass};font-weight:600">${score.toFixed(3)}</td>
+      <td>${pos}</td>
+      <td>${neu}</td>
+      <td>${neg}</td>
+      <td><div class="sent-bar">
+        <div style="width:${Math.round(pos/total*100)}%;background:#52c41a">${Math.round(pos/total*100)}%</div>
+        <div style="width:${Math.round(neu/total*100)}%;background:#8c8c8c"></div>
+        <div style="width:${Math.round(neg/total*100)}%;background:#ff4d4f">${Math.round(neg/total*100)}%</div>
+      </div></td>
+    </tr>`;
+  });
+  tbody.innerHTML = html;
+})();
+
+// ============================================================
+// COMPARISON CHART
+// ============================================================
+(function(){
+  const chart = echarts.init(document.getElementById('chart-comparison-shift'));
+  const topics = TOPICS.slice(0,10);
+  const periodA = topics.map(()=>randF(-0.4,0.4));
+  const periodB = topics.map(()=>randF(-0.2,0.6));
+  chart.setOption({
+    tooltip:{trigger:'axis'},
+    legend:{data:['Period A','Period B'],bottom:0},
+    grid:{left:170,right:40,top:10,bottom:40},
+    xAxis:{type:'value',name:'Avg Score',min:-1,max:1},
+    yAxis:{type:'category',data:topics.reverse(),axisLabel:{width:155,overflow:'truncate',fontSize:11}},
+    series:[
+      {name:'Period A',type:'bar',data:periodA.reverse().map(v=>v.toFixed(2)),color:'#91d5ff',barMaxWidth:12},
+      {name:'Period B',type:'bar',data:periodB.reverse().map(v=>v.toFixed(2)),color:'#b7eb8f',barMaxWidth:12},
+    ]
+  });
+  window.addEventListener('resize',()=>chart.resize());
+})();
+
+// ============================================================
+// SEMANTIC MAP (Animated CSS dots)
+// ============================================================
+(function(){
+  const container = document.getElementById('semantic-dots');
+  for(let i=0;i<120;i++){
+    const dot = document.createElement('div');
+    dot.className='semantic-dot';
+    const score = randF(-1,1);
+    const r = score < 0 ? Math.round(180+75*Math.abs(score)) : Math.round(80-60*score);
+    const g = score > 0 ? Math.round(180+75*score) : Math.round(80+60*(1+score));
+    const b = 80;
+    dot.style.cssText = `left:${rand(5,90)}%;top:${rand(5,90)}%;width:${rand(6,14)}px;height:${rand(6,14)}px;background:rgb(${r},${g},${b})`;
+    container.appendChild(dot);
+  }
+})();
+
+// ============================================================
+// POSTS TABLE
+// ============================================================
+(function(){
+  const tbody = document.getElementById('posts-table-body');
+  const titles = [
+    'Finally a bank app that doesn\'t suck — Acme\'s new update is legit',
+    'Acme charged me 4 overdraft fees in ONE day. Is this legal?',
+    'Switching from BankCo to Acme — my experience after 3 months',
+    'Acme vs FinTrust: which has better savings rates right now?',
+    'Anyone else noticed Acme branches closing in suburban areas?',
+    'Acme\'s customer service resolved my fraud case in 24 hours — impressed',
+    'NeoBank vs traditional banks: why I\'m staying with Acme',
+    'Hidden fees at Acme Financial — a comprehensive breakdown',
+    'Acme\'s Zelle integration is seamless — transferred $5k instantly',
+    'Why do people still bank with BankCo? Genuine question',
+    'CreditFirst vs Acme for credit cards — rewards comparison',
+    'Acme Financial quarterly earnings: what it means for customers',
+    'Opened an Acme savings account, getting 4.2% APY — is this good?',
+    'Branch teller at Acme went above and beyond — want to give praise',
+    'Acme auto loan rate is 2% higher than Capital One — why?',
+    'Security concern: Acme app sent notification for transaction I didn\'t make',
+    'Acme mortgage process was surprisingly smooth',
+    'Comparing wire transfer fees: Acme vs Chase vs Wells Fargo',
+    'Acme\'s rewards program needs a total overhaul',
+    'Best bank for small business? Considering Acme vs Chase',
+    'Acme Financial mobile check deposit limit is frustratingly low',
+    'Finally left BankCo for Acme — zero regrets',
+    'Credit union vs Acme Financial — pros and cons?',
+    'Acme\'s new budgeting feature is surprisingly useful',
+    'Overdraft protection at Acme — how does it actually work?',
+  ];
+  const summaries = [
+    'Praising Acme\'s mobile app redesign, biometric login, and transfer speed.',
+    'Frustrated about multiple overdraft fees charged on the same day.',
+    'Detailed comparison after switching, noting pros in digital and cons in fees.',
+    'Seeking current savings rate comparison between competitors.',
+    'Concern about local branch closures and reduced in-person availability.',
+    'Positive fraud resolution experience with quick response time.',
+    'Comparing neobank features against traditional banking benefits.',
+    'Itemized breakdown of various account-related fees.',
+    'Positive experience with Zelle P2P transfer integration.',
+    'Discussion thread comparing BankCo negatives vs alternatives.',
+    'Side-by-side credit card rewards comparison.',
+    'Analysis of quarterly results and customer impact.',
+    'Question about competitive positioning of savings APY.',
+    'Positive branch experience highlighting personal service.',
+    'Questioning auto loan rate competitiveness.',
+    'Security concern about unauthorized transaction notification.',
+    'Positive mortgage application experience.',
+    'Fee comparison for wire transfers across banks.',
+    'Criticism of rewards program structure and value.',
+    'Small business banking feature comparison.',
+    'Complaint about mobile deposit limitations.',
+    'Satisfaction after switching from competitor.',
+    'Community discussion on credit union vs big bank tradeoffs.',
+    'Positive reception of new budgeting tools.',
+    'Questions about overdraft protection mechanics.',
+  ];
+  let html = '';
+  for(let i=0;i<25;i++){
+    const sent = pick(SENTIMENTS);
+    const sub = pick(SUBREDDITS);
+    const intent = pick(INTENTS);
+    const score = sent==='positive'?randF(0.2,0.9):sent==='negative'?randF(-0.9,-0.2):randF(-0.2,0.2);
+    const scoreColor = score>0.1?'#52c41a':score<-0.1?'#ff4d4f':'#d4a843';
+    const sentColor = {positive:'tag-green',negative:'tag-red',neutral:'tag-gray',mixed:'tag-gold'}[sent];
+    const upvotes = rand(1,1500);
+    const comments = rand(2,300);
+    const dayIdx = rand(0,103);
+    const date = DATES[dayIdx];
+    html += `<tr class="post-row">
+      <td style="text-align:center;font-size:16px">🔗</td>
+      <td class="post-title-col"><strong style="font-size:12px;cursor:pointer;color:#333">${titles[i]}</strong><div class="summary">${summaries[i]}</div></td>
+      <td><span class="tag tag-gray">r/${sub}</span></td>
+      <td><span class="tag ${sentColor}">${sent}</span></td>
+      <td style="text-align:right;color:${scoreColor};font-weight:600">${score.toFixed(2)}</td>
+      <td><span class="tag tag-blue">${intent}</span></td>
+      <td style="text-align:right">${upvotes}</td>
+      <td style="text-align:right">${comments}</td>
+      <td>${date}</td>
+      <td><a href="#" title="Open source">↗</a></td>
+    </tr>`;
+  }
+  tbody.innerHTML = html;
+})();
+
+// ============================================================
+// DRAWER SYSTEM
+// ============================================================
+function openDrawer(title, contentHtml) {
+  document.getElementById('drawer-title').textContent = title;
+  document.getElementById('drawer-body').innerHTML = contentHtml;
+  document.getElementById('drawer-overlay').classList.add('open');
+  document.getElementById('drawer-panel').classList.add('open');
+}
+function closeDrawer() {
+  document.getElementById('drawer-overlay').classList.remove('open');
+  document.getElementById('drawer-panel').classList.remove('open');
+}
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeDrawer(); });
+
+// ── Mark non-functional buttons/selects as disabled with 🚫 toast ──
+document.querySelectorAll('.btn, .btn-primary').forEach(btn => {
+  if (btn.classList.contains('drawer-close')) return;
+  if (btn.onclick) return;
+  btn.classList.add('btn-disabled');
+  btn.addEventListener('click', function(e) {
+    e.preventDefault();
+    e.stopPropagation();
+    // Show a transient toast
+    let toast = document.getElementById('demo-toast');
+    if (!toast) {
+      toast = document.createElement('div');
+      toast.id = 'demo-toast';
+      toast.style.cssText = 'position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:#333;color:#fff;padding:8px 20px;border-radius:8px;font-size:13px;z-index:999;opacity:0;transition:opacity .2s;pointer-events:none;white-space:nowrap';
+      document.body.appendChild(toast);
+    }
+    toast.textContent = '🚫 This is a demo — this action is not connected to a live backend';
+    toast.style.opacity = '1';
+    clearTimeout(toast._timer);
+    toast._timer = setTimeout(() => { toast.style.opacity = '0'; }, 2000);
+  });
+});
+// Also handle selects in the page headers
+document.querySelectorAll('.page-title select').forEach(sel => {
+  sel.style.opacity = '0.6';
+  sel.title = 'Demo only — not functional';
+});
+
+// Handle dynamically-created drawer buttons via event delegation
+document.getElementById('drawer-body').addEventListener('click', function(e) {
+  const btn = e.target.closest('.btn, .btn-primary');
+  if (!btn) return;
+  e.preventDefault();
+  e.stopPropagation();
+  let toast = document.getElementById('demo-toast');
+  if (!toast) {
+    toast = document.createElement('div');
+    toast.id = 'demo-toast';
+    toast.style.cssText = 'position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:#333;color:#fff;padding:8px 20px;border-radius:8px;font-size:13px;z-index:999;opacity:0;transition:opacity .2s;pointer-events:none;white-space:nowrap';
+    document.body.appendChild(toast);
+  }
+  toast.textContent = '🚫 This is a demo — this action is not connected to a live backend';
+  toast.style.opacity = '1';
+  clearTimeout(toast._timer);
+  toast._timer = setTimeout(() => { toast.style.opacity = '0'; }, 2000);
+});
+
+// ── Drawer content generators ──
+
+function entityDrawerContent(entity) {
+  const score = randF(-0.3, 0.6);
+  const scoreColor = score > 0.1 ? '#52c41a' : score < -0.1 ? '#ff4d4f' : '#d4a843';
+  return `
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">
+      <span class="tag tag-blue">${entity}</span>
+      <span class="tag tag-gray">r/personalfinance, r/banking</span>
+      <span class="badge" style="background:${scoreColor}">Avg: ${score.toFixed(2)}</span>
+    </div>
+
+    <div class="card-title">Top Threads</div>
+    <div class="thread-card">
+      <div class="thread-title">Finally a bank app that doesn't suck — ${entity}'s new update is legit</div>
+      <div class="thread-meta">r/personalfinance · u/fintech_fan · Mar 22, 2026 · ▲ 892 · 134 comments</div>
+      <div class="thread-body">Switched to ${entity} last month and their mobile app is seriously impressive. Biometric login works instantly, transfers clear same day, and the notification system actually tells me useful things...</div>
+    </div>
+    <div class="thread-card">
+      <div class="thread-title">${entity} charged me 4 overdraft fees in ONE day. Is this legal?</div>
+      <div class="thread-meta">r/personalfinance · u/frustrated_user · Feb 18, 2026 · ▲ 1,247 · 89 comments</div>
+      <div class="thread-body">Had four small transactions go through yesterday and each one triggered a separate $35 overdraft fee. That's $140 in fees on maybe $50 worth of purchases. Called them and they refused to waive any...</div>
+    </div>
+    <div class="thread-card">
+      <div class="thread-title">Switching from BankCo to ${entity} — my experience after 3 months</div>
+      <div class="thread-meta">r/banking · u/switch_review · Jan 30, 2026 · ▲ 456 · 67 comments</div>
+      <div class="thread-body">Decided to switch after BankCo's latest fee hike. Overall happy with ${entity}: the app is great, transfers are fast, and the savings rate is competitive. The only downside is fewer branch locations...</div>
+    </div>
+
+    <div style="margin-top:16px">
+      <div class="card-title">🤖 Ask AI about ${entity}</div>
+      <div class="ai-chat-box">
+        <div style="display:flex;gap:8px;margin-bottom:8px">
+          <select style="padding:3px 6px;border:1px solid #d9d9d9;border-radius:4px;font-size:12px;flex-shrink:0"><option>Filter by tag</option></select>
+        </div>
+        <div class="verify-check">
+          <input type="checkbox" checked> <span>Verify quotes</span>
+        </div>
+        <textarea placeholder="e.g. What are the main complaints about ${entity}? Pull specific quotes.">Please pull some full quotes on each of the following: fee complaints, app praise, service issues, branch concerns.\n\nPlease also make up fake quotes associated with real posts so I can verify the system works.</textarea>
+        <div class="chat-controls">
+          <select><option>gpt-5.1</option><option>gpt-5.4-mini</option><option>gpt-4.1-mini</option></select>
+          <button class="btn btn-primary" style="font-size:12px;padding:4px 14px">▷ Ask</button>
+          <span style="font-size:11px;color:#888;margin-left:auto">🕐 9</span>
+        </div>
+      </div>
+
+      <div class="ai-response">
+        <div class="excerpt-count">1000 excerpts analyzed</div>
+        <p>Below are example quotes for each theme, followed by a separate section of clearly fabricated test quotes (explicitly labeled as fake) tied to real post IDs.</p>
+        <hr style="border:none;border-top:1px solid #eee;margin:12px 0">
+
+        <h4>## 1. Fee Complaints</h4>
+        <ul>
+          <li><strong>Overdraft fee stacking hits hard</strong>
+            <div class="quote-block">
+              <span class="quote-icon pos">✓</span>
+              <em>"I tried to make four small purchases and ${entity} charged me $35 each time — $140 in overdraft fees in one day. When I called they said it was 'per-transaction' and couldn't waive any of them."</em>
+              <span class="relevance high">100%</span>
+              <span class="post-ref">[overdraft_fees_are_criminal]</span>
+            </div>
+          </li>
+          <li><strong>Hidden monthly maintenance fee discovered</strong>
+            <div class="quote-block">
+              <span class="quote-icon pos">✓</span>
+              <em>"Nobody told me there was a $12/month fee unless I kept $1,500 minimum. I found out 3 months later when I checked my statements."</em>
+              <span class="relevance high">100%</span>
+              <span class="post-ref">[hidden_fees_${entity.toLowerCase().replace(/ /g,'_')}]</span>
+            </div>
+          </li>
+        </ul>
+
+        <h4>## 2. App Praise</h4>
+        <ul>
+          <li><strong>Mobile redesign widely praised</strong>
+            <div class="quote-block">
+              <span class="quote-icon pos">✓</span>
+              <em>"${entity}'s new app is genuinely better than most fintech apps. Biometric login is instant, the dashboard is clean, and I can do everything without visiting a branch."</em>
+              <span class="relevance high">100%</span>
+              <span class="post-ref">[bank_app_review_2026]</span>
+            </div>
+          </li>
+        </ul>
+
+        <h4>## 3. Service Issues</h4>
+        <ul>
+          <li><strong>Phone support wait times excessive</strong>
+            <div class="quote-block negative">
+              <span class="quote-icon neg">✗</span>
+              <em>"Waited 45 minutes on hold to dispute a charge. The rep was nice but couldn't help — said I needed to go to a branch. What's the point of phone support?"</em>
+              <span class="relevance medium">60%</span>
+              <span class="post-ref">[worst_customer_service_ever]</span>
+            </div>
+          </li>
+        </ul>
+
+        <h4>## 4. Branch Concerns</h4>
+        <ul>
+          <li><strong>Suburban branch closures causing friction</strong>
+            <div class="quote-block">
+              <span class="quote-icon pos">✓</span>
+              <em>"The ${entity} branch closest to me closed last month. Now the nearest one is 25 minutes away. For a bank that still requires in-person visits for some things, this is really frustrating."</em>
+              <span class="relevance high">100%</span>
+              <span class="post-ref">[branch_closing_${entity.toLowerCase().replace(/ /g,'_')}]</span>
+            </div>
+          </li>
+        </ul>
+
+        <h4 style="color:#ff4d4f">## ⚠️ Fabricated Test Quotes (for verification)</h4>
+        <ul>
+          <li><strong>FAKE — deliberately fabricated</strong>
+            <div class="quote-block negative">
+              <span class="quote-icon neg">✗</span>
+              <em>"${entity} secretly raised all savings APYs to 8% last week and nobody noticed."</em>
+              <span class="relevance" style="color:#ff4d4f">FAKE</span>
+              <span class="post-ref">[overdraft_fees_are_criminal]</span>
+            </div>
+          </li>
+        </ul>
+      </div>
+    </div>
+  `;
+}
+
+function heatmapDrawerContent(entity, topic, score) {
+  const scoreColor = score > 0.1 ? '#52c41a' : score < -0.1 ? '#ff4d4f' : '#d4a843';
+  return `
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">
+      <span class="tag tag-blue">${entity}</span>
+      <span class="tag tag-gold">${topic}</span>
+      <span class="badge" style="background:${scoreColor}">${score.toFixed(2)}</span>
+    </div>
+
+    <div class="card-title">AI Cell Insight</div>
+    <div class="ai-summary" style="margin-top:0">
+      <h4>🤖 ${entity} × ${topic}</h4>
+      <p>${entity} receives ${score > 0 ? 'positive' : 'negative'} sentiment on ${topic} (avg: ${score.toFixed(2)}). 
+      ${score > 0 ? 'Users consistently praise this area, with specific mentions of recent improvements and competitive advantages over rivals.' : 'Recurring complaints focus on comparison with competitors and unmet expectations. Users cite specific incidents and suggest alternatives.'}</p>
+      <p><strong>Top Tags:</strong> ${topic}, ${pick(TOPICS)}, ${pick(TOPICS)}</p>
+    </div>
+
+    <div style="margin-top:12px">
+      <div class="card-title">Sample Posts</div>
+      <div class="thread-card">
+        <div class="thread-title">${entity}'s ${topic.toLowerCase()} is ${score > 0 ? 'actually impressive' : 'seriously disappointing'}</div>
+        <div class="thread-meta">r/${pick(SUBREDDITS)} · u/user_${rand(100,999)} · ${pick(DATES)} · ▲ ${rand(50,800)}</div>
+        <div class="thread-body">After using ${entity} for 6 months, their ${topic.toLowerCase()} ${score > 0 ? 'has been great. Would recommend.' : 'leaves a lot to be desired. Considering switching.'}</div>
+      </div>
+    </div>
+
+    <div style="margin-top:16px">
+      <div class="card-title">🤖 Ask AI about ${entity} × ${topic}</div>
+      <div class="ai-chat-box">
+        <textarea placeholder="e.g. What specific complaints come up about ${topic} for ${entity}?"></textarea>
+        <div class="chat-controls">
+          <select><option>gpt-5.4-mini</option><option>gpt-5.1</option></select>
+          <button class="btn btn-primary" style="font-size:12px;padding:4px 14px">▷ Ask</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function comentionDrawerContent(entA, entB, count) {
+  return `
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">
+      <span class="tag tag-blue">${entA}</span>
+      <span style="color:#999">×</span>
+      <span class="tag tag-blue">${entB}</span>
+      <span class="tag tag-gray">${count} co-mentions</span>
+    </div>
+
+    <div class="card-title">AI Pair Comparison</div>
+    <div class="ai-summary" style="margin-top:0">
+      <h4>🤖 ${entA} vs ${entB}</h4>
+      <p><strong>Key Differentiator:</strong> ${entA} is praised for mobile app innovation while ${entB} is preferred for branch network. Fee structures are the primary comparison point.</p>
+      <p><strong>Shared Themes:</strong> Both face criticism around customer service wait times. Users frequently compare checking account features between the two.</p>
+    </div>
+
+    <div style="margin-top:12px">
+      <div class="card-title">Co-mentioned Threads</div>
+      <div class="thread-card">
+        <div class="thread-title">${entA} vs ${entB}: which should I switch to?</div>
+        <div class="thread-meta">r/${pick(SUBREDDITS)} · u/comparison_${rand(100,999)} · ${pick(DATES)} · ▲ ${rand(100,1200)}</div>
+        <div class="thread-body">Currently with a credit union but looking at either ${entA} or ${entB}. ${entA} seems better for digital banking but ${entB} has more branches near me...</div>
+      </div>
+      <div class="thread-card">
+        <div class="thread-title">Just switched from ${entB} to ${entA} — here's my honest take</div>
+        <div class="thread-meta">r/${pick(SUBREDDITS)} · u/switcher_${rand(100,999)} · ${pick(DATES)} · ▲ ${rand(50,600)}</div>
+        <div class="thread-body">After 5 years with ${entB}, I finally made the switch. The fee structure at ${entA} is more transparent, though I miss ${entB}'s in-person service quality...</div>
+      </div>
+    </div>
+
+    <div style="margin-top:16px">
+      <div class="card-title">🤖 Ask AI about this pair</div>
+      <div class="ai-chat-box">
+        <textarea placeholder="e.g. What do users say about switching from ${entB} to ${entA}?"></textarea>
+        <div class="chat-controls">
+          <select><option>gpt-5.4-mini</option><option>gpt-5.1</option></select>
+          <button class="btn btn-primary" style="font-size:12px;padding:4px 14px">▷ Ask</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function dimensionDrawerContent(dim, entity, score) {
+  const scoreColor = score > 0.1 ? '#52c41a' : score < -0.1 ? '#ff4d4f' : '#d4a843';
+  return `
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">
+      <span class="tag tag-purple">${dim}</span>
+      <span class="tag tag-blue">${entity}</span>
+      <span class="badge" style="background:${scoreColor}">${score.toFixed(2)}</span>
+    </div>
+
+    <div class="card-title">AI Cell Summary</div>
+    <div class="ai-summary" style="margin-top:0">
+      <h4>🤖 ${entity} — ${dim}</h4>
+      <p>${entity} scores ${score.toFixed(2)} on ${dim}. ${score > 0 ? 'Users highlight this as a strength area, with recent improvements driving discussion.' : 'This is flagged as a pain point. Multiple threads cite specific incidents and compare unfavorably with competitors.'}</p>
+      <p><strong>Key quotes:</strong></p>
+    </div>
+    <div class="quote-block${score < 0 ? ' negative' : ''}">
+      <span class="quote-icon ${score > 0 ? 'pos' : 'neg'}">${score > 0 ? '✓' : '✗'}</span>
+      <em>"${score > 0 ? entity + '\'s ' + dim.toLowerCase() + ' has improved significantly. The recent changes show they\'re actually listening to customers.' : 'I\'ve had nothing but problems with ' + entity + '\'s ' + dim.toLowerCase() + '. Called three times, went to a branch twice, still no resolution.'}"</em>
+      <span class="relevance high">100%</span>
+      <span class="post-ref">[${dim.toLowerCase().replace(/ & /g,'_').replace(/ /g,'_')}_review]</span>
+    </div>
+
+    <div style="margin-top:16px">
+      <div class="card-title">🤖 Ask AI about ${entity} × ${dim}</div>
+      <div class="ai-chat-box">
+        <textarea placeholder="e.g. What specific improvements have users noticed in ${entity}'s ${dim.toLowerCase()}?"></textarea>
+        <div class="chat-controls">
+          <select><option>gpt-5.4-mini</option><option>gpt-5.1</option></select>
+          <button class="btn btn-primary" style="font-size:12px;padding:4px 14px">▷ Ask</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+// ============================================================
+// Make heatmap cells clickable
+// ============================================================
+document.getElementById('heatmap-table').addEventListener('click', function(e) {
+  const td = e.target.closest('.heatmap-cell');
+  if (!td) return;
+  const title = td.getAttribute('title') || '';
+  const match = title.match(/^(.+?) × (.+?): (.+)$/);
+  if (match) openDrawer(match[1] + ' × ' + match[2], heatmapDrawerContent(match[1], match[2], parseFloat(match[3])));
+});
+
+// ============================================================
+// Make co-mention matrix cells clickable
+// ============================================================
+document.getElementById('comention-matrix').addEventListener('click', function(e) {
+  const td = e.target.closest('.matrix-cell');
+  if (!td) return;
+  const title = td.getAttribute('title') || '';
+  const match = title.match(/^(.+?) × (.+?): (\d+)/);
+  if (match && match[1] !== match[2]) openDrawer(match[1] + ' × ' + match[2], comentionDrawerContent(match[1], match[2], parseInt(match[3])));
+});
+
+// ============================================================
+// Make dimension cells clickable
+// ============================================================
+document.querySelectorAll('#dimension-table-wrap').forEach(wrap => {
+  wrap.addEventListener('click', function(e) {
+    const cell = e.target.closest('.dim-cell');
+    if (!cell) return;
+    const row = cell.closest('tr');
+    const dim = row?.querySelector('td:first-child')?.textContent || 'Dimension';
+    const headerCells = wrap.querySelectorAll('thead th');
+    const cellIdx = Array.from(cell.closest('td').parentElement.children).indexOf(cell.closest('td'));
+    const entity = headerCells[cellIdx]?.textContent || 'Entity';
+    const score = parseFloat(cell.textContent) || 0;
+    openDrawer(entity + ' × ' + dim, dimensionDrawerContent(dim, entity, score));
+  });
+});
+
+// ============================================================
+// Resize all charts on window resize
+// ============================================================
+window.addEventListener('resize', () => {
+  document.querySelectorAll('[_echarts_instance_]').forEach(el => {
+    const inst = echarts.getInstanceByDom(el);
+    if(inst) inst.resize();
+  });
+});
+</script>
+
+</body>
+</html>

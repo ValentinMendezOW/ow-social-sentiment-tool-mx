@@ -99,7 +99,7 @@ export default function SemanticMap() {
       const u = await api.post('/jobs/semantic-map/build-umap', {
         run_id: runId,
       }, { timeout: 120000 })
-      message.success(`UMAP projection complete (${u.data.items} points)`)
+      message.success(`3D projection complete (${u.data.items} points)`)
 
       setStatus({ has_embeddings: true, has_umap: true, n_items: r.data.items })
     } catch (e) {

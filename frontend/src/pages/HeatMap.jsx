@@ -1,13 +1,14 @@
 import { useEffect, useState, useMemo, useCallback } from 'react'
 import { Card, Spin, Select, Space, Button, Checkbox, Tag, Typography, Drawer, Table,
-  Empty, Input, Radio, Tooltip, Divider, Badge, message } from 'antd'
+  Empty, Input, Radio, Tooltip, Divider, Badge, message, Collapse, List, Modal } from 'antd'
 import { DownloadOutlined, BulbOutlined, ReloadOutlined, SearchOutlined,
-  ThunderboltOutlined, LinkOutlined, RobotOutlined } from '@ant-design/icons'
+  ThunderboltOutlined, LinkOutlined, RobotOutlined, SendOutlined, HistoryOutlined } from '@ant-design/icons'
 import ReactECharts from 'echarts-for-react'
 import { useOutletContext } from 'react-router-dom'
 import api from '../api/client'
 import { downloadCSV } from '../utils/csvExport'
 import ExportHtmlButton from '../components/ExportHtmlButton'
+import VerifiedQuoteRenderer from '../utils/VerifiedQuoteRenderer'
 
 const { Text, Paragraph } = Typography
 const SENTIMENT_COLORS = { positive: 'green', negative: 'red', neutral: 'default', mixed: 'orange' }
@@ -84,6 +85,59 @@ export default function HeatMap() {
   const [batchResult, setBatchResult] = useState(null)
   const [entityScope, setEntityScope] = useState('all')
 
+  // AI chat state
+  const [chatQuestion, setChatQuestion] = useState('')
+  const [chatLoading, setChatLoading] = useState(false)
+  const [chatResult, setChatResult] = useState(null)
+  const [chatModel, setChatModel] = useState('gpt-5.4-mini')
+  const [chatRequestQuotes, setChatRequestQuotes] = useState(false)
+  const [chatHistory, setChatHistory] = useState([])
+  const [chatHistoryOpen, setChatHistoryOpen] = useState(false)
+
+  // Thread detail drawer (RIGHT side)
+  const [selectedThread, setSelectedThread] = useState(null)
+  const [threadContent, setThreadContent] = useState(null)
+  const [threadContentLoading, setThreadContentLoading] = useState(false)
+
+  // Fetch thread content when selectedThread changes
+  useEffect(() => {
+    if (!selectedThread?.source_url || !projectId) { setThreadContent(null); return }
+    setThreadContentLoading(true)
+    api.get('/analysis/thread-content', { params: { source_url: selectedThread.source_url, project_id: projectId } })
+      .then(r => setThreadContent(r.data))
+      .catch(() => setThreadContent(null))
+      .finally(() => setThreadContentLoading(false))
+  }, [selectedThread?.source_url, projectId])
+
+  // Load chat history when cell drawer opens
+  useEffect(() => {
+    if (!drawerOpen || !drawerEntity || !drawerTopic || !runId) { setChatHistory([]); return }
+    api.get('/analysis/heatmap-cell-chat-history', {
+      params: { project_id: projectId, run_id: runId, entity: drawerEntity, topic: drawerTopic }
+    }).then(r => setChatHistory(r.data || []))
+      .catch(() => setChatHistory([]))
+  }, [drawerOpen, drawerEntity, drawerTopic, runId])
+
+  const handleChatSubmit = () => {
+    if (!chatQuestion.trim() || chatLoading) return
+    setChatLoading(true)
+    setChatResult(null)
+    api.post('/analysis/heatmap-cell-chat', {
+      project_id: projectId, run_id: runId,
+      entity: drawerEntity, topic: drawerTopic,
+      x_mode: xMode, question: chatQuestion,
+      request_quotes: chatRequestQuotes,
+      model: chatModel,
+    }, { timeout: 120000 })
+      .then(r => {
+        setChatResult(r.data)
+        setChatHistory(prev => [{ ...r.data, created_at: new Date().toISOString() }, ...prev])
+        setChatQuestion('')
+      })
+      .catch(e => setChatResult({ error: e.response?.data?.detail || 'Failed' }))
+      .finally(() => setChatLoading(false))
+  }
+
   // Load all cached insights on mount/runId change
   useEffect(() => {
     if (!runId) return
@@ -104,6 +158,10 @@ export default function HeatMap() {
     setDrawerSentimentFilter('')
     setDrawerKeyword('')
     setCellInsight(null)
+    setChatResult(null)
+    setChatQuestion('')
+    setSelectedThread(null)
+    setThreadContent(null)
 
     // Fetch cached insight
     api.get('/analysis/heatmap-cell-insight', { params: { run_id: runId, entity, topic, source_level: sourceLevel } })
@@ -497,9 +555,10 @@ export default function HeatMap() {
             {
               title: 'Title', dataIndex: 'title', ellipsis: true,
               render: (t, r) => (
-                <Tooltip title={r.snippet?.slice(0, 200)}>
-                  <span style={{ fontSize: 12 }}>{t || r.snippet?.slice(0, 60) || '(no title)'}</span>
-                </Tooltip>
+                <a onClick={() => setSelectedThread({ source_url: r.source_url, entity: drawerEntity, sentiment_label: r.sentiment_label, sentiment_score: r.sentiment_score })}
+                  style={{ cursor: 'pointer', fontSize: 12 }}>
+                  {t || r.snippet?.slice(0, 60) || '(no title)'}
+                </a>
               ),
             },
             { title: 'Sub', dataIndex: 'subreddit', width: 100, render: v => v ? <Tag style={{ fontSize: 10 }}>r/{v}</Tag> : '—' },
@@ -523,6 +582,163 @@ export default function HeatMap() {
             ),
           }}
         />
+
+        {/* AI Chat section */}
+        <Collapse size="small" style={{ marginTop: 12 }}
+          items={[{
+            key: 'ai-chat',
+            label: <span><SendOutlined style={{ marginRight: 6 }} />Ask AI about {drawerEntity} × {drawerTopic}</span>,
+            extra: chatHistory.length > 0 ? (
+              <Button size="small" type="text" icon={<HistoryOutlined />}
+                onClick={e => { e.stopPropagation(); setChatHistoryOpen(true) }}>
+                {chatHistory.length}
+              </Button>
+            ) : null,
+            children: (
+              <div>
+                <div style={{ marginBottom: 8 }}>
+                  <Checkbox checked={chatRequestQuotes} onChange={e => setChatRequestQuotes(e.target.checked)}>
+                    <span style={{ fontSize: 11 }}>Verify quotes</span>
+                  </Checkbox>
+                </div>
+                <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
+                  <Input.TextArea
+                    value={chatQuestion}
+                    onChange={e => setChatQuestion(e.target.value)}
+                    placeholder={`e.g. "What are common complaints about ${drawerEntity} for ${drawerTopic}?"`}
+                    autoSize={{ minRows: 2, maxRows: 4 }}
+                    style={{ flex: 1, fontSize: 12 }}
+                    onPressEnter={e => { if (!e.shiftKey) { e.preventDefault(); handleChatSubmit() } }}
+                  />
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    <Select size="small" value={chatModel} onChange={setChatModel}
+                      style={{ width: 120, fontSize: 11 }}
+                      options={MODEL_OPTIONS.map(m => ({ value: m, label: m }))} />
+                    <Button type="primary" size="small" icon={<SendOutlined />}
+                      loading={chatLoading} onClick={handleChatSubmit}>Ask</Button>
+                  </div>
+                </div>
+                {chatResult && (
+                  <div style={{ padding: 10, background: '#fafafa', borderRadius: 6, fontSize: 12 }}>
+                    {chatResult.error ? (
+                      <Text type="danger">{chatResult.error}</Text>
+                    ) : (
+                      <>
+                        {chatResult.excerpt_count != null && (
+                          <Tag style={{ marginBottom: 8, fontSize: 10 }}>{chatResult.excerpt_count} excerpts analyzed</Tag>
+                        )}
+                        <VerifiedQuoteRenderer text={chatResult.answer} />
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            ),
+          }]}
+        />
+      </Drawer>
+
+      {/* Chat History Modal */}
+      <Modal open={chatHistoryOpen} onCancel={() => setChatHistoryOpen(false)} footer={null}
+        width={700} title={`Chat History — ${drawerEntity} × ${drawerTopic}`}>
+        <List dataSource={chatHistory} renderItem={item => (
+          <List.Item>
+            <div style={{ width: '100%' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
+                <Text strong style={{ fontSize: 12 }}>{item.question}</Text>
+                <Text type="secondary" style={{ fontSize: 10 }}>{item.created_at?.slice(0, 16)}</Text>
+              </div>
+              <div style={{ maxHeight: 200, overflow: 'auto' }}>
+                <VerifiedQuoteRenderer text={item.answer} />
+              </div>
+            </div>
+          </List.Item>
+        )} />
+        {chatHistory.length === 0 && <Empty description="No history yet" />}
+      </Modal>
+
+      {/* Thread detail drawer — RIGHT side */}
+      <Drawer
+        open={!!selectedThread}
+        onClose={() => { setSelectedThread(null); setThreadContent(null) }}
+        title="Thread Detail"
+        placement="right"
+        width={600}
+        mask={false}
+        styles={{ wrapper: { boxShadow: '-6px 0 16px 0 rgba(0,0,0,0.08)' } }}
+      >
+        <Spin spinning={threadContentLoading}>
+          {threadContent ? (
+            <div>
+              <div style={{ marginBottom: 12, display: 'flex', alignItems: 'center', gap: 8 }}>
+                {threadContent.subreddit && <Tag color="blue">r/{threadContent.subreddit}</Tag>}
+                <a href={selectedThread?.source_url} target="_blank" rel="noopener noreferrer"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <LinkOutlined /> Open on Reddit
+                </a>
+              </div>
+              {/* Entity + sentiment info */}
+              {selectedThread?.entity && (
+                <div style={{ marginBottom: 12, padding: '8px 12px', background: '#fafafa', borderRadius: 6, border: '1px solid #f0f0f0' }}>
+                  <Space size={8} wrap>
+                    <Tag color="purple" style={{ fontSize: 11, fontWeight: 600 }}>{selectedThread.entity}</Tag>
+                    {selectedThread.sentiment_label && (
+                      <Tag color={SENTIMENT_COLORS[selectedThread.sentiment_label]} style={{ fontSize: 11 }}>
+                        {selectedThread.sentiment_label}
+                      </Tag>
+                    )}
+                    {selectedThread.sentiment_score != null && (
+                      <Text style={{ fontSize: 11 }}>Score: {selectedThread.sentiment_score}</Text>
+                    )}
+                    <Tag style={{ fontSize: 10 }}>{drawerTopic}</Tag>
+                  </Space>
+                </div>
+              )}
+              <Card size="small" style={{ marginBottom: 16 }}
+                title={<Text strong style={{ fontSize: 13, whiteSpace: 'normal', wordBreak: 'break-word' }}>{threadContent.title || 'Post'}</Text>}
+                extra={threadContent.author && <Text type="secondary" style={{ fontSize: 11 }}>u/{threadContent.author}</Text>}>
+                <div style={{ fontSize: 13, lineHeight: 1.6, whiteSpace: 'pre-wrap', maxHeight: 300, overflow: 'auto' }}>
+                  {threadContent.body || '(No body)'}
+                </div>
+              </Card>
+              {(() => {
+                const entity = selectedThread?.entity
+                const allComments = threadContent.comments || []
+                const comments = entity
+                  ? allComments.filter(c => (c.body || '').toLowerCase().includes(entity.toLowerCase()))
+                  : allComments
+                if (comments.length === 0) return null
+                return (
+                  <>
+                    <Divider orientation="left" style={{ margin: '8px 0', fontSize: 12 }}>
+                      {entity
+                        ? `Comments mentioning ${entity} (${comments.length} of ${allComments.length})`
+                        : `Comments (${comments.length})`}
+                    </Divider>
+                    <Collapse size="small"
+                      defaultActiveKey={comments.slice(0, 5).map(c => c.comment_id)}
+                      items={comments.map(c => ({
+                        key: c.comment_id,
+                        label: (
+                          <Text style={{ fontSize: 11 }} ellipsis>
+                            {c.author ? `u/${c.author}: ` : ''}{(c.body || '').slice(0, 80)}{c.body?.length > 80 ? '\u2026' : ''}
+                          </Text>
+                        ),
+                        children: (
+                          <div style={{ fontSize: 12, lineHeight: 1.5, whiteSpace: 'pre-wrap' }}>
+                            {c.body}
+                          </div>
+                        ),
+                      }))}
+                    />
+                  </>
+                )
+              })()}
+            </div>
+          ) : (
+            <Empty description={threadContentLoading ? 'Loading...' : 'Click a thread title to view details'} />
+          )}
+        </Spin>
       </Drawer>
     </div>
   )

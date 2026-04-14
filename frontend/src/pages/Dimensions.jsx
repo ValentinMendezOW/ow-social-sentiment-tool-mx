@@ -7,6 +7,7 @@ import { LinkOutlined, SendOutlined, HistoryOutlined, InfoCircleOutlined,
 import ReactMarkdown from 'react-markdown'
 import api from '../api/client'
 import ExportHtmlButton from '../components/ExportHtmlButton'
+import VerifiedQuoteRenderer from '../utils/VerifiedQuoteRenderer'
 
 const { Text, Title } = Typography
 
@@ -98,6 +99,13 @@ export default function Dimensions() {
   const [cellChatHistory, setCellChatHistory] = useState([])
   const [cellHistoryOpen, setCellHistoryOpen] = useState(false)
 
+  // Tag pre-filter for AI chat
+  const [availableTags, setAvailableTags] = useState([])
+  const [chatTagIds, setChatTagIds] = useState([])
+  const [cellChatTagIds, setCellChatTagIds] = useState([])
+  const [chatRequestQuotes, setChatRequestQuotes] = useState(false)
+  const [cellChatRequestQuotes, setCellChatRequestQuotes] = useState(false)
+
   // Expand Q&A modal
   const [expandedQA, setExpandedQA] = useState(null)
 
@@ -161,6 +169,14 @@ export default function Dimensions() {
       .then(r => setHistory(Array.isArray(r.data) ? r.data : []))
       .catch(() => {})
   }, [projectId, runId])
+
+  // Fetch available tags for project
+  useEffect(() => {
+    if (!projectId) { setAvailableTags([]); return }
+    api.get(`/tags/${projectId}`)
+      .then(r => setAvailableTags((Array.isArray(r.data) ? r.data : []).filter(t => t.total_matched > 0)))
+      .catch(() => setAvailableTags([]))
+  }, [projectId])
 
   // Open drill-down
   const openDrilldown = useCallback((dimName, entity) => {
@@ -256,7 +272,10 @@ export default function Dimensions() {
     setChatResult(null)
     try {
       const r = await api.post('/analysis/dimension-chat', {
-        project_id: projectId, run_id: runId, question: chatQuestion, model: chatModel,
+        project_id: projectId, run_id: runId, question: chatQuestion,
+        tag_ids: chatTagIds.length ? chatTagIds : null,
+        request_quotes: chatRequestQuotes,
+        model: chatModel,
       }, { timeout: 120000 })
       setChatResult(r.data)
       api.get('/analysis/dimension-chat-history', { params: { project_id: projectId, run_id: runId } })
@@ -275,7 +294,10 @@ export default function Dimensions() {
       const r = await api.post('/analysis/dimension-cell-chat', {
         project_id: projectId, run_id: runId,
         dimension: drawerDim, entity: drawerEntity,
-        question: cellChatQuestion, model: cellChatModel,
+        question: cellChatQuestion,
+        tag_ids: cellChatTagIds.length ? cellChatTagIds : null,
+        request_quotes: cellChatRequestQuotes,
+        model: cellChatModel,
       }, { timeout: 120000 })
       setCellChatResult(r.data)
       api.get('/analysis/dimension-cell-chat-history', {
@@ -711,8 +733,19 @@ export default function Dimensions() {
             {/* AI Q&A Section */}
             <Card size="small" title="AI Dimension Analysis" style={{ marginBottom: 16 }}
               extra={<Space>
+                {availableTags.length > 0 && (
+                  <Select size="small" mode="multiple" allowClear
+                    placeholder="Filter by tag"
+                    value={chatTagIds} onChange={setChatTagIds}
+                    style={{ minWidth: 140, maxWidth: 260, fontSize: 11 }}
+                    maxTagCount={1} maxTagTextLength={12}
+                    options={availableTags.map(t => ({ value: t.id, label: t.name }))} />
+                )}
                 <Select size="small" value={chatModel} onChange={setChatModel} style={{ width: 130 }}
                   options={MODEL_OPTIONS.map(m => ({ value: m, label: m }))} />
+                <Checkbox checked={chatRequestQuotes} onChange={e => setChatRequestQuotes(e.target.checked)}>
+                  <Text style={{ fontSize: 11 }}>Verify quotes</Text>
+                </Checkbox>
                 {history.length > 0 && (
                   <Button size="small" icon={<HistoryOutlined />} onClick={() => setHistoryOpen(true)}>
                     History ({history.length})
@@ -739,9 +772,7 @@ export default function Dimensions() {
                           <Tag>{chatResult.excerpt_count} excerpts analyzed</Tag>
                         </div>
                       )}
-                      <div style={{ whiteSpace: 'pre-wrap', fontSize: 13, lineHeight: '1.6' }}>
-                        {chatResult.answer}
-                      </div>
+                      <VerifiedQuoteRenderer text={chatResult.answer} />
                     </>
                   )}
                 </div>
@@ -842,6 +873,21 @@ export default function Dimensions() {
                   ) : null,
                   children: (
                     <div>
+                      {availableTags.length > 0 && (
+                        <div style={{ marginBottom: 8 }}>
+                          <Select size="small" mode="multiple" allowClear
+                            placeholder="Filter by tag"
+                            value={cellChatTagIds} onChange={setCellChatTagIds}
+                            style={{ width: '100%', fontSize: 11 }}
+                            maxTagCount={2} maxTagTextLength={12}
+                            options={availableTags.map(t => ({ value: t.id, label: t.name }))} />
+                        </div>
+                      )}
+                      <div style={{ marginBottom: 8 }}>
+                        <Checkbox checked={cellChatRequestQuotes} onChange={e => setCellChatRequestQuotes(e.target.checked)}>
+                          <span style={{ fontSize: 11 }}>Verify quotes</span>
+                        </Checkbox>
+                      </div>
                       <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
                         <Input.TextArea
                           value={cellChatQuestion}
@@ -868,9 +914,7 @@ export default function Dimensions() {
                               {cellChatResult.excerpt_count != null && (
                                 <Tag style={{ marginBottom: 8, fontSize: 10 }}>{cellChatResult.excerpt_count} excerpts analyzed</Tag>
                               )}
-                              <div style={{ whiteSpace: 'pre-wrap', lineHeight: '1.6' }}>
-                                {cellChatResult.answer}
-                              </div>
+                              <VerifiedQuoteRenderer text={cellChatResult.answer} />
                             </>
                           )}
                         </div>
@@ -952,7 +996,7 @@ export default function Dimensions() {
                   key={i}
                   size="small"
                   style={{ marginBottom: 8, cursor: 'pointer' }}
-                  onClick={() => setSelectedThread({ source_url: item.source_url, entity: drawerEntity })}
+                  onClick={() => setSelectedThread({ source_url: item.source_url, entity: drawerEntity, entity_scores: item.entity_scores || {}, evidence: item.evidence || '' })}
                   hoverable
                 >
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -996,12 +1040,31 @@ export default function Dimensions() {
         <Spin spinning={threadContentLoading}>
           {threadContent ? (
             <div>
-              <div style={{ marginBottom: 12 }}>
+              <div style={{ marginBottom: 12, display: 'flex', alignItems: 'center', gap: 8 }}>
+                {threadContent.subreddit && <Tag color="blue">r/{threadContent.subreddit}</Tag>}
                 <a href={selectedThread?.source_url} target="_blank" rel="noopener noreferrer"
                   style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                   <LinkOutlined /> Open on Reddit
                 </a>
               </div>
+              {/* Entity sentiment scores from dimension analysis */}
+              {selectedThread?.entity_scores && Object.keys(selectedThread.entity_scores).length > 0 && (
+                <div style={{ marginBottom: 12, padding: '8px 12px', background: '#fafafa', borderRadius: 6, border: '1px solid #f0f0f0' }}>
+                  <Text type="secondary" style={{ fontSize: 10, display: 'block', marginBottom: 6 }}>Entity sentiment scores:</Text>
+                  <Space size={[8, 4]} wrap>
+                    {Object.entries(selectedThread.entity_scores)
+                      .sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]))
+                      .map(([ent, score]) => (
+                        <Tag key={ent}
+                          color={score > 0 ? 'green' : score < 0 ? 'red' : 'default'}
+                          style={{ fontSize: 11, fontWeight: ent === selectedThread.entity ? 700 : 400,
+                            border: ent === selectedThread.entity ? '2px solid' : undefined }}>
+                          {ent}: {typeof score === 'number' ? score.toFixed(2) : score}
+                        </Tag>
+                      ))}
+                  </Space>
+                </div>
+              )}
               <Card size="small" style={{ marginBottom: 16 }}
                 title={<Text strong style={{ fontSize: 13, whiteSpace: 'normal', wordBreak: 'break-word' }}>{threadContent.title || 'Post'}</Text>}
                 extra={threadContent.author && <Text type="secondary" style={{ fontSize: 11 }}>u/{threadContent.author}</Text>}>
@@ -1065,8 +1128,8 @@ export default function Dimensions() {
               <Tooltip title="Expand"><Button type="text" size="small" icon={<ExpandOutlined />} onClick={() => setExpandedQA(h)} /></Tooltip>
               <Text type="secondary" style={{ fontSize: 10 }}>{h.created_at?.slice(0, 16)}</Text>
             </Space>}>
-            <div style={{ whiteSpace: 'pre-wrap', fontSize: 12, lineHeight: '1.5', maxHeight: 200, overflow: 'auto' }}>
-              {h.answer}
+            <div style={{ maxHeight: 200, overflow: 'auto' }}>
+              <VerifiedQuoteRenderer text={h.answer} />
             </div>
           </Card>
         ))}
@@ -1088,8 +1151,8 @@ export default function Dimensions() {
               <Tooltip title="Expand"><Button type="text" size="small" icon={<ExpandOutlined />} onClick={() => setExpandedQA(h)} /></Tooltip>
               <Text type="secondary" style={{ fontSize: 10 }}>{h.created_at?.slice(0, 16)}</Text>
             </Space>}>
-            <div style={{ whiteSpace: 'pre-wrap', fontSize: 12, lineHeight: '1.5', maxHeight: 200, overflow: 'auto' }}>
-              {h.answer}
+            <div style={{ maxHeight: 200, overflow: 'auto' }}>
+              <VerifiedQuoteRenderer text={h.answer} />
             </div>
           </Card>
         ))}
@@ -1115,8 +1178,8 @@ export default function Dimensions() {
             <Divider style={{ margin: '8px 0' }} />
             <div>
               <Text type="secondary" style={{ fontSize: 11 }}>Answer</Text>
-              <div style={{ marginTop: 4, padding: '8px 12px', background: '#fafafa', borderRadius: 6, fontSize: 13, lineHeight: '1.6', whiteSpace: 'pre-wrap', userSelect: 'text' }}>
-                {expandedQA.answer}
+              <div style={{ marginTop: 4, padding: '8px 12px', background: '#fafafa', borderRadius: 6, userSelect: 'text' }}>
+                <VerifiedQuoteRenderer text={expandedQA.answer} />
               </div>
             </div>
           </div>

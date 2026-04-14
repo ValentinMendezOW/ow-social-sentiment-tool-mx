@@ -771,6 +771,284 @@ def generate_heatmap_cell_insight(body: dict):
         session.close()
 
 
+from pydantic import BaseModel as _BaseModelHM
+
+
+class HeatmapCellChatRequest(_BaseModelHM):
+    project_id: int
+    run_id: int
+    entity: str
+    topic: str
+    x_mode: str = "consolidated_tags"
+    question: str
+    tag_ids: list[int] | None = None
+    request_quotes: bool = False
+    model: str = "gpt-5.4-mini"
+
+
+@router.post("/heatmap-cell-chat")
+def heatmap_cell_chat(req: HeatmapCellChatRequest):
+    """AI Q&A scoped to a specific heatmap cell (entity × topic).
+
+    Collects entity_sentiment evidence intersected with topic occurrences,
+    optionally enriched with full thread text, and sends to LLM.
+    """
+    from ..routes.jobs import _get_model_map
+    from ...llm.gpt_tools import get_client, run_gpt
+    from ...db.models import DimensionCellChat
+    import re as _re
+
+    model_map = _get_model_map()
+    api_cfg = model_map.get(req.model, model_map.get("gpt-5.4-mini"))
+    client = get_client(api_cfg)
+    model_name = api_cfg["deployment"]
+
+    session = get_session()
+    try:
+        # ---- Collect entity_sentiment scores for this entity ----
+        es_q = session.query(ThreadAnalysisResult).filter_by(
+            analysis_run_id=req.run_id, analysis_type="entity_sentiment"
+        ).filter(
+            (ThreadAnalysisResult.error.is_(None)) | (ThreadAnalysisResult.error == ""),
+            ThreadAnalysisResult.result_json.isnot(None),
+        )
+        # Tag pre-filter
+        tag_post_ids = _get_tag_filtered_post_ids(session, req.project_id, req.tag_ids)
+        tag_names = _get_tag_names(session, req.project_id, req.tag_ids) if req.tag_ids else []
+        if tag_post_ids is not None:
+            es_q = es_q.filter(ThreadAnalysisResult.raw_post_id.in_(tag_post_ids))
+        es_rows = es_q.all()
+
+        url_scores = {}
+        for row in es_rows:
+            result = _safe_parse_result(row.result_json)
+            if not result:
+                continue
+            for it in result.get("items") or []:
+                if it.get("entity", "") == req.entity:
+                    sc = it.get("score")
+                    if sc is not None:
+                        url_scores.setdefault(row.source_url, []).append({
+                            "score": sc,
+                            "evidence": it.get("evidence", "")[:300],
+                            "source_type": it.get("source_type", ""),
+                        })
+
+        # ---- Find URLs matching the target topic ----
+        use_consolidated = req.x_mode == "consolidated_tags"
+        if req.x_mode in ("consolidated_tags", "topics"):
+            tt_q = session.query(ThreadAnalysisResult).filter_by(
+                analysis_run_id=req.run_id, analysis_type="topic_tagging"
+            ).filter(
+                (ThreadAnalysisResult.error.is_(None)) | (ThreadAnalysisResult.error == "")
+            )
+            if tag_post_ids is not None:
+                tt_q = tt_q.filter(ThreadAnalysisResult.raw_post_id.in_(tag_post_ids))
+            tt_rows = tt_q.all()
+            topic_urls = set()
+            for row in tt_rows:
+                res = _safe_parse_result(row.result_json)
+                if not res:
+                    continue
+                for it in res.get("items") or []:
+                    tag = (it.get("consolidated_tag") if use_consolidated else None) or it.get("tag", "")
+                    if tag == req.topic:
+                        topic_urls.add(row.source_url)
+                for fc in res.get("flagged_comments") or []:
+                    topics = (fc.get("consolidated_topics") if use_consolidated else None) or fc.get("topics", [])
+                    if req.topic in topics:
+                        topic_urls.add(row.source_url)
+        else:
+            is_phrase = req.x_mode == "phrases"
+            all_urls = set(url_scores.keys())
+            topic_urls = set()
+            if all_urls:
+                rp_rows = session.query(RawPost.id, RawPost.source_url).filter(
+                    RawPost.source_url.in_(list(all_urls))
+                ).all()
+                pid_to_url = {pid: surl for pid, surl in rp_rows}
+                all_pids = set(pid_to_url.keys())
+                if all_pids:
+                    if is_phrase:
+                        kw_rows = session.query(Keyword.raw_post_id, Keyword.phrase).filter(
+                            Keyword.is_phrase == True, Keyword.phrase == req.topic,
+                            Keyword.raw_post_id.in_(list(all_pids)),
+                        ).all()
+                    else:
+                        kw_rows = session.query(Keyword.raw_post_id, Keyword.word).filter(
+                            Keyword.is_phrase == False, Keyword.word == req.topic,
+                            Keyword.raw_post_id.in_(list(all_pids)),
+                        ).all()
+                    for pid, _ in kw_rows:
+                        surl = pid_to_url.get(pid)
+                        if surl:
+                            topic_urls.add(surl)
+
+        # Intersect
+        matching_urls = set(url_scores.keys()) & topic_urls
+        if not matching_urls:
+            return {"question": req.question, "entity": req.entity, "topic": req.topic,
+                    "excerpt_count": 0, "answer": "No matching posts found for this entity × topic combination."}
+
+        # Build thread cache for full text
+        def _norm_url(url):
+            if not url:
+                return ""
+            return _re.sub(r'^https?://(old|www|new)\.reddit\.com', '', url).rstrip('/').lower()
+
+        thread_cache = None
+        try:
+            thread_cache = _build_thread_index(req.project_id, session)
+        except Exception:
+            pass
+
+        # Gather evidence excerpts
+        evidence = []
+        url_id_to_url = {}
+        for url in matching_urls:
+            url_id = url.rstrip("/").split("/")[-1]
+            url_id_to_url[url_id] = url
+            for item in url_scores[url]:
+                evidence.append({
+                    "score": item["score"],
+                    "evidence": item["evidence"],
+                    "url_id": url_id,
+                    "source_url": url,
+                })
+        evidence.sort(key=lambda x: abs(x["score"]), reverse=True)
+        excerpt_texts = [f"[{e['score']:+.1f}] [post:{e['url_id']}] {e['evidence']}" for e in evidence[:1000]]
+
+        # Build thread-grouped blocks with full text
+        thread_blocks = []
+        seen_urls = set()
+        for exc in evidence:
+            url = exc["source_url"]
+            if url in seen_urls:
+                continue
+            seen_urls.add(url)
+            url_id = exc["url_id"]
+            block_lines = [f"--- Thread [post:{url_id}] ---"]
+            block_lines.append(f"  Score: {exc['score']:+.1f} — {exc['evidence'][:200]}")
+            thread_data = _get_thread_data(url, thread_cache, _norm_url)
+            if thread_data:
+                parts = []
+                title = thread_data.get("title", "")
+                body = thread_data.get("body") or thread_data.get("selftext", "")
+                if title:
+                    parts.append(f"Title: {title}")
+                if body:
+                    parts.append(f"Post: {body[:1000]}")
+                for c in (thread_data.get("comments") or [])[:10]:
+                    c_body = c.get("body", "")
+                    if c_body:
+                        parts.append(f"Comment: {c_body[:500]}")
+                if parts:
+                    block_lines.append("  Full text:\n" + "\n".join(parts))
+            thread_blocks.append("\n".join(block_lines))
+            if len(thread_blocks) >= 80:
+                break
+
+        # Generate answer
+        tag_notice = f"NOTE: Data is pre-filtered to threads matching tag(s): {', '.join(tag_names)}.\n\n" if tag_names else ""
+        quote_instructions = QUOTE_INSTRUCTION_BLOCK if req.request_quotes else ""
+        thread_data_str = "\n\n".join(thread_blocks[:60])
+        answer_prompt = (
+            f"You are a senior analyst examining social media discussions about "
+            f"'{req.entity}' specifically in the context of the topic '{req.topic}'.\n"
+            f"Total excerpts: {len(excerpt_texts)}, from {len(matching_urls)} threads.\n"
+            f"{tag_notice}"
+            f"\nUser question: {req.question}\n\n"
+            f"EVIDENCE SUMMARIES (sorted by relevance):\n" + "\n".join(excerpt_texts[:500]) + "\n\n"
+            f"FULL THREAD TEXT (use these for verbatim quotes):\n{thread_data_str}\n\n"
+            "Provide a clear, structured answer with key findings.\n"
+            "IMPORTANT: Reference specific post IDs using [post:ID] format.\n"
+            "Use bullet points for clarity. Be evidence-based."
+            f"{quote_instructions}"
+        )
+
+        answer = run_gpt(client, model_name, [
+            {"role": "system", "content": (
+                f"You are an expert analyst examining social media discussions about "
+                f"'{req.entity}' in the context of '{req.topic}'. "
+                "Be direct, evidence-based, and always cite post IDs."
+            )},
+            {"role": "user", "content": answer_prompt},
+        ], response_type="text", max_tokens=8000)
+
+        if isinstance(answer, dict) and "error" in answer:
+            answer = f"Error: {answer.get('error', 'unknown')}"
+
+        # Verify quotes if requested
+        if req.request_quotes and answer and not answer.startswith("Error"):
+            answer = _verify_quotes_in_answer(answer, thread_cache, url_id_to_url, _norm_url)
+
+        # Store in history (reuse DimensionCellChat table — dimension=topic for heatmap)
+        chat = DimensionCellChat(
+            project_id=req.project_id,
+            analysis_run_id=req.run_id,
+            dimension=f"hm:{req.topic}",
+            entity=req.entity,
+            question=req.question,
+            filters_json=json_module.dumps({
+                "excerpt_count": len(excerpt_texts),
+                "x_mode": req.x_mode,
+                "source": "heatmap",
+            }, ensure_ascii=False),
+            answer=answer or "",
+        )
+        session.add(chat)
+        session.commit()
+
+        return {
+            "id": chat.id,
+            "question": req.question,
+            "entity": req.entity,
+            "topic": req.topic,
+            "excerpt_count": len(excerpt_texts),
+            "answer": answer,
+        }
+    except Exception as e:
+        session.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        session.close()
+
+
+@router.get("/heatmap-cell-chat-history")
+def get_heatmap_cell_chat_history(
+    project_id: int = Query(...),
+    run_id: int = Query(...),
+    entity: str = Query(""),
+    topic: str = Query(""),
+):
+    """Get chat history for a heatmap cell."""
+    from ...db.models import DimensionCellChat
+    session = get_session()
+    try:
+        q = session.query(DimensionCellChat).filter_by(
+            project_id=project_id, analysis_run_id=run_id,
+        )
+        if entity and topic:
+            q = q.filter_by(dimension=f"hm:{topic}", entity=entity)
+        else:
+            q = q.filter(DimensionCellChat.dimension.like("hm:%"))
+        rows = q.order_by(DimensionCellChat.created_at.desc()).limit(50).all()
+        return [
+            {
+                "id": r.id,
+                "entity": r.entity,
+                "topic": r.dimension.removeprefix("hm:") if r.dimension.startswith("hm:") else r.dimension,
+                "question": r.question,
+                "answer": r.answer,
+                "excerpt_count": json_module.loads(r.filters_json or "{}").get("excerpt_count"),
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+            }
+            for r in rows
+        ]
+    finally:
+        session.close()
+
+
 @router.get("/summaries")
 def get_summaries_endpoint(
     project_id: int = Query(...),
@@ -1813,7 +2091,7 @@ def create_comention_summary(req: CoMentionSummaryRequest):
         answer = run_gpt(client, model_name, [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
-        ], response_type="text", max_tokens=4096)
+        ], response_type="text", max_tokens=8000)
 
         if isinstance(answer, dict) and "error" in answer:
             raise HTTPException(status_code=500, detail=answer.get("error", "LLM error"))
@@ -2347,6 +2625,190 @@ def _extract_subreddit(url: str) -> str:
     return m.group(1) if m else ''
 
 
+def _get_tag_filtered_post_ids(session, project_id, tag_ids):
+    """Return set of raw_post_id where ALL specified tags matched (score >= 0.5).
+    Returns None if tag_ids is empty/None (meaning no filtering)."""
+    if not tag_ids:
+        return None
+    from ...db.models import TagDefinition, ThreadTag
+    # Validate tag_ids belong to the project
+    valid_ids = {
+        td.id for td in
+        session.query(TagDefinition.id).filter(
+            TagDefinition.project_id == project_id,
+            TagDefinition.id.in_(tag_ids),
+        ).all()
+    }
+    if not valid_ids:
+        return set()  # no valid tags → empty set → nothing passes
+    # Get post_ids that matched each tag, then intersect
+    post_id_sets = []
+    for tid in valid_ids:
+        ids = {
+            tt.raw_post_id for tt in
+            session.query(ThreadTag.raw_post_id).filter(
+                ThreadTag.tag_definition_id == tid,
+                ThreadTag.matched == True,
+                ThreadTag.raw_post_id.isnot(None),
+            ).all()
+        }
+        post_id_sets.append(ids)
+    return set.intersection(*post_id_sets) if post_id_sets else set()
+
+
+def _get_tag_names(session, project_id, tag_ids):
+    """Return list of tag names for the given IDs."""
+    if not tag_ids:
+        return []
+    from ...db.models import TagDefinition
+    rows = session.query(TagDefinition.name).filter(
+        TagDefinition.project_id == project_id,
+        TagDefinition.id.in_(tag_ids),
+    ).all()
+    return [r.name for r in rows]
+
+
+QUOTE_INSTRUCTION_BLOCK = (
+    "\n\nQUOTE FORMAT INSTRUCTIONS:\n"
+    "The user has requested verbatim quotes. For every claim you make, include at least one "
+    "direct quote from the source data using EXACTLY this format (double curly braces):\n"
+    '    {{"quote": "exact verbatim text from the post or comment", "source_thread": "POST_ID"}}\n'
+    "Rules:\n"
+    "- Copy the quote EXACTLY as it appears in the source text — do not paraphrase or edit.\n"
+    "- source_thread must be the post ID from the [post:ID] reference.\n"
+    "- Place each quote on its own line.\n"
+    "- Include multiple quotes when relevant.\n"
+    "- Every major point should be backed by at least one quote.\n"
+)
+
+
+def _get_thread_data(source_url, thread_cache=None, _norm_url_fn=None):
+    """Return thread dict {title, body, comments, author, ...} from the richest source.
+
+    Priority 1: staging JSONL offset index (built by meta-analysis — the data
+    the analysis was built on).
+    Priority 2: RawPost + on-disk JSON file (individual scrape output).
+    Returns None if not found anywhere.
+    """
+    if not source_url:
+        return None
+    import os as _os
+
+    # Priority 1: staging cache (fetched/combined JSONL via offset index)
+    if thread_cache:
+        import re as _re
+        norm_key = _norm_url_fn(source_url) if _norm_url_fn else source_url
+        item = thread_cache.get(norm_key)
+        if item and (item.get("body") or item.get("comments")):
+            return item
+
+    # Priority 2: RawPost on-disk file
+    try:
+        session = get_session()
+        post = session.query(RawPost).filter_by(source_url=source_url).first()
+        if post and post.file_path:
+            base_dir = _os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.dirname(__file__))))
+            full_path = _os.path.join(base_dir, post.file_path)
+            if _os.path.exists(full_path):
+                with open(full_path, "r", encoding="utf-8") as f:
+                    raw_data = json_module.load(f)
+                session.close()
+                return raw_data
+        session.close()
+    except Exception:
+        pass
+
+    # Last resort: staging cache even without body (title-only from discovered.jsonl)
+    if thread_cache:
+        norm_key = _norm_url_fn(source_url) if _norm_url_fn else source_url
+        item = thread_cache.get(norm_key)
+        if item:
+            return item
+
+    return None
+
+
+def _get_thread_text(thread_cache, source_url, _norm_url_fn):
+    """Get the full concatenated text for a thread.
+
+    Tries RawPost + on-disk JSON first (richest data from combine/scrape),
+    falls back to staging cache.
+    """
+    if not source_url:
+        return ""
+    thread_data = _get_thread_data(source_url, thread_cache, _norm_url_fn)
+    if not thread_data:
+        return ""
+    parts = []
+    title = thread_data.get("title", "")
+    body = thread_data.get("body") or thread_data.get("selftext", "")
+    if title:
+        parts.append(title)
+    if body:
+        parts.append(body)
+    for c in (thread_data.get("comments") or []):
+        c_body = c.get("body", "")
+        if c_body:
+            parts.append(c_body)
+    return "\n".join(parts)
+
+
+def _verify_quotes_in_answer(answer: str, thread_cache, url_id_to_url: dict, _norm_url_fn) -> str:
+    """Parse {{"quote": "...", "source_thread": "..."}} blocks from the LLM answer,
+    verify each against actual thread content, and replace with scored markers.
+
+    Marker format: [[VQ|<score>|<quote_text>|<source_thread>]]
+    Score: 0-100 integer representing match quality.
+    """
+    import re
+    from difflib import SequenceMatcher
+
+    pattern = re.compile(
+        r'\{\{["\s]*quote["\s]*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*'
+        r'["\s]*source_thread["\s]*:\s*"((?:[^"\\]|\\.)*)"\s*\}\}',
+        re.DOTALL
+    )
+
+    def _best_fuzzy_score(quote_text: str, full_text: str) -> int:
+        """Find the best fuzzy match score for quote_text within full_text."""
+        if not full_text or not quote_text:
+            return 0
+        quote_lower = quote_text.lower().strip()
+        full_lower = full_text.lower()
+        # Exact substring match
+        if quote_lower in full_lower:
+            return 100
+        # Sliding window fuzzy match
+        q_len = len(quote_lower)
+        if q_len == 0:
+            return 0
+        best = 0
+        # Use SequenceMatcher on overlapping windows
+        step = max(1, q_len // 4)
+        for i in range(0, max(1, len(full_lower) - q_len + 1), step):
+            window = full_lower[i:i + q_len + q_len // 2]
+            ratio = SequenceMatcher(None, quote_lower, window).ratio()
+            score = int(ratio * 100)
+            if score > best:
+                best = score
+            if best >= 95:
+                break
+        return best
+
+    def _replace_match(m):
+        quote_text = m.group(1).replace('\\"', '"').replace('\\n', '\n')
+        source_id = m.group(2).strip()
+        # Look up thread content
+        source_url = url_id_to_url.get(source_id, "")
+        full_text = _get_thread_text(thread_cache, source_url, _norm_url_fn) if source_url else ""
+        score = _best_fuzzy_score(quote_text, full_text)
+        # Escape pipe characters in quote text for our marker format
+        safe_quote = quote_text.replace("|", "¦")
+        return f"[[VQ|{score}|{safe_quote}|{source_id}]]"
+
+    return pattern.sub(_replace_match, answer)
+
+
 def _load_comention_rows(session, run_id, subreddits=None, topics=None):
     """Load entity_sentiment TAR rows, optionally filtered by subreddit and/or topic.
     Returns filtered rows list."""
@@ -2681,12 +3143,14 @@ def pipeline_comention_detail(
                     "b_score": t["b_items"][0].get("score") if t.get("b_items") else None,
                     "a_items": [
                         {"context": it.get("context", "")[:300], "score": it.get("score"),
-                         "source_type": it.get("source_type", ""), "comment_id": it.get("comment_id", "")}
+                         "source_type": it.get("source_type", ""), "comment_id": it.get("comment_id", ""),
+                         "author": it.get("author", "")}
                         for it in t.get("a_items", [])
                     ],
                     "b_items": [
                         {"context": it.get("context", "")[:300], "score": it.get("score"),
-                         "source_type": it.get("source_type", ""), "comment_id": it.get("comment_id", "")}
+                         "source_type": it.get("source_type", ""), "comment_id": it.get("comment_id", ""),
+                         "author": it.get("author", "")}
                         for it in t.get("b_items", [])
                     ],
                 }
@@ -3137,6 +3601,8 @@ class CoMentionChatRequest(_BaseModel):
     subreddits: list[str] | None = None
     topics: list[str] | None = None
     use_page_filters: bool = True
+    tag_ids: list[int] | None = None
+    request_quotes: bool = False
     model: str = "gpt-5.4-mini"
 
 
@@ -3203,8 +3669,29 @@ def comention_chat(req: CoMentionChatRequest):
         topic_list = req.topics if req.use_page_filters and req.topics else None
         rows = _load_comention_rows(session, req.run_id, sub_list, topic_list)
 
-        # Build co-mention excerpts for the filtered entities
-        excerpts = []
+        # Tag-based pre-filter
+        tag_post_ids = _get_tag_filtered_post_ids(session, req.project_id, req.tag_ids)
+        tag_names = _get_tag_names(session, req.project_id, req.tag_ids) if req.tag_ids else []
+        if tag_post_ids is not None:
+            rows = [r for r in rows if r.raw_post_id in tag_post_ids]
+
+        # Try to load thread content index for full-text lookup
+        import re as _re
+        def _norm_url(url):
+            if not url:
+                return ""
+            return _re.sub(r'^https?://(old|www|new)\.reddit\.com', '', url).rstrip('/').lower()
+
+        thread_cache = None
+        try:
+            thread_cache = _build_thread_index(req.project_id, session)
+        except Exception:
+            pass
+
+        # Build thread-grouped co-mention data for the filtered entities
+        thread_blocks = []
+        total_excerpts = 0
+        url_id_to_url = {}  # for quote verification
         for row in rows:
             result = _safe_parse_result(row.result_json)
             if not result: continue
@@ -3222,44 +3709,100 @@ def comention_chat(req: CoMentionChatRequest):
                 continue  # Need at least 2 entities co-mentioned
 
             sub = _extract_subreddit(row.source_url)
-            for it in relevant:
-                ctx = it.get("context", "")[:250]
-                if ctx:
-                    excerpts.append(f"[{it.get('entity')}] score={it.get('score', 0):.2f} ({it.get('sentiment','')}) — {ctx}")
+            url_id = row.source_url.rstrip("/").split("/")[-1] if row.source_url else ""
+            if url_id and row.source_url:
+                url_id_to_url[url_id] = row.source_url
 
-            if len(excerpts) > 300:
+            # Group by entity for summary line
+            ent_scores = {}
+            for it in relevant:
+                ent = it.get("entity", "")
+                if ent not in ent_scores or abs(it.get("score", 0)) > abs(ent_scores[ent].get("score", 0)):
+                    ent_scores[ent] = it
+
+            block_lines = [f"--- Thread [post:{url_id}] (r/{sub}) ---"]
+            for ent, best in ent_scores.items():
+                block_lines.append(f"  {ent}: score={best.get('score', 0):.2f} ({best.get('sentiment', '')})")
+
+            # Try to get full thread text for richer context
+            full_text = None
+            if thread_cache:
+                thread_data = _get_thread_data(row.source_url, thread_cache, _norm_url)
+                if thread_data:
+                    parts = []
+                    title = thread_data.get("title", "")
+                    body = thread_data.get("body") or thread_data.get("selftext", "")
+                    if title:
+                        parts.append(title)
+                    if body:
+                        parts.append(body[:500])
+                    for c in (thread_data.get("comments") or [])[:10]:
+                        c_body = c.get("body", "")
+                        if c_body:
+                            parts.append(c_body[:300])
+                    full_text = "\n".join(parts)
+
+            if full_text:
+                block_lines.append(f"  Content:\n{full_text[:1500]}")
+            else:
+                for it in relevant:
+                    ctx = it.get("context", "")[:250]
+                    if ctx:
+                        block_lines.append(f"  [{it.get('entity')}] — {ctx}")
+
+            thread_blocks.append("\n".join(block_lines))
+            total_excerpts += len(relevant)
+            if len(thread_blocks) >= 200:
                 break
 
         # Step 3: Generate answer
+        thread_data_str = "\n\n".join(thread_blocks[:150])
+        tag_notice = f"NOTE: Data is pre-filtered to threads matching topic tag(s): {', '.join(tag_names)}. Your analysis covers ONLY these topics.\n\n" if tag_names else ""
+        quote_instructions = QUOTE_INSTRUCTION_BLOCK if req.request_quotes else ""
         answer_prompt = (
             f"You are a senior analyst examining social media co-mention data.\n"
             f"Target company: {target}\n"
             f"Entities in scope: {', '.join(filter_entities)}\n"
             f"Analysis level: {req.level}\n"
-            f"Total co-mention excerpts: {len(excerpts)}\n\n"
-            f"User question: {req.question}\n\n"
-            f"CO-MENTION DATA:\n" + "\n".join(excerpts[:250]) + "\n\n"
+            f"Total threads with co-mentions: {len(thread_blocks)}\n"
+            f"{tag_notice}"
+            f"\nUser question: {req.question}\n\n"
+            f"CO-MENTION THREADS (each thread contains mentions of MULTIPLE entities):\n\n"
+            f"{thread_data_str}\n\n"
             "Provide a clear, structured answer with key findings. Use bullet points for clarity. "
-            "Reference specific examples from the data when possible. "
+            "When citing quotes, extract EXACT sentences from the thread content above — "
+            "prefer sentences that mention MULTIPLE entities in the same sentence or passage. "
             "If the data is insufficient to answer, say so."
+            f"{quote_instructions}"
         )
         answer = run_gpt(client, model_name, [
-            {"role": "system", "content": "You are an expert analyst providing insights from social media co-mention data. Be direct and evidence-based."},
+            {"role": "system", "content": (
+                "You are an expert analyst providing insights from social media co-mention data. "
+                "Be direct and evidence-based. When asked for quotes, extract verbatim text from "
+                "the provided thread content — especially sentences that reference multiple entities."
+            )},
             {"role": "user", "content": answer_prompt},
-        ], response_type="text", max_tokens=4096)
+        ], response_type="text", max_tokens=8000)
 
         if isinstance(answer, dict) and "error" in answer:
             answer = f"Error generating answer: {answer.get('error', 'unknown')}"
+
+        # Verify quotes if requested
+        if req.request_quotes and answer and not answer.startswith("Error"):
+            answer = _verify_quotes_in_answer(answer, thread_cache, url_id_to_url, _norm_url)
 
         # Step 4: Store in history
         filters_stored = {
             "entities": filter_entities,
             "subreddits": req.subreddits,
             "topics": req.topics,
+            "tag_ids": req.tag_ids,
+            "tag_names": tag_names,
             "level": req.level,
             "use_page_filters": req.use_page_filters,
             "interpretation": interpreted.get("description", ""),
-            "excerpt_count": len(excerpts),
+            "thread_count": len(thread_blocks),
+            "excerpt_count": total_excerpts,
         }
         chat = CoMentionChat(
             project_id=req.project_id,
@@ -3325,6 +3868,8 @@ class CoMentionPairChatRequest(_BaseModel):
     level: str = "post"
     subreddits: list[str] | None = None
     topics: list[str] | None = None
+    tag_ids: list[int] | None = None
+    request_quotes: bool = False
     model: str = "gpt-5.4-mini"
 
 
@@ -3353,8 +3898,29 @@ def comention_pair_chat(req: CoMentionPairChatRequest):
         topic_list = req.topics if req.topics else None
         rows = _load_comention_rows(session, req.run_id, sub_list, topic_list)
 
-        # Collect excerpts only from threads where BOTH entities co-occur
-        excerpts = []
+        # Tag-based pre-filter
+        tag_post_ids = _get_tag_filtered_post_ids(session, req.project_id, req.tag_ids)
+        tag_names = _get_tag_names(session, req.project_id, req.tag_ids) if req.tag_ids else []
+        if tag_post_ids is not None:
+            rows = [r for r in rows if r.raw_post_id in tag_post_ids]
+
+        # Try to load thread content index for full-text lookup
+        import re as _re
+        def _norm_url(url):
+            if not url:
+                return ""
+            return _re.sub(r'^https?://(old|www|new)\.reddit\.com', '', url).rstrip('/').lower()
+
+        thread_cache = None
+        try:
+            thread_cache = _build_thread_index(req.project_id, session)
+        except Exception:
+            pass
+
+        # Collect thread-grouped data where BOTH entities co-occur
+        thread_blocks = []
+        total_excerpts = 0
+        url_id_to_url = {}  # for quote verification
         for row in rows:
             result = _safe_parse_result(row.result_json)
             if not result:
@@ -3366,46 +3932,103 @@ def comention_pair_chat(req: CoMentionPairChatRequest):
                 continue
 
             sub = _extract_subreddit(row.source_url)
-            for it in a_items + b_items:
-                ctx = it.get("context", "")[:250]
-                if ctx:
-                    excerpts.append(
-                        f"[{it.get('entity')}] score={it.get('score', 0):.2f} "
-                        f"({it.get('sentiment', '')}) — {ctx}"
-                    )
-            if len(excerpts) > 300:
+            url_id = row.source_url.rstrip("/").split("/")[-1] if row.source_url else ""
+            if url_id and row.source_url:
+                url_id_to_url[url_id] = row.source_url
+
+            # Build per-entity sentiment summaries
+            a_best = max(a_items, key=lambda x: abs(x.get("score", 0)))
+            b_best = max(b_items, key=lambda x: abs(x.get("score", 0)))
+
+            block_lines = [f"--- Thread [post:{url_id}] (r/{sub}) ---"]
+            block_lines.append(
+                f"  {req.entity_a}: score={a_best.get('score', 0):.2f} ({a_best.get('sentiment', '')})"
+            )
+            block_lines.append(
+                f"  {req.entity_b}: score={b_best.get('score', 0):.2f} ({b_best.get('sentiment', '')})"
+            )
+
+            # Try to get full thread text for richer context
+            full_text = None
+            if thread_cache:
+                thread_data = _get_thread_data(row.source_url, thread_cache, _norm_url)
+                if thread_data:
+                    parts = []
+                    title = thread_data.get("title", "")
+                    body = thread_data.get("body") or thread_data.get("selftext", "")
+                    if title:
+                        parts.append(title)
+                    if body:
+                        parts.append(body[:500])
+                    for c in (thread_data.get("comments") or [])[:10]:
+                        c_body = c.get("body", "")
+                        if c_body:
+                            parts.append(c_body[:300])
+                    full_text = "\n".join(parts)
+
+            if full_text:
+                # Use full thread text (truncated to keep within limits)
+                block_lines.append(f"  Content:\n{full_text[:1500]}")
+            else:
+                # Fall back to entity-specific context excerpts
+                for it in a_items + b_items:
+                    ctx = it.get("context", "")[:250]
+                    if ctx:
+                        block_lines.append(
+                            f"  [{it.get('entity')}] — {ctx}"
+                        )
+
+            thread_blocks.append("\n".join(block_lines))
+            total_excerpts += len(a_items) + len(b_items)
+            if len(thread_blocks) >= 200:
                 break
 
         # Generate answer
+        thread_data_str = "\n\n".join(thread_blocks[:150])
+        tag_notice = f"NOTE: Data is pre-filtered to threads matching topic tag(s): {', '.join(tag_names)}. Your analysis covers ONLY these topics.\n\n" if tag_names else ""
+        quote_instructions = QUOTE_INSTRUCTION_BLOCK if req.request_quotes else ""
         answer_prompt = (
             f"You are a senior analyst examining social media threads where "
             f"'{req.entity_a}' and '{req.entity_b}' are discussed together.\n"
             f"Analysis level: {req.level}\n"
-            f"Total co-mention excerpts: {len(excerpts)}\n\n"
-            f"User question: {req.question}\n\n"
-            f"CO-MENTION DATA:\n" + "\n".join(excerpts[:250]) + "\n\n"
+            f"Total threads with co-mentions: {len(thread_blocks)}\n"
+            f"{tag_notice}"
+            f"\nUser question: {req.question}\n\n"
+            f"CO-MENTION THREADS (each thread contains mentions of BOTH entities):\n\n"
+            f"{thread_data_str}\n\n"
             "Provide a clear, structured answer with key findings. Use bullet points for clarity. "
-            "Reference specific examples from the data when possible. "
+            "When citing quotes, extract EXACT sentences from the thread content above — "
+            "prefer sentences that mention BOTH entities in the same sentence or passage. "
             "If the data is insufficient to answer, say so."
+            f"{quote_instructions}"
         )
         answer = run_gpt(client, model_name, [
             {"role": "system", "content": (
                 f"You are an expert analyst examining social media discussions where "
                 f"'{req.entity_a}' and '{req.entity_b}' are mentioned together. "
-                "Be direct and evidence-based."
+                "Be direct and evidence-based. When asked for quotes, extract verbatim "
+                "text from the provided thread content — especially sentences that "
+                "reference both entities."
             )},
             {"role": "user", "content": answer_prompt},
-        ], response_type="text", max_tokens=4096)
+        ], response_type="text", max_tokens=8000)
 
         if isinstance(answer, dict) and "error" in answer:
             answer = f"Error generating answer: {answer.get('error', 'unknown')}"
+
+        # Verify quotes if requested
+        if req.request_quotes and answer and not answer.startswith("Error"):
+            answer = _verify_quotes_in_answer(answer, thread_cache, url_id_to_url, _norm_url)
 
         # Store in pair-scoped history
         filters_stored = {
             "subreddits": req.subreddits,
             "topics": req.topics,
+            "tag_ids": req.tag_ids,
+            "tag_names": tag_names,
             "level": req.level,
-            "excerpt_count": len(excerpts),
+            "thread_count": len(thread_blocks),
+            "excerpt_count": total_excerpts,
         }
         chat = CoMentionPairChat(
             project_id=req.project_id,
@@ -3424,7 +4047,8 @@ def comention_pair_chat(req: CoMentionPairChatRequest):
             "question": req.question,
             "entity_a": req.entity_a,
             "entity_b": req.entity_b,
-            "excerpt_count": len(excerpts),
+            "thread_count": len(thread_blocks),
+            "excerpt_count": total_excerpts,
             "answer": answer,
         }
     except Exception as e:
@@ -3556,6 +4180,26 @@ def _build_thread_index(project_id, session):
             pass
         indexed.add(disc_str)
 
+    # Overlay fetched.jsonl (has body + comments) — overrides discovered entries
+    for job in jobs:
+        fetch_path = DATA_DIR / "projects" / str(project_id) / "staging" / str(job.id) / "fetched.jsonl"
+        fetch_str = str(fetch_path)
+        if fetch_str in indexed or not fetch_path.exists():
+            continue
+        try:
+            with open(fetch_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    item = json_module.loads(line)
+                    url_norm = _norm(item.get("url", ""))
+                    if url_norm:
+                        cache[url_norm] = item  # override with richer data
+        except Exception:
+            pass
+        indexed.add(fetch_str)
+
     # Also scan global staging
     staging_base = DATA_DIR / "staging"
     if staging_base.exists():
@@ -3580,6 +4224,29 @@ def _build_thread_index(project_id, session):
                 pass
             indexed.add(disc_str)
 
+    # Overlay global staging fetched.jsonl
+    if staging_base.exists():
+        for subdir in staging_base.iterdir():
+            if not subdir.is_dir() or subdir.name == "analysis-runs":
+                continue
+            fetch_path = subdir / "fetched.jsonl"
+            fetch_str = str(fetch_path)
+            if fetch_str in indexed or not fetch_path.exists():
+                continue
+            try:
+                with open(fetch_path, "r", encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        item = json_module.loads(line)
+                        url_norm = _norm(item.get("url", ""))
+                        if url_norm:
+                            cache[url_norm] = item  # override with richer data
+            except Exception:
+                pass
+            indexed.add(fetch_str)
+
     return cache
 
 
@@ -3601,7 +4268,7 @@ def _build_and_persist_offset_index(project_id, session):
     offsets = {}  # normalized_url → [file_path, byte_offset]
     files_indexed = set()
 
-    def _scan_file(disc_path):
+    def _scan_file(disc_path, override=False):
         disc_str = str(disc_path)
         if disc_str in files_indexed or not disc_path.exists():
             return
@@ -3620,7 +4287,7 @@ def _build_and_persist_offset_index(project_id, session):
                     except Exception:
                         continue
                     url_norm = _norm(item.get("url", ""))
-                    if url_norm and url_norm not in offsets:
+                    if url_norm and (override or url_norm not in offsets):
                         offsets[url_norm] = [disc_str, pos]
         except Exception:
             pass
@@ -3637,6 +4304,17 @@ def _build_and_persist_offset_index(project_id, session):
             if not subdir.is_dir() or subdir.name == "analysis-runs":
                 continue
             _scan_file(subdir / "discovered.jsonl")
+
+    # Overlay fetched.jsonl files — override discovered entries with richer data (body + comments)
+    for job in jobs:
+        fetch_path = DATA_DIR / "projects" / str(project_id) / "staging" / str(job.id) / "fetched.jsonl"
+        _scan_file(fetch_path, override=True)
+
+    if staging_base.exists():
+        for subdir in staging_base.iterdir():
+            if not subdir.is_dir() or subdir.name == "analysis-runs":
+                continue
+            _scan_file(subdir / "fetched.jsonl", override=True)
 
     # Persist to disk
     idx_path = _get_index_path(project_id)
@@ -3711,8 +4389,9 @@ def get_thread_content(
 ):
     """Return the original post body and comments for a given source_url.
 
-    Uses an in-memory cached index of staging discovered.jsonl files,
-    falling back to RawPost + on-disk file if not found in staging.
+    Priority 1: Staging JSONL offset index (built by meta-analysis for fast
+    lookup into fetched/combined JSONL files — the data the analysis was built on).
+    Priority 2: RawPost + on-disk JSON file (individual scrape output).
     """
     import os
     import re as _re
@@ -3728,11 +4407,11 @@ def get_thread_content(
 
     session = get_session()
     try:
-        # Build / reuse cached index
+        # Priority 1: Staging JSONL offset index (fetched/combined — built by meta-analysis)
         cache = _build_thread_index(project_id, session)
         item = cache.get(target_path)
 
-        if item:
+        if item and (item.get("body") or item.get("comments")):
             comments = []
             for c in item.get("comments", []):
                 comments.append({
@@ -3756,7 +4435,7 @@ def get_thread_content(
                 "comments": comments,
             }
 
-        # Fallback: RawPost + on-disk file
+        # Priority 2: RawPost + on-disk JSON file (individual scrape output)
         post = session.query(RawPost).filter_by(source_url=source_url).first()
         if not post:
             path = target_path
@@ -3767,44 +4446,44 @@ def get_thread_content(
             if candidates:
                 post = candidates[0]
 
-        if not post:
-            return {"found": False, "title": "", "body": "", "comments": []}
+        if post:
+            result = {
+                "found": True,
+                "title": post.title or "",
+                "body": post.snippet or "",
+                "author": post.author or "",
+                "subreddit": post.subreddit or "",
+                "score": post.score,
+                "num_comments": post.num_comments,
+                "source_created_date": str(post.source_created_date) if post.source_created_date else None,
+                "comments": [],
+            }
+            if post.file_path:
+                try:
+                    base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
+                    full_path = os.path.join(base_dir, post.file_path)
+                    if os.path.exists(full_path):
+                        with open(full_path, "r", encoding="utf-8") as f:
+                            raw_data = json_module.load(f)
+                        if raw_data.get("body"):
+                            result["body"] = raw_data["body"]
+                        if raw_data.get("title"):
+                            result["title"] = raw_data["title"]
+                        for c in raw_data.get("comments", []):
+                            result["comments"].append({
+                                "comment_id": c.get("id") or c.get("comment_id", ""),
+                                "parent_id": c.get("parent_id", ""),
+                                "author": c.get("author", ""),
+                                "body": c.get("body", ""),
+                                "score": c.get("score", 0),
+                                "depth": c.get("depth", 0),
+                                "created_date": c.get("created_date") or c.get("created_utc", ""),
+                            })
+                except Exception:
+                    pass
+            return result
 
-        result = {
-            "found": True,
-            "title": post.title or "",
-            "body": post.snippet or "",
-            "author": post.author or "",
-            "subreddit": post.subreddit or "",
-            "score": post.score,
-            "num_comments": post.num_comments,
-            "source_created_date": str(post.source_created_date) if post.source_created_date else None,
-            "comments": [],
-        }
-        if post.file_path:
-            try:
-                base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
-                full_path = os.path.join(base_dir, post.file_path)
-                if os.path.exists(full_path):
-                    with open(full_path, "r", encoding="utf-8") as f:
-                        raw_data = json_module.load(f)
-                    if raw_data.get("body"):
-                        result["body"] = raw_data["body"]
-                    if raw_data.get("title"):
-                        result["title"] = raw_data["title"]
-                    for c in raw_data.get("comments", []):
-                        result["comments"].append({
-                            "comment_id": c.get("id") or c.get("comment_id", ""),
-                            "parent_id": c.get("parent_id", ""),
-                            "author": c.get("author", ""),
-                            "body": c.get("body", ""),
-                            "score": c.get("score", 0),
-                            "depth": c.get("depth", 0),
-                            "created_date": c.get("created_date") or c.get("created_utc", ""),
-                        })
-            except Exception:
-                pass
-        return result
+        return {"found": False, "title": "", "body": "", "comments": []}
     finally:
         session.close()
 
@@ -4100,6 +4779,8 @@ class DimensionChatRequest(_BaseModel):
     project_id: int
     run_id: int
     question: str
+    tag_ids: list[int] | None = None
+    request_quotes: bool = False
     model: str = "gpt-5.4-mini"
 
 
@@ -4134,12 +4815,18 @@ def dimension_chat(req: DimensionChatRequest):
         all_entities = ([target] + competitors) if target else competitors
 
         # Load all dimension results
-        rows = session.query(ThreadAnalysisResult).filter_by(
+        q = session.query(ThreadAnalysisResult).filter_by(
             analysis_run_id=req.run_id, analysis_type="dimension",
         ).filter(
             (ThreadAnalysisResult.error.is_(None)) | (ThreadAnalysisResult.error == ""),
             ThreadAnalysisResult.result_json.isnot(None),
-        ).all()
+        )
+        # Tag-based pre-filter
+        tag_post_ids = _get_tag_filtered_post_ids(session, req.project_id, req.tag_ids)
+        tag_names = _get_tag_names(session, req.project_id, req.tag_ids) if req.tag_ids else []
+        if tag_post_ids is not None:
+            q = q.filter(ThreadAnalysisResult.raw_post_id.in_(tag_post_ids))
+        rows = q.all()
 
         # Check if dimension consolidation has been applied
         from ...db.models import AnalysisRun as _ARChat
@@ -4148,9 +4835,24 @@ def dimension_chat(req: DimensionChatRequest):
         if run_obj and getattr(run_obj, "has_consolidated_dims", 0):
             use_consolidated = True
 
+        # Build thread content index for full-text lookup
+        import re as _re
+        def _norm_url(url):
+            if not url:
+                return ""
+            return _re.sub(r'^https?://(old|www|new)\.reddit\.com', '', url).rstrip('/').lower()
+
+        thread_cache = None
+        try:
+            thread_cache = _build_thread_index(req.project_id, session)
+        except Exception:
+            pass
+
         # Collect excerpts with entity scores and source references
         excerpts = []
         dim_names = set()
+        seen_urls = set()  # track URLs for full-text blocks
+        url_dim_data = {}  # url -> list of dimension summary lines
         for row in rows:
             try:
                 result = _safe_parse_result(row.result_json)
@@ -4181,11 +4883,61 @@ def dimension_chat(req: DimensionChatRequest):
                 excerpts.append({
                     "text": f"[dim:{name}] [post:{url_id}] [{', '.join(score_parts)}] {ev[:250]}",
                     "abs_score": max_abs,
+                    "source_url": row.source_url or "",
+                    "url_id": url_id,
                 })
+                # Accumulate per-URL dimension summary
+                if row.source_url:
+                    url_dim_data.setdefault(row.source_url, []).append(
+                        f"  [dim:{name}] [{', '.join(score_parts)}] {ev[:200]}"
+                    )
 
         # Sort by |score| descending so strongest sentiments come first, then take top 1000
         excerpts.sort(key=lambda x: x["abs_score"], reverse=True)
         excerpt_texts = [e["text"] for e in excerpts[:1000]]
+
+        # Build url_id → source_url map for quote verification
+        url_id_to_url = {}
+        for exc in excerpts:
+            uid = exc.get("url_id", "")
+            surl = exc.get("source_url", "")
+            if uid and surl:
+                url_id_to_url[uid] = surl
+
+        # Build thread-grouped blocks with full text for top threads
+        thread_blocks = []
+        for exc in excerpts:
+            url = exc.get("source_url", "")
+            if not url or url in seen_urls:
+                continue
+            seen_urls.add(url)
+            url_id = exc["url_id"]
+
+            block_lines = [f"--- Thread [post:{url_id}] ---"]
+            # Add dimension score summaries for this thread
+            for dl in (url_dim_data.get(url) or [])[:10]:
+                block_lines.append(dl)
+
+            # Try to get full thread text
+            thread_data = _get_thread_data(url, thread_cache, _norm_url)
+            if thread_data:
+                    parts = []
+                    title = thread_data.get("title", "")
+                    body = thread_data.get("body") or thread_data.get("selftext", "")
+                    if title:
+                        parts.append(f"Title: {title}")
+                    if body:
+                        parts.append(f"Post: {body[:800]}")
+                    for c in (thread_data.get("comments") or [])[:8]:
+                        c_body = c.get("body", "")
+                        if c_body:
+                            parts.append(f"Comment: {c_body[:400]}")
+                    if parts:
+                        block_lines.append("  Full text:\n" + "\n".join(parts))
+
+            thread_blocks.append("\n".join(block_lines))
+            if len(thread_blocks) >= 120:
+                break
 
         # Step 1: Interpret the question
         interpret_prompt = (
@@ -4203,27 +4955,38 @@ def dimension_chat(req: DimensionChatRequest):
         interpreted = parse_json_string(raw_interpret, client, model_name) if raw_interpret else {}
 
         # Step 2: Generate answer
+        tag_notice = f"NOTE: Data is pre-filtered to threads matching topic tag(s): {', '.join(tag_names)}. Your analysis covers ONLY these topics.\n\n" if tag_names else ""
+        quote_instructions = QUOTE_INSTRUCTION_BLOCK if req.request_quotes else ""
+        thread_data_str = "\n\n".join(thread_blocks[:100])
         answer_prompt = (
             f"You are a senior analyst examining dimension analysis from social media data.\n"
             f"Target company: {target}\n"
             f"Entities: {', '.join(all_entities)}\n"
             f"Dimensions: {', '.join(sorted(dim_names))}\n"
-            f"Total excerpts: {len(excerpt_texts)}\n\n"
-            f"User question: {req.question}\n\n"
-            f"DIMENSION DATA (sorted by relevance — strongest sentiments first):\n" + "\n".join(excerpt_texts[:800]) + "\n\n"
+            f"Total excerpts: {len(excerpt_texts)}\n"
+            f"{tag_notice}"
+            f"\nUser question: {req.question}\n\n"
+            f"DIMENSION SCORE SUMMARIES (sorted by relevance):\n" + "\n".join(excerpt_texts[:500]) + "\n\n"
+            f"FULL THREAD TEXT (use these for verbatim quotes):\n{thread_data_str}\n\n"
             "Provide a clear, structured answer with key findings.\n"
-            "IMPORTANT: Reference specific post IDs using [post:ID] format "
-            "so the reader can verify your claims against actual data.\n"
+            "IMPORTANT: Reference specific post IDs using [post:ID] format.\n"
+            "When the user asks for quotes, provide VERBATIM text from the Full Thread Text sections above.\n"
             "Use bullet points for clarity. Be evidence-based."
+            f"{quote_instructions}"
         )
         answer = run_gpt(client, model_name, [
             {"role": "system", "content": "You are an expert analyst providing insights from dimension analysis data. "
-             "Be direct, evidence-based, and always cite post IDs."},
+             "Be direct, evidence-based, and always cite post IDs. "
+             "You have access to full verbatim post text — use it to provide exact quotes when asked."},
             {"role": "user", "content": answer_prompt},
-        ], response_type="text", max_tokens=4096)
+        ], response_type="text", max_tokens=8000)
 
         if isinstance(answer, dict) and "error" in answer:
             answer = f"Error: {answer.get('error', 'unknown')}"
+
+        # Verify quotes if requested
+        if req.request_quotes and answer and not answer.startswith("Error"):
+            answer = _verify_quotes_in_answer(answer, thread_cache, url_id_to_url, _norm_url)
 
         # Step 3: Store in history
         chat = DimensionChat(
@@ -4233,6 +4996,8 @@ def dimension_chat(req: DimensionChatRequest):
             filters_json=json_module.dumps({
                 "interpretation": interpreted.get("description", ""),
                 "excerpt_count": len(excerpt_texts),
+                "tag_ids": req.tag_ids,
+                "tag_names": tag_names,
             }, ensure_ascii=False),
             answer=answer or "",
         )
@@ -4290,6 +5055,8 @@ class DimensionCellChatRequest(_BaseModel):
     dimension: str
     entity: str
     question: str
+    tag_ids: list[int] | None = None
+    request_quotes: bool = False
     model: str = "gpt-5.4-mini"
 
 
@@ -4319,12 +5086,18 @@ def dimension_cell_chat(req: DimensionCellChatRequest):
     session = get_session()
     try:
         # Load dimension results
-        rows = session.query(ThreadAnalysisResult).filter_by(
+        q = session.query(ThreadAnalysisResult).filter_by(
             analysis_run_id=req.run_id, analysis_type="dimension",
         ).filter(
             (ThreadAnalysisResult.error.is_(None)) | (ThreadAnalysisResult.error == ""),
             ThreadAnalysisResult.result_json.isnot(None),
-        ).all()
+        )
+        # Tag-based pre-filter
+        tag_post_ids = _get_tag_filtered_post_ids(session, req.project_id, req.tag_ids)
+        tag_names = _get_tag_names(session, req.project_id, req.tag_ids) if req.tag_ids else []
+        if tag_post_ids is not None:
+            q = q.filter(ThreadAnalysisResult.raw_post_id.in_(tag_post_ids))
+        rows = q.all()
 
         # Check for consolidated dims
         from ...db.models import AnalysisRun as _ARCellChat
@@ -4332,6 +5105,19 @@ def dimension_cell_chat(req: DimensionCellChatRequest):
         run_obj = session.query(_ARCellChat).get(req.run_id)
         if run_obj and getattr(run_obj, "has_consolidated_dims", 0):
             use_consolidated = True
+
+        # Build thread content index for full-text lookup
+        import re as _re
+        def _norm_url(url):
+            if not url:
+                return ""
+            return _re.sub(r'^https?://(old|www|new)\.reddit\.com', '', url).rstrip('/').lower()
+
+        thread_cache = None
+        try:
+            thread_cache = _build_thread_index(req.project_id, session)
+        except Exception:
+            pass
 
         # Collect excerpts for this specific dimension × entity cell
         excerpts = []
@@ -4354,35 +5140,90 @@ def dimension_cell_chat(req: DimensionCellChatRequest):
                     excerpts.append({
                         "text": f"[post:{url_id}] [score:{sc:+.1f}] {ev[:300]}",
                         "abs_score": abs(sc),
+                        "source_url": row.source_url or "",
+                        "url_id": url_id,
                     })
 
         # Sort by |score| descending so strongest sentiments come first, take top 1000
         excerpts.sort(key=lambda x: x["abs_score"], reverse=True)
         excerpt_texts = [e["text"] for e in excerpts[:1000]]
 
+        # Build url_id → source_url map for quote verification
+        url_id_to_url = {}
+        for exc in excerpts:
+            uid = exc.get("url_id", "")
+            surl = exc.get("source_url", "")
+            if uid and surl:
+                url_id_to_url[uid] = surl
+
+        # Build thread-grouped blocks with full text
+        thread_blocks = []
+        seen_urls = set()
+        for exc in excerpts:
+            url = exc.get("source_url", "")
+            if not url or url in seen_urls:
+                continue
+            seen_urls.add(url)
+            url_id = exc["url_id"]
+
+            block_lines = [f"--- Thread [post:{url_id}] ---"]
+            block_lines.append(f"  Score summary: {exc['text']}")
+
+            if True:
+                thread_data = _get_thread_data(url, thread_cache, _norm_url)
+                if thread_data:
+                    parts = []
+                    title = thread_data.get("title", "")
+                    body = thread_data.get("body") or thread_data.get("selftext", "")
+                    if title:
+                        parts.append(f"Title: {title}")
+                    if body:
+                        parts.append(f"Post: {body[:1000]}")
+                    for c in (thread_data.get("comments") or [])[:10]:
+                        c_body = c.get("body", "")
+                        if c_body:
+                            parts.append(f"Comment: {c_body[:500]}")
+                    if parts:
+                        block_lines.append("  Full text:\n" + "\n".join(parts))
+
+            thread_blocks.append("\n".join(block_lines))
+            if len(thread_blocks) >= 80:
+                break
+
         # Generate answer
+        tag_notice = f"NOTE: Data is pre-filtered to threads matching topic tag(s): {', '.join(tag_names)}. Your analysis covers ONLY these topics.\n\n" if tag_names else ""
+        quote_instructions = QUOTE_INSTRUCTION_BLOCK if req.request_quotes else ""
+        thread_data_str = "\n\n".join(thread_blocks[:60])
         answer_prompt = (
             f"You are a senior analyst examining social media discussions about "
             f"'{req.entity}' specifically in the context of '{req.dimension}'.\n"
-            f"Total excerpts: {len(excerpt_texts)}\n\n"
-            f"User question: {req.question}\n\n"
-            f"EVIDENCE DATA (sorted by relevance — strongest sentiments first):\n" + "\n".join(excerpt_texts[:800]) + "\n\n"
+            f"Total excerpts: {len(excerpt_texts)}\n"
+            f"{tag_notice}"
+            f"\nUser question: {req.question}\n\n"
+            f"EVIDENCE SUMMARIES (sorted by relevance — strongest sentiments first):\n" + "\n".join(excerpt_texts[:500]) + "\n\n"
+            f"FULL THREAD TEXT (use these for verbatim quotes):\n{thread_data_str}\n\n"
             "Provide a clear, structured answer with key findings.\n"
-            "IMPORTANT: Reference specific post IDs using [post:ID] format "
-            "so the reader can verify your claims against actual data.\n"
+            "IMPORTANT: Reference specific post IDs using [post:ID] format.\n"
+            "When the user asks for quotes, provide VERBATIM text from the Full Thread Text sections above.\n"
             "Use bullet points for clarity. Be evidence-based."
+            f"{quote_instructions}"
         )
         answer = run_gpt(client, model_name, [
             {"role": "system", "content": (
                 f"You are an expert analyst examining social media discussions about "
                 f"'{req.entity}' in the context of the '{req.dimension}' dimension. "
-                "Be direct, evidence-based, and always cite post IDs."
+                "Be direct, evidence-based, and always cite post IDs. "
+                "You have access to full verbatim post text \u2014 use it to provide exact quotes when asked."
             )},
             {"role": "user", "content": answer_prompt},
-        ], response_type="text", max_tokens=4096)
+        ], response_type="text", max_tokens=8000)
 
         if isinstance(answer, dict) and "error" in answer:
             answer = f"Error: {answer.get('error', 'unknown')}"
+
+        # Verify quotes if requested
+        if req.request_quotes and answer and not answer.startswith("Error"):
+            answer = _verify_quotes_in_answer(answer, thread_cache, url_id_to_url, _norm_url)
 
         # Store in history
         chat = DimensionCellChat(
@@ -5005,7 +5846,7 @@ def insights_analyze(body: dict):
                     "Return only valid JSON matching the requested schema."
                 )},
                 {"role": "user", "content": map_prompt},
-            ], response_type="json", max_tokens=4096)
+            ], response_type="json", max_tokens=8000)
 
             parsed = parse_json_string(raw, client, deployment) if raw else {}
             if parsed:
@@ -5037,7 +5878,7 @@ def insights_analyze(body: dict):
                     f"RAW RESULTS:\n{json_module.dumps(merged)}\n\n"
                     "Return the merged JSON with the same structure. Return ONLY valid JSON."
                 )},
-            ], response_type="json", max_tokens=4096)
+            ], response_type="json", max_tokens=8000)
             final_result = parse_json_string(refine_raw, client, deployment) if refine_raw else merged
 
         for cat in categories:
@@ -5463,7 +6304,7 @@ def comparison_analyze(body: dict):
             raw = run_gpt(client, deployment, [
                 {"role": "system", "content": "You are an expert analyst comparing perceptions of two entities in social media. Return valid JSON."},
                 {"role": "user", "content": compare_prompt},
-            ], response_type="json", max_tokens=4096)
+            ], response_type="json", max_tokens=8000)
             final_result = parse_json_string(raw, client, deployment) if raw else {}
 
             cr = CR(
@@ -5572,7 +6413,7 @@ def comparison_analyze(body: dict):
                     "Be specific, cite post IDs, and return valid JSON."
                 )},
                 {"role": "user", "content": compare_prompt},
-            ], response_type="json", max_tokens=4096)
+            ], response_type="json", max_tokens=8000)
             final_result = parse_json_string(raw, client, deployment) if raw else {}
 
             cr = CR(
