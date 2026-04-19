@@ -6,18 +6,18 @@ An end-to-end tool for scraping social media, analyzing sentiment with LLMs, and
 
 1. [Overview](#overview)
 2. [Architecture](#architecture)
-3. [Prerequisites](#prerequisites)
-4. [Quick Start](#quick-start)
-5. [Installation (Manual)](#installation-manual)
-6. [Configuration](#configuration)
-7. [Project Structure](#project-structure)
-8. [Data Pipeline](#data-pipeline)
-9. [CLI Reference](#cli-reference)
-10. [API Reference](#api-reference)
-11. [Dashboard Pages](#dashboard-pages)
-12. [External Data Import](#external-data-import)
-13. [Docker Deployment](#docker-deployment)
-14. [Troubleshooting](#troubleshooting)
+3. [Setup Options](#setup-options)
+   - [Option A: End-User Setup (Zip Distribution)](#option-a-end-user-setup-zip-distribution)
+   - [Option B: Local Developer Setup](#option-b-local-developer-setup)
+   - [Option C: Cloud / Docker Deployment](#option-c-cloud--docker-deployment)
+4. [Configuration](#configuration)
+5. [Project Structure](#project-structure)
+6. [Data Pipeline](#data-pipeline)
+7. [CLI Reference](#cli-reference)
+8. [API Reference](#api-reference)
+9. [Dashboard Pages](#dashboard-pages)
+10. [External Data Import](#external-data-import)
+11. [Troubleshooting](#troubleshooting)
 
 ---
 
@@ -73,104 +73,193 @@ This tool provides a complete pipeline for competitive social media intelligence
 
 ---
 
-## Prerequisites
+## Setup Options
+
+There are three ways to get the tool running, depending on your role:
+
+| Setup | Who it's for | What you need | Time to start |
+|-------|-------------|---------------|---------------|
+| **A. Zip Distribution** | End users, analysts | Python, Node.js, Azure OpenAI key | ~5 minutes |
+| **B. Local Developer** | Developers contributing code | Git, Python, Node.js, Azure OpenAI key | ~10 minutes |
+| **C. Docker Deployment** | Cloud/server hosting | Docker, Azure OpenAI key | ~5 minutes |
+
+### Prerequisites (all options)
 
 | Requirement | Version | Notes |
 |------------|---------|-------|
-| Python | 3.11+ | Tested with 3.13 |
-| Node.js | 18+ | Tested with 22 |
-| npm | 9+ | Comes with Node.js |
-| Azure OpenAI access | — | API key configured in `src/llm/gpt_config.py` |
-
-**Optional:** Docker & Docker Compose for containerized deployment.
+| Azure OpenAI access | — | API key + endpoint for GPT-4.1 series deployments |
 
 ---
 
-## Quick Start
+### Option A: End-User Setup (Zip Distribution)
 
-### Option A: Windows Launcher (Recommended)
+For analysts and end users who just want to run the tool. No Git required.
 
-Double-click `run.bat`. It will:
+**Additional prerequisites:** Python 3.11+ and Node.js 18+
 
-1. Create a `.venv` and install Python dependencies (if needed)
-2. Install frontend `node_modules` (if needed)
-3. Start the API server on `:8000` and the frontend dev server on `:5205`
-4. Open the browser automatically
+#### Steps
 
-### Option B: Docker
+1. **Request the zip file** from the project maintainer (contains the full tool + source).
 
-```bash
-# Create your credentials file first (see Configuration below)
-cp src/llm/gpt_config.example.py src/llm/gpt_config.py
-# Edit src/llm/gpt_config.py with your Azure OpenAI keys
+2. **Extract** the zip to a folder on your machine (e.g., `C:\Tools\social_sentiment_tool`).
 
-docker compose up --build -d
-# Access at http://localhost:8000
-```
+3. **Set up LLM credentials:**
+   - Navigate to `src\llm\` inside the extracted folder.
+   - Copy `gpt_config.example.py` to `gpt_config.py`.
+   - Open `gpt_config.py` in a text editor and fill in your Azure OpenAI API key and endpoint (get these from your team lead or Azure portal).
+
+4. **Double-click `run.bat`** (Windows). It will automatically:
+   - Create a Python virtual environment and install dependencies
+   - Install frontend packages
+   - Start the API server and frontend
+   - Open your browser to the dashboard
+
+5. **Open the dashboard** at [http://localhost:5205](http://localhost:5205).
+
+> **Tip:** To stop the tool, close the terminal window. To restart, double-click `run.bat` again.
+
+#### First-time walkthrough
+
+After the dashboard opens:
+
+1. Go to **Configuration** (gear icon in sidebar) → **Projects** tab → create a new project (enter a name and target company).
+2. Switch to the **Datasets** tab → click **New** → enter subreddits (e.g., `personalfinance`) and/or search queries → click **Create & Start Discovery**.
+3. Follow the pipeline steps: **Discover** → **Fetch** → **Filter** → **Scrape** → **Combine** (each step has action buttons and a help drawer — click the **?** button in the bottom-right corner of any page).
+4. Switch to the **Analysis** tab → select datasets → click **Run** to generate sentiment, topics, and entity analysis.
+5. Explore results on the **Overview**, **Trends**, **Sentiment**, and other pages in the sidebar.
 
 ---
 
-## Installation (Manual)
+### Option B: Local Developer Setup
 
-### 1. Clone the repository
+For developers who want to clone the repo, make changes, and contribute.
+
+**Additional prerequisites:** Git, Python 3.11+, Node.js 18+
+
+#### Steps
+
+1. **Clone the repository:**
+
+   ```bash
+   git clone <your-repo-url> social_sentiment_tool
+   cd social_sentiment_tool
+   ```
+
+2. **Create and activate a Python virtual environment:**
+
+   ```bash
+   python -m venv .venv
+
+   # Windows
+   .venv\Scripts\activate
+
+   # Linux / macOS
+   source .venv/bin/activate
+   ```
+
+3. **Install Python dependencies:**
+
+   ```bash
+   pip install -r requirements.txt
+   ```
+
+4. **Configure LLM credentials:**
+
+   ```bash
+   cp src/llm/gpt_config.example.py src/llm/gpt_config.py
+   ```
+
+   Edit `src/llm/gpt_config.py` with your Azure OpenAI endpoint and API key. See [Configuration](#configuration) for details on each dict.
+
+5. **Install frontend dependencies:**
+
+   ```bash
+   cd frontend
+   npm install
+   cd ..
+   ```
+
+6. **Start the API server** (Terminal 1):
+
+   ```bash
+   python -m uvicorn src.api.main:app --host 0.0.0.0 --port 8000 --reload
+   ```
+
+7. **Start the frontend dev server** (Terminal 2):
+
+   ```bash
+   cd frontend
+   npm run dev
+   ```
+
+8. **Open the dashboard** at [http://localhost:5205](http://localhost:5205).
+
+   API documentation (Swagger UI) is available at [http://localhost:8000/docs](http://localhost:8000/docs).
+
+> **Shortcut:** You can also just double-click `run.bat` which does steps 2-8 automatically. Use the manual approach when you want hot-reload on both frontend and backend during development.
+
+---
+
+### Option C: Cloud / Docker Deployment
+
+For hosting the tool on a server (Azure VM, AWS EC2, etc.) so multiple users can access it via a browser.
+
+**Additional prerequisites:** Docker and Docker Compose
+
+#### Steps
+
+1. **Clone the repository on your server:**
+
+   ```bash
+   git clone <your-repo-url> social_sentiment_tool
+   cd social_sentiment_tool
+   ```
+
+2. **Create credentials file:**
+
+   ```bash
+   cp src/llm/gpt_config.example.py src/llm/gpt_config.py
+   nano src/llm/gpt_config.py  # Fill in your Azure OpenAI keys
+   ```
+
+3. **Build and start:**
+
+   ```bash
+   docker compose up --build -d
+   ```
+
+4. **Access the dashboard** at `http://your-server-ip:8000`.
+
+#### How it works
+
+- Single-container deployment on port **8000**
+- Multi-stage Docker build: Node.js builds the frontend, Python serves both API and SPA
+- Mounts `./data` as a volume (persists SQLite DB, raw data, summaries across restarts)
+- Mounts `src/llm/gpt_config.py` read-only (credentials stay on host, never baked into image)
+- FastAPI serves the built React SPA directly (no separate Node server in production)
+
+#### Azure VM example
 
 ```bash
+# On a fresh Ubuntu VM
+sudo apt update && sudo apt install -y docker.io docker-compose-plugin
 git clone <your-repo-url> social_sentiment_tool
 cd social_sentiment_tool
-```
 
-### 2. Set up the Python backend
-
-```bash
-# Create and activate virtual environment
-python -m venv .venv
-
-# Windows
-.venv\Scripts\activate
-
-# Linux / macOS
-source .venv/bin/activate
-
-# Install dependencies
-pip install -r requirements.txt
-```
-
-### 3. Configure LLM credentials
-
-```bash
 cp src/llm/gpt_config.example.py src/llm/gpt_config.py
+nano src/llm/gpt_config.py   # Fill in your Azure OpenAI keys
+
+docker compose up -d --build
+
+# Open port 8000 in Azure NSG if needed
 ```
 
-Edit `src/llm/gpt_config.py` with your Azure OpenAI endpoint and API key. See [Configuration](#configuration) for details.
-
-### 4. Set up the frontend
+#### Updating a running deployment
 
 ```bash
-cd frontend
-npm install
-cd ..
+git pull
+docker compose up --build -d  # Rebuilds and restarts, data volume is preserved
 ```
-
-### 5. Start the servers
-
-**Terminal 1 — API server:**
-
-```bash
-python -m uvicorn src.api.main:app --host 0.0.0.0 --port 8000
-```
-
-**Terminal 2 — Frontend dev server:**
-
-```bash
-cd frontend
-npm run dev
-```
-
-### 6. Open the dashboard
-
-Navigate to [http://localhost:5205](http://localhost:5205).
-
-API documentation (Swagger UI) is available at [http://localhost:8000/docs](http://localhost:8000/docs).
 
 ---
 
@@ -524,47 +613,6 @@ python -m src.cli.scrape reddit import --file my_data.jsonl
 ```
 
 You can also upload CSV/JSONL files via the dashboard's upload endpoint or `POST /api/upload`.
-
----
-
-## Docker Deployment
-
-### Build & Run
-
-```bash
-# Build the multi-stage image (Node frontend + Python backend)
-docker compose build
-
-# Start the service
-docker compose up -d
-
-# Access at http://localhost:8000
-```
-
-### How It Works
-
-- Single service `app` on port **8000**
-- Mounts `./data` as a volume (persists SQLite DB, raw data, summaries)
-- Mounts `src/llm/gpt_config.py` read-only (credentials stay on host)
-- In production, FastAPI serves the built React SPA directly (no separate Node server)
-
-### Server Deployment (e.g., Azure VM)
-
-```bash
-# On a fresh Ubuntu VM
-sudo apt update && sudo apt install -y docker.io docker-compose-plugin
-git clone <your-repo-url> social_sentiment_tool
-cd social_sentiment_tool
-
-# Create credentials file from template
-cp src/llm/gpt_config.example.py src/llm/gpt_config.py
-nano src/llm/gpt_config.py   # Fill in your Azure OpenAI keys
-
-# Build and run
-docker compose up -d --build
-
-# Open port 8000 in your cloud provider's firewall/NSG if needed
-```
 
 ---
 
