@@ -3,17 +3,19 @@ FastAPI application — main entry point.
 """
 import os
 import logging
+import traceback
 from contextlib import asynccontextmanager
 from pathlib import Path
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, JSONResponse
 from ..db.models import init_db
 from ..db.store import ensure_dirs
 from .routes import projects, overview, analysis, posts, jobs, topics, upload
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+logger = logging.getLogger("api")
 
 
 # Serve built frontend in production (when frontend/dist exists)
@@ -63,6 +65,42 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+# ── Global exception handler — catches ANY unhandled error in routes ──
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    """Return a JSON error instead of crashing / returning HTML 500."""
+    tb = traceback.format_exc()
+    logger.error("Unhandled exception on %s %s: %s\n%s", request.method, request.url.path, exc, tb)
+    return JSONResponse(
+        status_code=500,
+        content={"detail": f"Internal server error: {type(exc).__name__}: {exc}"},
+    )
+
+
+# ── Request guard middleware — cleans up DB sessions, logs slow requests ──
+@app.middleware("http")
+async def request_guard(request: Request, call_next):
+    import time
+    from ..db.models import remove_session
+    start = time.time()
+    try:
+        response = await call_next(request)
+    except Exception as exc:
+        # Safety net — should rarely fire since FastAPI handles most errors above
+        logger.error("Middleware caught exception on %s: %s", request.url.path, exc)
+        return JSONResponse(status_code=500, content={"detail": "Internal server error"})
+    finally:
+        # Always clean up the thread-local DB session, even on errors
+        try:
+            remove_session()
+        except Exception:
+            pass
+    elapsed = time.time() - start
+    if elapsed > 30 and request.url.path.startswith("/api"):
+        logger.warning("Slow request: %s %s took %.1fs", request.method, request.url.path, elapsed)
+    return response
+
 app.include_router(projects.router, prefix="/api/projects", tags=["projects"])
 app.include_router(overview.router, prefix="/api/overview", tags=["overview"])
 app.include_router(analysis.router, prefix="/api/analysis", tags=["analysis"])
@@ -80,7 +118,20 @@ app.include_router(export_html.router, prefix="/api/export", tags=["export"])
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok"}
+    import time
+    uptime = time.time() - _start_time
+    # Quick DB connectivity check
+    try:
+        from ..db.models import get_session
+        s = get_session()
+        s.execute(__import__('sqlalchemy').text("SELECT 1"))
+        db_ok = True
+    except Exception:
+        db_ok = False
+    return {"status": "ok", "db": db_ok, "uptime_s": round(uptime)}
+
+
+_start_time = __import__('time').time()
 
 
 if FRONTEND_DIR.exists():

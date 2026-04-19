@@ -5,6 +5,7 @@ import ReactECharts from 'echarts-for-react'
 import { useOutletContext } from 'react-router-dom'
 import api from '../api/client'
 import ExportHtmlButton from '../components/ExportHtmlButton'
+import useEntityOptions from '../utils/useEntityOptions'
 
 const COLORS = { positive: '#52c41a', negative: '#ff4d4f', neutral: '#8c8c8c', mixed: '#faad14' }
 const ENTITY_COLORS = ['#d4a843', '#5470c6', '#91cc75', '#ee6666', '#73c0de', '#fc8452']
@@ -12,19 +13,8 @@ const ENTITY_COLORS = ['#d4a843', '#5470c6', '#91cc75', '#ee6666', '#73c0de', '#
 export default function Sentiment() {
   const { projectId, runId, runs, project } = useOutletContext()
 
-  // Entity selectors
-  const entityOptions = useMemo(() => {
-    if (!project) return []
-    const opts = []
-    if (project.target_company) opts.push(project.target_company)
-    if (project.competitors) {
-      const comps = typeof project.competitors === 'string'
-        ? project.competitors.split(',').map(s => s.trim()).filter(Boolean)
-        : Array.isArray(project.competitors) ? project.competitors : []
-      comps.forEach(c => { if (!opts.includes(c)) opts.push(c) })
-    }
-    return opts
-  }, [project])
+  // Entity selectors — prefer project config, fall back to data discovery
+  const entityOptions = useEntityOptions(project, runId)
 
   const [primaryEntity, setPrimaryEntity] = useState(null)
   const [compareEntities, setCompareEntities] = useState([])

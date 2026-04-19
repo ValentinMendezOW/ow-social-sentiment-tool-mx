@@ -245,6 +245,9 @@ class JobCreate(BaseModel):
     project_id: Optional[int] = None
     source_type: str = "reddit"
     source_subtype: str = "subreddit"  # subreddit, search
+    nickname: str = ""
+    default_entity: str = ""
+    default_geography: str = ""
     config: dict = Field(default_factory=dict)
     # config may contain: subreddit, subreddits, search_query, search_queries,
     # max_pages, sort, relevance_prompt, filter_keywords
@@ -255,6 +258,9 @@ class JobOut(BaseModel):
     project_id: Optional[int]
     source_type: str
     source_subtype: str
+    nickname: str = ""
+    default_entity: str = ""
+    default_geography: str = ""
     status: str
     phase: str
     total_discovered: int
@@ -300,7 +306,11 @@ def list_jobs(project_id: Optional[int] = Query(None)):
     for j in jobs:
         d = dict(
             id=j.id, project_id=j.project_id, source_type=j.source_type,
-            source_subtype=j.source_subtype, status=j.status, phase=j.phase,
+            source_subtype=j.source_subtype,
+            nickname=j.nickname or "",
+            default_entity=j.default_entity or "",
+            default_geography=j.default_geography or "",
+            status=j.status, phase=j.phase,
             total_discovered=j.total_discovered, total_fetched=0,
             total_relevant=j.total_relevant,
             total_scraped=j.total_scraped, error_message=j.error_message or "",
@@ -325,6 +335,9 @@ def create_job(data: JobCreate, background_tasks: BackgroundTasks):
         project_id=data.project_id,
         source_type=data.source_type,
         source_subtype=data.source_subtype,
+        nickname=data.nickname,
+        default_entity=data.default_entity,
+        default_geography=data.default_geography,
         source_config=json_mod.dumps(data.config),
         status="pending",
         phase="discover",
@@ -334,7 +347,11 @@ def create_job(data: JobCreate, background_tasks: BackgroundTasks):
 
     result = JobOut(
         id=job.id, project_id=job.project_id, source_type=job.source_type,
-        source_subtype=job.source_subtype, status=job.status, phase=job.phase,
+        source_subtype=job.source_subtype,
+        nickname=data.nickname,
+        default_entity=data.default_entity,
+        default_geography=data.default_geography,
+        status=job.status, phase=job.phase,
         total_discovered=0, total_relevant=0, total_scraped=0, error_message="",
         config=data.config,
         created_at=str(job.created_at) if job.created_at else None,
@@ -350,6 +367,76 @@ def create_job(data: JobCreate, background_tasks: BackgroundTasks):
 # Analysis runs — MUST be before /{job_id} catch-all
 # -------------------------------------------------------
 
+def _compute_data_capabilities(run_id: int, session=None) -> dict:
+    """Check what data actually exists for a run and return a capabilities dict.
+    Queries ThreadAnalysisResult analysis_types, PostEntity, Keyword, PostAnalysis."""
+    from ...db.models import ThreadAnalysisResult, PostEntity, PostAnalysis, Keyword
+    from sqlalchemy import func as sa_func
+
+    close = False
+    if session is None:
+        session = get_session()
+        close = True
+    try:
+        # Which analysis_types have at least one row?
+        type_counts = (
+            session.query(ThreadAnalysisResult.analysis_type, sa_func.count(ThreadAnalysisResult.id))
+            .filter_by(analysis_run_id=run_id)
+            .group_by(ThreadAnalysisResult.analysis_type)
+            .all()
+        )
+        type_map = {t: c for t, c in type_counts}
+
+        # Classic table existence checks
+        has_post_entities = session.query(sa_func.count(PostEntity.id)).filter_by(analysis_run_id=run_id).scalar() > 0
+        has_keywords = session.query(sa_func.count(Keyword.id)).filter_by(analysis_run_id=run_id).scalar() > 0
+        has_post_analysis = session.query(sa_func.count(PostAnalysis.id)).filter_by(analysis_run_id=run_id).scalar() > 0
+
+        return {
+            "entity_sentiment": type_map.get("entity_sentiment", 0),
+            "topic_tagging": type_map.get("topic_tagging", 0),
+            "dimension": type_map.get("dimension", 0),
+            "pairwise_comparison": type_map.get("pairwise_comparison", 0),
+            "sentiment": type_map.get("sentiment", 0),
+            "identification": type_map.get("identification", 0),
+            "has_post_entities": has_post_entities,
+            "has_keywords": has_keywords,
+            "has_post_analysis": has_post_analysis,
+        }
+    finally:
+        if close:
+            session.close()
+
+
+def _cache_capabilities(run_id: int, session=None):
+    """Compute and persist capabilities to the AnalysisRun row."""
+    from ...db.models import AnalysisRun
+    close = False
+    if session is None:
+        session = get_session()
+        close = True
+    try:
+        caps = _compute_data_capabilities(run_id, session)
+        run = session.query(AnalysisRun).get(run_id)
+        if run:
+            run.data_capabilities = json_mod.dumps(caps)
+            session.commit()
+        return caps
+    except Exception:
+        session.rollback()
+        return {}
+    finally:
+        if close:
+            session.close()
+
+
+@router.post("/analysis-runs/{run_id}/refresh-capabilities")
+def refresh_capabilities(run_id: int):
+    """Re-compute and cache data capabilities for a run."""
+    caps = _cache_capabilities(run_id)
+    return {"run_id": run_id, "capabilities": caps}
+
+
 @router.get("/analysis-runs")
 def list_analysis_runs(project_id: int = Query(...)):
     """List all analysis runs for a project, newest first."""
@@ -363,8 +450,19 @@ def list_analysis_runs(project_id: int = Query(...)):
             .all()
         )
         import json as json_std
-        return [
-            {
+        result = []
+        for r in runs:
+            # Use cached capabilities; compute if missing
+            caps_raw = getattr(r, 'data_capabilities', '{}') or '{}'
+            try:
+                caps = json_std.loads(caps_raw)
+            except Exception:
+                caps = {}
+            if not caps and r.status == 'done':
+                caps = _compute_data_capabilities(r.id, session)
+                r.data_capabilities = json_std.dumps(caps)
+
+            result.append({
                 "id": r.id,
                 "name": r.name,
                 "status": r.status,
@@ -373,9 +471,11 @@ def list_analysis_runs(project_id: int = Query(...)):
                 "completed_at": str(r.completed_at) if r.completed_at else None,
                 "error_detail": r.error_detail or "",
                 "has_consolidated_tags": bool(getattr(r, 'has_consolidated_tags', 0)),
-            }
-            for r in runs
-        ]
+                "has_consolidated_entities": bool(getattr(r, 'has_consolidated_entities', 0)),
+                "capabilities": caps,
+            })
+        session.commit()  # persist any newly-computed capabilities
+        return result
     finally:
         session.close()
 
@@ -402,6 +502,8 @@ def get_analysis_run(run_id: int):
             "completed_at": str(r.completed_at) if r.completed_at else None,
             "error_detail": r.error_detail or "",
             "has_consolidated_tags": bool(getattr(r, 'has_consolidated_tags', 0)),
+            "has_consolidated_entities": bool(getattr(r, 'has_consolidated_entities', 0)),
+            "capabilities": json_std.loads(getattr(r, 'data_capabilities', '{}') or '{}'),
         }
     finally:
         session.close()
@@ -711,6 +813,33 @@ def patch_job_config(job_id: str, data: JobConfigPatch):
     return {"detail": "config updated", "config": current}
 
 
+class JobMetaPatch(BaseModel):
+    nickname: Optional[str] = None
+    default_entity: Optional[str] = None
+    default_geography: Optional[str] = None
+    config: Optional[dict] = None
+
+@router.patch("/{job_id}/meta")
+def patch_job_meta(job_id: str, data: JobMetaPatch):
+    """Update a job's nickname / default targets / config."""
+    session = get_session()
+    job = session.query(ScrapeJob).get(job_id)
+    if not job:
+        session.close()
+        raise HTTPException(status_code=404, detail="Job not found")
+    if data.nickname is not None:
+        job.nickname = data.nickname
+    if data.default_entity is not None:
+        job.default_entity = data.default_entity
+    if data.default_geography is not None:
+        job.default_geography = data.default_geography
+    if data.config is not None:
+        job.source_config = json_mod.dumps(data.config)
+    session.commit()
+    session.close()
+    return {"detail": "meta updated"}
+
+
 # -------------------------------------------------------
 # Fork a job (reuse discovered/previewed data with different filter criteria)
 # -------------------------------------------------------
@@ -820,6 +949,394 @@ def resume_discover(job_id: str, background_tasks: BackgroundTasks):
     return {"detail": "discovery resumed"}
 
 
+class RediscoverRequest(BaseModel):
+    """Re-run discovery from scratch on the same sources with updated settings."""
+    max_posts_per_search: int | None = None
+    max_pages: int | None = None
+    sort: str | None = None
+    time_filter: str | None = None
+    search_sort: str | None = None
+    search_time_filter: str | None = None
+    min_score: int | None = None
+    min_comments: int | None = None
+    date_from: str | None = None
+    date_to: str | None = None
+
+
+@router.post("/{job_id}/rediscover")
+def rediscover(job_id: str, body: RediscoverRequest, background_tasks: BackgroundTasks):
+    """Re-run discovery from scratch on the same sources.
+    Resets the manifest so all sources are re-scanned. Existing discovered items
+    are preserved (deduped by URL), so this will find anything new that Reddit
+    returns on a fresh pass with the updated settings."""
+    session = get_session()
+    job = session.query(ScrapeJob).get(job_id)
+    if not job:
+        session.close()
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    not_allowed = {"discovering", "fetching", "filtering", "scraping", "combining", "running"}
+    if job.status in not_allowed:
+        session.close()
+        raise HTTPException(status_code=409,
+                            detail=f"Cannot rediscover while job is {job.status}")
+
+    proj_id = job.project_id
+    config = json_mod.loads(job.source_config) if job.source_config else {}
+    source_type = job.source_type
+
+    # Apply overrides
+    for key in ("max_posts_per_search", "max_pages", "sort", "time_filter",
+                "search_sort", "search_time_filter", "min_score", "min_comments",
+                "date_from", "date_to"):
+        val = getattr(body, key, None)
+        if val is not None:
+            config[key] = val
+
+    # Save the phase to return to afterwards
+    return_status = job.status
+    return_phase = job.phase
+
+    job.source_config = json_mod.dumps(config)
+    job.status = "discovering"
+    job.phase = "discover"
+    job.error_message = ""
+    session.commit()
+    session.close()
+
+    # Reset manifest — clear sources_completed and search_tracking so
+    # discover() iterates all sources from scratch. Existing discovered.jsonl
+    # is kept so URLs are deduped.
+    manifest = read_manifest(job_id, proj_id) or {}
+    manifest["sources_completed"] = 0
+    manifest["search_tracking"] = {}
+    manifest["status"] = "discovering"
+    manifest["phase"] = "discover"
+    # Update config in manifest
+    manifest["config"] = {k: config.get(k) for k in (
+        "max_pages", "sort", "time_filter", "search_sort", "search_time_filter",
+        "min_score", "min_comments", "cartesian_mode", "max_posts_per_search",
+        "date_from", "date_to") if config.get(k) is not None}
+    # Store return state
+    manifest["_incremental_return_status"] = return_status
+    manifest["_incremental_return_phase"] = return_phase
+    write_manifest(job_id, manifest, proj_id)
+
+    background_tasks.add_task(
+        _run_incremental_discover, job_id, source_type, config, proj_id,
+        return_status, return_phase)
+    return {"detail": f"Rediscovery started — re-scanning all {len(config.get('subreddits', []))} subs + {len(config.get('search_queries', []))} queries with updated settings"}
+
+
+# -------------------------------------------------------
+# Incremental pipeline — re-run phases on a completed/later-phase job
+# -------------------------------------------------------
+
+class FilterRequest(BaseModel):
+    fresh: bool = False  # True = archive current index & re-run from scratch
+
+class IncrementalDiscoverRequest(BaseModel):
+    """Add new sources and discover incrementally.
+    New subreddits/queries are appended to the job config.
+    Only the new sources are discovered (existing ones are skipped).
+    Later-phase JSONL files are preserved — fetch/filter/scrape can
+    then process only the newly discovered items."""
+    subreddits: list[str] = Field(default_factory=list)
+    search_queries: list[str] = Field(default_factory=list)
+    # Cartesian cross-join flags (only relevant when cartesian_mode is on).
+    # By default OFF — only new_subs × new_queries are generated.
+    # When enabled, also cross new items with the existing historical items.
+    cross_existing_queries: bool = False   # new_subs × old_queries
+    cross_existing_subs: bool = False      # old_subs × new_queries
+    # Optionally override discovery settings for the new sources
+    max_pages: int | None = None
+    sort: str | None = None
+    time_filter: str | None = None
+    search_sort: str | None = None
+    search_time_filter: str | None = None
+    max_posts_per_search: int | None = None
+    min_score: int | None = None
+    min_comments: int | None = None
+    date_from: str | None = None
+    date_to: str | None = None
+
+
+@router.post("/{job_id}/incremental-discover")
+def incremental_discover(job_id: str, body: IncrementalDiscoverRequest,
+                         background_tasks: BackgroundTasks):
+    """Add new subreddits/queries and discover only the new sources.
+    Works from any post-discover status (discovered, fetched, filtered,
+    scraped, done). Preserves all existing staging files."""
+    session = get_session()
+    job = session.query(ScrapeJob).get(job_id)
+    if not job:
+        session.close()
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    not_allowed = {"pending", "discovering", "fetching", "filtering",
+                   "scraping", "combining", "running"}
+    if job.status in not_allowed:
+        session.close()
+        raise HTTPException(status_code=409,
+                            detail=f"Cannot start incremental discover while job is {job.status}")
+
+    proj_id = job.project_id
+    config = json_mod.loads(job.source_config) if job.source_config else {}
+    source_type = job.source_type
+
+    # Merge new sources into existing config
+    existing_subs = set(config.get("subreddits", []))
+    existing_queries = set(config.get("search_queries", []))
+    new_subs = [s.strip() for s in body.subreddits if s.strip() and s.strip() not in existing_subs]
+    new_queries = [q.strip() for q in body.search_queries if q.strip() and q.strip() not in existing_queries]
+
+    if not new_subs and not new_queries:
+        session.close()
+        raise HTTPException(status_code=400,
+                            detail="No new subreddits or queries to add (all already exist in config)")
+
+    # Update config with merged sources
+    config["subreddits"] = config.get("subreddits", []) + new_subs
+    config["search_queries"] = config.get("search_queries", []) + new_queries
+
+    # Apply optional overrides for discovery settings
+    for key in ("max_pages", "sort", "time_filter", "search_sort",
+                "search_time_filter", "max_posts_per_search",
+                "min_score", "min_comments", "date_from", "date_to"):
+        val = getattr(body, key, None)
+        if val is not None:
+            config[key] = val
+
+    # Save the phase we need to return to after discovery
+    return_status = job.status
+    return_phase = job.phase
+
+    job.source_config = json_mod.dumps(config)
+    job.status = "discovering"
+    job.phase = "discover"
+    job.error_message = ""
+    session.commit()
+    session.close()
+
+    # Update manifest: extend sources list so discover() iterates only new ones
+    manifest = read_manifest(job_id, proj_id) or {}
+    old_sources = manifest.get("sources", [])
+    old_sources_completed = manifest.get("sources_completed", len(old_sources))
+
+    # Build new source entries matching discover()'s format
+    cartesian = config.get("cartesian_mode", False)
+    old_subs = config.get("subreddits", [])
+    old_queries = config.get("search_queries", [])
+    new_source_entries = []
+    if cartesian and (new_subs or new_queries):
+        # Cartesian mode — always cross new×new; optionally cross with existing
+        seen = set()
+        # 1) new_subs × new_queries (always)
+        for sub in new_subs:
+            for q in new_queries:
+                key = (sub, q)
+                if key not in seen:
+                    seen.add(key)
+                    new_source_entries.append({"type": "subreddit_search", "subreddit": sub,
+                                               "query": q, "value": f"r/{sub}: {q}"})
+        # 2) new_subs × old_queries (opt-in)
+        if body.cross_existing_queries:
+            for sub in new_subs:
+                for q in old_queries:
+                    key = (sub, q)
+                    if key not in seen:
+                        seen.add(key)
+                        new_source_entries.append({"type": "subreddit_search", "subreddit": sub,
+                                                   "query": q, "value": f"r/{sub}: {q}"})
+        # 3) old_subs × new_queries (opt-in)
+        if body.cross_existing_subs:
+            for sub in old_subs:
+                for q in new_queries:
+                    key = (sub, q)
+                    if key not in seen:
+                        seen.add(key)
+                        new_source_entries.append({"type": "subreddit_search", "subreddit": sub,
+                                                   "query": q, "value": f"r/{sub}: {q}"})
+    else:
+        for s in new_subs:
+            new_source_entries.append({"type": "subreddit", "value": s})
+        for q in new_queries:
+            new_source_entries.append({"type": "search", "value": q})
+
+    # Append new sources after existing ones
+    manifest["sources"] = old_sources + new_source_entries
+    # Set sources_completed to skip all old sources — discover() iterates from here
+    manifest["sources_completed"] = old_sources_completed
+    manifest["status"] = "discovering"
+    manifest["phase"] = "discover"
+    # Store return state so we know where to go back after incremental discover
+    manifest["_incremental_return_status"] = return_status
+    manifest["_incremental_return_phase"] = return_phase
+    write_manifest(job_id, manifest, proj_id)
+
+    background_tasks.add_task(
+        _run_incremental_discover, job_id, source_type, config, proj_id,
+        return_status, return_phase
+    )
+    return {
+        "detail": f"Incremental discovery started: +{len(new_subs)} subreddits, +{len(new_queries)} queries",
+        "added_subreddits": new_subs,
+        "added_queries": new_queries,
+    }
+
+
+@router.post("/{job_id}/incremental-fetch")
+def incremental_fetch(job_id: str, background_tasks: BackgroundTasks):
+    """Fetch any discovered items not yet in fetched.jsonl.
+    Works from any post-discover status. Preserves existing filter/scrape data."""
+    session = get_session()
+    job = session.query(ScrapeJob).get(job_id)
+    if not job:
+        session.close()
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    not_allowed = {"pending", "discovering", "fetching", "filtering",
+                   "scraping", "combining", "running"}
+    if job.status in not_allowed:
+        session.close()
+        raise HTTPException(status_code=409,
+                            detail=f"Cannot start incremental fetch while job is {job.status}")
+
+    proj_id = job.project_id
+    return_status = job.status
+    return_phase = job.phase
+    job.status = "fetching"
+    job.phase = "fetch"
+    job.error_message = ""
+    session.commit()
+    session.close()
+
+    manifest = read_manifest(job_id, proj_id) or {}
+    manifest.pop("error", None)
+    manifest["status"] = "fetching"
+    manifest["phase"] = "fetch"
+    manifest["_incremental_return_status"] = return_status
+    manifest["_incremental_return_phase"] = return_phase
+    write_manifest(job_id, manifest, proj_id)
+
+    background_tasks.add_task(_run_incremental_fetch, job_id, proj_id,
+                              return_status, return_phase)
+    return {"detail": "incremental fetch started"}
+
+
+@router.post("/{job_id}/incremental-filter")
+def incremental_filter(job_id: str, body: FilterRequest = FilterRequest(),
+                       background_tasks: BackgroundTasks = None):
+    """Filter any fetched items not yet in filter_index.jsonl.
+    Works from any post-fetch status. Preserves existing scrape data."""
+    session = get_session()
+    job = session.query(ScrapeJob).get(job_id)
+    if not job:
+        session.close()
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    not_allowed = {"pending", "discovering", "fetching", "filtering",
+                   "scraping", "combining", "running"}
+    if job.status in not_allowed:
+        session.close()
+        raise HTTPException(status_code=409,
+                            detail=f"Cannot start incremental filter while job is {job.status}")
+
+    proj_id = job.project_id
+    return_status = job.status
+    return_phase = job.phase
+    job.status = "filtering"
+    job.phase = "filter"
+    job.error_message = ""
+    session.commit()
+    session.close()
+
+    manifest = read_manifest(job_id, proj_id) or {}
+    manifest.pop("error", None)
+    manifest["status"] = "filtering"
+    manifest["phase"] = "filter"
+    manifest["_incremental_return_status"] = return_status
+    manifest["_incremental_return_phase"] = return_phase
+    write_manifest(job_id, manifest, proj_id)
+
+    background_tasks.add_task(_run_incremental_filter, job_id, proj_id,
+                              body.fresh, return_status, return_phase)
+    return {"detail": f"incremental filter started (fresh={body.fresh})"}
+
+
+@router.post("/{job_id}/incremental-scrape")
+def incremental_scrape(job_id: str, background_tasks: BackgroundTasks):
+    """Scrape any filtered items not yet fully scraped.
+    Works from any post-filter status."""
+    session = get_session()
+    job = session.query(ScrapeJob).get(job_id)
+    if not job:
+        session.close()
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    not_allowed = {"pending", "discovering", "fetching", "filtering",
+                   "scraping", "combining", "running"}
+    if job.status in not_allowed:
+        session.close()
+        raise HTTPException(status_code=409,
+                            detail=f"Cannot start incremental scrape while job is {job.status}")
+
+    proj_id = job.project_id
+    return_status = job.status
+    return_phase = job.phase
+    job.status = "scraping"
+    job.phase = "scrape"
+    job.error_message = ""
+    session.commit()
+    session.close()
+
+    manifest = read_manifest(job_id, proj_id) or {}
+    manifest.pop("error", None)
+    manifest["status"] = "scraping"
+    manifest["phase"] = "scrape"
+    manifest["_incremental_return_status"] = return_status
+    manifest["_incremental_return_phase"] = return_phase
+    write_manifest(job_id, manifest, proj_id)
+
+    background_tasks.add_task(_run_incremental_scrape, job_id, proj_id,
+                              return_status, return_phase)
+    return {"detail": "incremental scrape started"}
+
+
+@router.post("/{job_id}/incremental-all")
+def incremental_all(job_id: str, background_tasks: BackgroundTasks):
+    """Run incremental fetch → filter → scrape → combine in sequence.
+    Processes only items not yet handled by each phase."""
+    session = get_session()
+    job = session.query(ScrapeJob).get(job_id)
+    if not job:
+        session.close()
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    not_allowed = {"pending", "discovering", "fetching", "filtering",
+                   "scraping", "combining", "running"}
+    if job.status in not_allowed:
+        session.close()
+        raise HTTPException(status_code=409,
+                            detail=f"Cannot start incremental pipeline while job is {job.status}")
+
+    proj_id = job.project_id
+    job.status = "fetching"
+    job.phase = "fetch"
+    job.error_message = ""
+    session.commit()
+    session.close()
+
+    manifest = read_manifest(job_id, proj_id) or {}
+    manifest.pop("error", None)
+    manifest["status"] = "fetching"
+    manifest["phase"] = "fetch"
+    write_manifest(job_id, manifest, proj_id)
+
+    background_tasks.add_task(_run_incremental_all, job_id, proj_id)
+    return {"detail": "incremental pipeline started (fetch → filter → scrape → combine)"}
+
+
 # -------------------------------------------------------
 # Preview phase (fetch first page of each thread)
 # -------------------------------------------------------
@@ -841,6 +1358,7 @@ def trigger_preview(job_id: str, background_tasks: BackgroundTasks):
     manifest = read_manifest(job_id, proj_id) or {}
     manifest.pop("error", None)
     manifest["status"] = "fetching"
+    manifest["phase"] = "fetch"
     write_manifest(job_id, manifest, proj_id)
     background_tasks.add_task(_run_preview, job_id, proj_id)
     return {"detail": "fetch started"}
@@ -983,8 +1501,6 @@ def ingest_preview(job_id: str):
 # -------------------------------------------------------
 # Filter phase
 # -------------------------------------------------------
-class FilterRequest(BaseModel):
-    fresh: bool = False  # True = archive current index & re-run from scratch
 
 @router.post("/{job_id}/filter")
 def trigger_filter(job_id: str, body: FilterRequest = FilterRequest(),
@@ -1430,6 +1946,7 @@ class AnalysisRequest(BaseModel):
     resume: bool = False
     run_name: str = ""
     use_llm_topics: bool = True  # Whether to run LLM topic discovery
+    job_ids: list[str] = Field(default_factory=list)  # If non-empty, only analyze posts from these datasets
 
 
 @router.post("/analyze")
@@ -1494,7 +2011,7 @@ def trigger_analysis(data: AnalysisRequest, background_tasks: BackgroundTasks):
         "completed_steps": [], "run_id": run_id, "run_name": run_name,
     }), encoding="utf-8")
 
-    background_tasks.add_task(_run_analysis, data.project_id, data.steps, run_id, data.use_llm_topics)
+    background_tasks.add_task(_run_analysis, data.project_id, data.steps, run_id, data.use_llm_topics, job_ids=data.job_ids)
     return {"detail": "analysis started", "steps": data.steps, "run_id": run_id, "run_name": run_name}
 
 
@@ -1652,6 +2169,7 @@ class PipelineRunRequest(BaseModel):
     use_preview: bool = False  # Use fetched preview data instead of scraped DB posts
     sample_size: int = 0  # 0 = all threads; >0 = random sample of N threads
     continue_run_id: int = 0  # If >0, skip threads already analyzed in this run
+    job_ids: list[str] = Field(default_factory=list)  # If non-empty, only analyze posts from these datasets
 
 
 @router.post("/run-pipeline")
@@ -1703,7 +2221,7 @@ def trigger_pipeline_run(data: PipelineRunRequest, background_tasks: BackgroundT
         "run_name": run_name, "progress": 0, "total": 0,
     }), encoding="utf-8")
 
-    background_tasks.add_task(_run_modular_pipeline, data.project_id, run_id, data.use_preview, sample_size=data.sample_size, continue_run_id=data.continue_run_id)
+    background_tasks.add_task(_run_modular_pipeline, data.project_id, run_id, data.use_preview, sample_size=data.sample_size, continue_run_id=data.continue_run_id, job_ids=data.job_ids)
     return {"detail": "pipeline started", "run_id": run_id, "run_name": run_name}
 
 
@@ -1715,6 +2233,7 @@ class CombinedRunRequest(BaseModel):
     use_preview: bool = False
     sample_size: int = 0
     continue_run_id: int = 0
+    job_ids: list[str] = Field(default_factory=list)  # If non-empty, only analyze posts from these datasets
 
 
 @router.post("/run-combined")
@@ -1806,6 +2325,7 @@ def trigger_combined_run(data: CombinedRunRequest, background_tasks: BackgroundT
         data.use_preview,
         has_pipeline, has_classic,
         data.sample_size, data.continue_run_id,
+        data.job_ids,
     )
     return {"detail": "combined analysis started", "run_id": run_id, "run_name": run_name}
 
@@ -2252,7 +2772,7 @@ def _run_discover(job_id: str, source_type: str, config: dict, project_id: int =
                 search_query=config.get("search_query", ""),
                 subreddits=config.get("subreddits", []),
                 search_queries=config.get("search_queries", []),
-                max_pages=config.get("max_pages", 5),
+                max_pages=config.get("max_pages", 40),
                 sort=config.get("sort", "new"),
                 time_filter=config.get("time_filter", "all"),
                 search_sort=config.get("search_sort", "relevance"),
@@ -2285,6 +2805,260 @@ def _run_discover(job_id: str, source_type: str, config: dict, project_id: int =
         _cleanup_job_logger(job_id)
 
 
+def _restore_incremental_status(job_id: str, project_id: int,
+                                return_status: str, return_phase: str,
+                                total_discovered: int = None):
+    """After an incremental phase completes, restore the job to the
+    furthest-advanced status (either the return status or the phase's
+    natural done status, whichever is farther along)."""
+    phase_order = {"pending": 0, "discover": 1, "discovered": 2,
+                   "fetch": 3, "fetched": 4, "filter": 5, "filtered": 6,
+                   "scrape": 7, "scraped": 8, "combine": 9, "done": 10}
+    status_to_phase = {"discovered": "fetch", "fetched": "filter",
+                       "filtered": "scrape", "scraped": "combine", "done": "done"}
+    return_rank = phase_order.get(return_status, 0)
+    # Use the return status since it's the furthest we've been
+    final_status = return_status
+    final_phase = return_phase
+    kwargs = {}
+    if total_discovered is not None:
+        kwargs["total_discovered"] = total_discovered
+    _update_job_db(job_id, status=final_status, phase=final_phase, **kwargs)
+    manifest = read_manifest(job_id, project_id) or {}
+    manifest["status"] = final_status
+    manifest["phase"] = final_phase
+    manifest.pop("_incremental_return_status", None)
+    manifest.pop("_incremental_return_phase", None)
+    write_manifest(job_id, manifest, project_id)
+
+
+def _run_incremental_discover(job_id: str, source_type: str, config: dict,
+                              project_id: int, return_status: str, return_phase: str):
+    """Background task: incremental discovery — only processes new sources."""
+    from ...scraping.base import get_cancel_event, clear_cancel_event, CancelledError
+    jlog = _get_job_logger(job_id, project_id)
+    jlog.info(f"Starting incremental discovery: {source_type}")
+    cancel_evt = get_cancel_event(job_id)
+
+    try:
+        if source_type == "reddit":
+            from ...scraping.reddit import RedditScraper
+            scraper = RedditScraper(cancel_event=cancel_evt)
+            count = scraper.discover(
+                job_id=job_id,
+                subreddit=config.get("subreddit", ""),
+                search_query=config.get("search_query", ""),
+                subreddits=config.get("subreddits", []),
+                search_queries=config.get("search_queries", []),
+                max_pages=config.get("max_pages", 40),
+                sort=config.get("sort", "new"),
+                time_filter=config.get("time_filter", "all"),
+                search_sort=config.get("search_sort", "relevance"),
+                search_time_filter=config.get("search_time_filter", "year"),
+                min_score=config.get("min_score", 0),
+                min_comments=config.get("min_comments", 0),
+                project_id=project_id,
+                cartesian_mode=config.get("cartesian_mode", False),
+                max_posts_per_search=config.get("max_posts_per_search", 0),
+                date_from=config.get("date_from", ""),
+                date_to=config.get("date_to", ""),
+            )
+            jlog.info(f"Incremental discovery complete: {count} total threads")
+            _restore_incremental_status(job_id, project_id, return_status,
+                                        return_phase, total_discovered=count)
+        else:
+            raise ValueError(f"Unsupported source type: {source_type}")
+    except CancelledError:
+        jlog.info("Incremental discovery cancelled — progress saved")
+        manifest = read_manifest(job_id, project_id)
+        found = manifest.get("total_discovered", 0) if manifest else 0
+        _update_job_db(job_id, status="failed", total_discovered=found,
+                       error_message="Incremental discovery cancelled — can resume")
+    except Exception as e:
+        jlog.error(f"Incremental discovery failed: {e}")
+        manifest = read_manifest(job_id, project_id)
+        found = manifest.get("total_discovered", 0) if manifest else 0
+        _update_job_db(job_id, status="failed", total_discovered=found, error_message=str(e))
+    finally:
+        clear_cancel_event(job_id)
+        _cleanup_job_logger(job_id)
+
+
+def _run_incremental_fetch(job_id: str, project_id: int,
+                           return_status: str, return_phase: str):
+    """Background task: fetch only new/unfetched discovered items."""
+    from ...scraping.base import get_cancel_event, clear_cancel_event, CancelledError
+    jlog = _get_job_logger(job_id, project_id)
+    jlog.info("Starting incremental fetch — only new/unfetched items...")
+    cancel_evt = get_cancel_event(job_id)
+
+    try:
+        config = _load_job_config(job_id)
+        from ...scraping.reddit import RedditScraper
+        workers = config.get("max_workers", 1)
+        rate = config.get("rate_limit", 2.5)
+        scraper = RedditScraper(rate_limit_seconds=rate, max_workers=workers,
+                                cancel_event=cancel_evt)
+        fetched = scraper.preview_threads(
+            job_id=job_id, max_comments=config.get("max_comments", 10),
+            project_id=project_id, fetch_top_n=0, fetch_full=config.get("fetch_full", False),
+        )
+        jlog.info(f"Incremental fetch complete: {fetched} total fetched")
+        _restore_incremental_status(job_id, project_id, return_status, return_phase)
+    except CancelledError:
+        jlog.info("Incremental fetch cancelled — progress saved")
+        _restore_incremental_status(job_id, project_id, return_status, return_phase)
+    except Exception as e:
+        jlog.error(f"Incremental fetch failed: {e}")
+        _update_job_db(job_id, status="failed", error_message=str(e))
+    finally:
+        clear_cancel_event(job_id)
+        _cleanup_job_logger(job_id)
+
+
+def _run_incremental_filter(job_id: str, project_id: int, fresh: bool,
+                            return_status: str, return_phase: str):
+    """Background task: filter only new/unfiltered fetched items."""
+    from ...scraping.base import get_cancel_event, clear_cancel_event, CancelledError
+    jlog = _get_job_logger(job_id, project_id)
+    jlog.info(f"Starting incremental filter (fresh={fresh})...")
+    cancel_evt = get_cancel_event(job_id)
+
+    try:
+        config = _load_job_config(job_id)
+        from ...scraping.reddit import RedditScraper
+        scraper = RedditScraper(cancel_event=cancel_evt)
+        relevant = scraper.filter_relevant(
+            job_id=job_id, project_id=project_id,
+            relevance_prompt=config.get("filter_prompt", ""),
+            threshold=config.get("relevance_threshold", 0.5),
+            extra_topics=config.get("filter_topics", []),
+            filter_mode=config.get("filter_mode", "llm"),
+            filter_keywords=config.get("filter_keywords", []),
+            fresh=fresh,
+        )
+        jlog.info(f"Incremental filter complete: {relevant} total relevant")
+        _restore_incremental_status(job_id, project_id, return_status, return_phase)
+    except CancelledError:
+        jlog.info("Incremental filter cancelled")
+        _restore_incremental_status(job_id, project_id, return_status, return_phase)
+    except Exception as e:
+        jlog.error(f"Incremental filter failed: {e}")
+        _update_job_db(job_id, status="failed", error_message=str(e))
+    finally:
+        clear_cancel_event(job_id)
+        _cleanup_job_logger(job_id)
+
+
+def _run_incremental_scrape(job_id: str, project_id: int,
+                            return_status: str, return_phase: str):
+    """Background task: scrape only new/unscraped filtered items."""
+    from ...scraping.base import get_cancel_event, clear_cancel_event, CancelledError
+    jlog = _get_job_logger(job_id, project_id)
+    jlog.info("Starting incremental scrape...")
+    cancel_evt = get_cancel_event(job_id)
+
+    try:
+        config = _load_job_config(job_id)
+        from ...scraping.reddit import RedditScraper
+        workers = config.get("max_workers", 1)
+        rate = config.get("rate_limit", 2.5)
+        scraper = RedditScraper(rate_limit_seconds=rate, max_workers=workers,
+                                cancel_event=cancel_evt)
+        scraped = scraper.scrape_full(job_id=job_id, project_id=project_id)
+        jlog.info(f"Incremental scrape complete: {scraped} total kept")
+        _restore_incremental_status(job_id, project_id, return_status, return_phase)
+    except CancelledError:
+        jlog.info("Incremental scrape cancelled — progress saved")
+        _restore_incremental_status(job_id, project_id, return_status, return_phase)
+    except Exception as e:
+        jlog.error(f"Incremental scrape failed: {e}")
+        _update_job_db(job_id, status="failed", error_message=str(e))
+    finally:
+        clear_cancel_event(job_id)
+        _cleanup_job_logger(job_id)
+
+
+def _run_incremental_all(job_id: str, project_id: int):
+    """Background task: run incremental fetch → filter → scrape → combine."""
+    from ...scraping.base import get_cancel_event, clear_cancel_event, CancelledError
+    jlog = _get_job_logger(job_id, project_id)
+    jlog.info("Starting incremental pipeline: fetch → filter → scrape → combine")
+    cancel_evt = get_cancel_event(job_id)
+
+    try:
+        config = _load_job_config(job_id)
+        from ...scraping.reddit import RedditScraper
+        workers = config.get("max_workers", 1)
+        rate = config.get("rate_limit", 2.5)
+
+        def _set_incr_all_phase(status, phase):
+            _update_job_db(job_id, status=status, phase=phase)
+            m = read_manifest(job_id, project_id) or {}
+            m["status"] = status
+            m["phase"] = phase
+            write_manifest(job_id, m, project_id)
+
+        # Fetch
+        _set_incr_all_phase("fetching", "fetch")
+        scraper = RedditScraper(rate_limit_seconds=rate, max_workers=workers,
+                                cancel_event=cancel_evt)
+        fetch_full = config.get("fetch_full", False)
+        fetched = scraper.preview_threads(
+            job_id=job_id, max_comments=config.get("max_comments", 10),
+            project_id=project_id, fetch_top_n=0,
+            fetch_full=fetch_full,
+        )
+        jlog.info(f"Fetch done: {fetched} total")
+
+        if fetch_full:
+            # Full Fetch: bypass filter/scrape, auto-combine all items
+            jlog.info("Full Fetch mode — bypassing filter/scrape/combine, writing directly to DB...")
+            _auto_combine_full_fetch(job_id, project_id, jlog)
+        else:
+            # Filter
+            _set_incr_all_phase("filtering", "filter")
+            scraper2 = RedditScraper(cancel_event=cancel_evt)
+            relevant = scraper2.filter_relevant(
+                job_id=job_id, project_id=project_id,
+                relevance_prompt=config.get("filter_prompt", ""),
+                threshold=config.get("relevance_threshold", 0.5),
+                extra_topics=config.get("filter_topics", []),
+                filter_mode=config.get("filter_mode", "llm"),
+                filter_keywords=config.get("filter_keywords", []),
+                fresh=False,
+            )
+            jlog.info(f"Filter done: {relevant} relevant")
+
+            # Scrape
+            _set_incr_all_phase("scraping", "scrape")
+            scraper3 = RedditScraper(rate_limit_seconds=rate, max_workers=workers,
+                                     cancel_event=cancel_evt)
+            scraped = scraper3.scrape_full(job_id=job_id, project_id=project_id)
+            jlog.info(f"Scrape done: {scraped} total kept")
+
+            # Combine
+            _set_incr_all_phase("combining", "combine")
+            scraper4 = RedditScraper(cancel_event=cancel_evt)
+            combined = scraper4.combine(
+                job_id=job_id, project_id=project_id,
+                confidence_threshold=config.get("relevance_threshold", 0.5),
+            )
+            jlog.info(f"Combine done: {combined} posts in DB")
+            _set_incr_all_phase("done", "done")
+            _update_job_db(job_id, total_scraped=combined)
+
+    except CancelledError:
+        jlog.info("Incremental pipeline cancelled — progress saved")
+        _update_job_db(job_id, status="done", phase="done")
+    except Exception as e:
+        jlog.error(f"Incremental pipeline failed: {e}")
+        _update_job_db(job_id, status="failed", error_message=str(e))
+    finally:
+        clear_cancel_event(job_id)
+        _cleanup_job_logger(job_id)
+
+
 def _run_preview(job_id: str, project_id: int = None):
     """Background task: fetch content of each discovered thread."""
     from ...scraping.base import get_cancel_event, clear_cancel_event, CancelledError
@@ -2300,12 +3074,19 @@ def _run_preview(job_id: str, project_id: int = None):
         rate = config.get("rate_limit", 2.5)
         scraper = RedditScraper(rate_limit_seconds=rate, max_workers=workers,
                                 cancel_event=cancel_evt)
+        fetch_full = config.get("fetch_full", False)
         fetched = scraper.preview_threads(job_id=job_id, max_comments=config.get("max_comments", 10),
                                             project_id=project_id,
                                             fetch_top_n=config.get("fetch_top_n", 0),
-                                            fetch_full=config.get("fetch_full", False))
+                                            fetch_full=fetch_full)
         jlog.info(f"Fetch complete: {fetched} threads fetched")
-        _update_job_db(job_id, status="fetched", phase="filter")
+
+        if fetch_full:
+            # Full Fetch mode: bypass Filter, Scrape, Combine — go straight to done
+            jlog.info("Full Fetch mode — bypassing filter/scrape/combine, writing directly to DB...")
+            _auto_combine_full_fetch(job_id, project_id, jlog)
+        else:
+            _update_job_db(job_id, status="fetched", phase="filter")
     except CancelledError:
         jlog.info("Fetch cancelled by user — progress saved, you can resume later")
         _update_job_db(job_id, status="discovered", error_message="")
@@ -2315,6 +3096,73 @@ def _run_preview(job_id: str, project_id: int = None):
     finally:
         clear_cancel_event(job_id)
         _cleanup_job_logger(job_id)
+
+
+def _auto_combine_full_fetch(job_id: str, project_id: int, jlog):
+    """After a full-fetch, skip filter/scrape and combine all fetched items
+    directly into the DB + raw files."""
+    from datetime import datetime, timezone as _tz
+
+    sdir = staging_path(job_id, project_id)
+    fetched_file = sdir / "fetched.jsonl"
+    index_file = sdir / "filter_index.jsonl"
+    meta_file = sdir / "filter_index.meta.json"
+
+    fetched_items = read_jsonl(fetched_file) if fetched_file.exists() else []
+    if not fetched_items:
+        jlog.warning("No fetched items to combine")
+        _update_job_db(job_id, status="done", phase="done", total_scraped=0)
+        return
+
+    # Create keep-all filter_index so combine() can read it
+    now = datetime.now(_tz.utc).isoformat()
+    entries = []
+    for item in fetched_items:
+        entries.append({
+            "url": item["url"],
+            "title": item.get("title", ""),
+            "snippet": item.get("snippet", ""),
+            "keep": True,
+            "confidence": 1.0,
+            "method": "full_fetch",
+            "reason": "Full Fetch — filter bypassed, all items included",
+            "keyword_matches": [],
+        })
+    write_jsonl(index_file, entries)
+
+    meta = {
+        "mode": "full_fetch",
+        "threshold": 0,
+        "keywords": [],
+        "prompt": "",
+        "topics": [],
+        "started_at": now,
+        "completed_at": now,
+        "total_items": len(entries),
+        "total_kept": len(entries),
+    }
+    meta_file.write_text(json_mod.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    # Update manifest to reflect filter skip
+    manifest = read_manifest(job_id, project_id) or {}
+    manifest["total_relevant"] = len(entries)
+
+    # Now run combine directly
+    jlog.info(f"Auto-combining {len(entries)} full-fetched items into DB...")
+    _update_job_db(job_id, status="combining", phase="combine")
+    manifest["status"] = "combining"
+    manifest["phase"] = "combine"
+    write_manifest(job_id, manifest, project_id)
+
+    from ...scraping.reddit import RedditScraper
+    scraper = RedditScraper()
+    combined = scraper.combine(
+        job_id=job_id, project_id=project_id,
+        confidence_threshold=0,  # keep all — no filter was applied
+    )
+    jlog.info(f"Auto-combine complete: {combined} posts written to DB")
+    _update_job_db(job_id, total_relevant=len(entries), total_scraped=combined,
+                   status="done", phase="done")
 
 
 def _run_filter(job_id: str, project_id: int, fresh: bool = False):
@@ -2420,6 +3268,15 @@ def _run_full_pipeline(job_id: str, source_type: str, config: dict, project_id: 
         return
 
     _run_preview(job_id, project_id)
+    # Full Fetch auto-combines and goes straight to done — skip remaining phases
+    db_session = get_session()
+    db_job = db_session.query(ScrapeJob).get(job_id)
+    if db_job and db_job.status == "done":
+        db_session.close()
+        jlog.info("Full pipeline complete (full fetch mode — filter/scrape/combine bypassed).")
+        _cleanup_job_logger(job_id)
+        return
+    db_session.close()
     manifest = read_manifest(job_id, project_id)
     if manifest and manifest.get("status") == "error":
         return
@@ -2501,7 +3358,7 @@ def _resolve_prefilter_post_ids(project_id: int) -> set[int] | None:
     return passing_all
 
 
-def _run_analysis(project_id: int, steps: list[str], run_id: int = None, use_llm_topics: bool = True, skip_run_update: bool = False):
+def _run_analysis(project_id: int, steps: list[str], run_id: int = None, use_llm_topics: bool = True, skip_run_update: bool = False, job_ids: list[str] = None):
     """Run analysis steps sequentially with per-project logging."""
     import logging
     from ...analysis.sentiment import _build_project_context
@@ -2595,6 +3452,19 @@ def _run_analysis(project_id: int, steps: list[str], run_id: int = None, use_llm
         if allowed_post_ids is not None:
             alog.info(f"Prefilter active: {len(allowed_post_ids)} posts pass all prefilters")
 
+        # If job_ids specified, further restrict to posts from those datasets
+        if job_ids:
+            s2 = get_session()
+            job_post_ids = set(
+                rp.id for rp in s2.query(RawPost.id).filter(RawPost.scrape_job_id.in_(job_ids)).all()
+            )
+            s2.close()
+            if allowed_post_ids is not None:
+                allowed_post_ids = allowed_post_ids & job_post_ids
+            else:
+                allowed_post_ids = job_post_ids
+            alog.info(f"Dataset filter active: {len(allowed_post_ids)} posts from {len(job_ids)} selected dataset(s)")
+
         if "sentiment" in steps:
             _write_status("sentiment", "running")
             alog.info(f"Running sentiment analysis for project {project_id} (run {run_id})...")
@@ -2637,6 +3507,7 @@ def _run_analysis(project_id: int, steps: list[str], run_id: int = None, use_llm
 
         _write_status("all", "done", "Analysis pipeline complete.")
         _update_run("done")
+        _cache_capabilities(run_id)
         alog.info(f"Analysis pipeline complete for project {project_id} (run {run_id}).")
 
     except Exception as e:
@@ -2661,6 +3532,7 @@ def _run_combined_analysis(
     use_preview: bool,
     has_pipeline: bool, has_classic: bool,
     sample_size: int = 0, continue_run_id: int = 0,
+    job_ids: list[str] = None,
 ):
     """Background task: run modular pipeline then classic analysis as one AnalysisRun."""
     from ...db.models import AnalysisRun
@@ -2682,7 +3554,7 @@ def _run_combined_analysis(
     try:
         # Phase 1: modular pipeline (skip_run_update so it doesn't set done/failed on the shared run)
         if has_pipeline:
-            _run_modular_pipeline(project_id, run_id, use_preview, skip_run_update=True, sample_size=sample_size, continue_run_id=continue_run_id)
+            _run_modular_pipeline(project_id, run_id, use_preview, skip_run_update=True, sample_size=sample_size, continue_run_id=continue_run_id, job_ids=job_ids)
             # Check if pipeline failed
             pipeline_status_file = DATA_DIR / "logs" / f"pipeline_{project_id}_status.json"
             if pipeline_status_file.exists():
@@ -2693,7 +3565,7 @@ def _run_combined_analysis(
 
         # Phase 2: classic analysis
         if has_classic and classic_steps:
-            _run_analysis(project_id, classic_steps, run_id, use_llm_topics, skip_run_update=True)
+            _run_analysis(project_id, classic_steps, run_id, use_llm_topics, skip_run_update=True, job_ids=job_ids)
             # Check if classic failed
             analysis_status_file = DATA_DIR / "logs" / f"analysis_{project_id}_status.json"
             if analysis_status_file.exists():
@@ -2707,7 +3579,7 @@ def _run_combined_analysis(
         _update_combined_run("failed", str(e))
 
 
-def _run_modular_pipeline(project_id: int, run_id: int, use_preview: bool = False, skip_run_update: bool = False, sample_size: int = 0, continue_run_id: int = 0):
+def _run_modular_pipeline(project_id: int, run_id: int, use_preview: bool = False, skip_run_update: bool = False, sample_size: int = 0, continue_run_id: int = 0, job_ids: list[str] = None):
     """Background task: run the modular analysis pipeline."""
     import logging as _logging
     from ...db.models import (
@@ -2786,11 +3658,18 @@ def _run_modular_pipeline(project_id: int, run_id: int, use_preview: bool = Fals
         }
 
         # Load threads - either from DB (scraped) or from preview files (fetched)
+        # Filter jobs if job_ids specified
+        _selected_jobs = project.scrape_jobs
+        if job_ids:
+            _jid_set = set(job_ids)
+            _selected_jobs = [j for j in _selected_jobs if j.id in _jid_set]
+            plog.info(f"Job filter active: {len(_selected_jobs)} of {len(project.scrape_jobs)} datasets selected")
+
         threads = []
         if use_preview:
-            # Load from fetched.jsonl across all project jobs
+            # Load from fetched.jsonl across selected project jobs
             plog.info("Using fetched data from staging files...")
-            for job in project.scrape_jobs:
+            for job in _selected_jobs:
                 fetched_file = staging_path(job.id, project_id) / "fetched.jsonl"
                 if not fetched_file.exists():
                     continue
@@ -2836,7 +3715,7 @@ def _run_modular_pipeline(project_id: int, run_id: int, use_preview: bool = Fals
             # Load from DB (scraped posts)
             posts = session.query(RawPost).filter(
                 RawPost.scrape_job_id.in_(
-                    [j.id for j in project.scrape_jobs]
+                    [j.id for j in _selected_jobs]
                 )
             ).all()
             plog.info(f"Loaded {len(posts)} posts from DB for project {project_id}")
@@ -3026,6 +3905,7 @@ def _run_modular_pipeline(project_id: int, run_id: int, use_preview: bool = Fals
 
         _write_status("done", len(threads), len(threads), "Pipeline complete")
         _update_run("done")
+        _cache_capabilities(run_id)
         plog.info(f"Pipeline run {run_id} complete: {len(outputs)} threads analyzed")
 
     except Exception as e:
@@ -3148,6 +4028,21 @@ META_PROMPT_DEFAULTS: dict[str, dict] = {
                 "THIS entity, even if other entities are mentioned. "
                 "Return a JSON array of objects."
             ),
+        },
+    },
+    "entity_consolidate": {
+        "label": "Entity Name Consolidation",
+        "prompts": {
+            "system": (
+                "You are a named-entity resolution expert. "
+                "Consolidate variant entity name spellings into canonical forms."
+            ),
+        },
+    },
+    "dimension_consolidate": {
+        "label": "Dimension Name Consolidation",
+        "prompts": {
+            "system": "You are a data cleanup expert. Map messy dimension names to canonical names.",
         },
     },
 }
@@ -3456,7 +4351,9 @@ def meta_tag_consolidate(req: TagConsolidateRequest):
 
 
 # --- Step 3: Tag mapping (async with progress) ---
+import threading as _threading
 _tag_map_progress: dict[int, dict] = {}  # run_id -> {state, done, total, mappings, categories}
+_tag_map_lock = _threading.Lock()
 
 
 class TagMapRequest(MetaRequest):
@@ -3473,10 +4370,11 @@ def meta_tag_map(req: TagMapRequest, background_tasks: BackgroundTasks):
         return {"error": "No frequency data provided."}
 
     all_tags = [item["tag"] for item in req.frequency]
-    _tag_map_progress[req.run_id] = {
-        "state": "running", "done": 0, "total": len(all_tags),
-        "mappings": [], "categories": req.categories,
-    }
+    with _tag_map_lock:
+        _tag_map_progress[req.run_id] = {
+            "state": "running", "done": 0, "total": len(all_tags),
+            "mappings": [], "categories": req.categories,
+        }
     background_tasks.add_task(
         _run_tag_mapping, req.run_id, req.project_id,
         all_tags, req.categories, req.frequency,
@@ -3487,7 +4385,8 @@ def meta_tag_map(req: TagMapRequest, background_tasks: BackgroundTasks):
 @router.get("/meta-analysis/tag-map-progress/{run_id}")
 def tag_map_progress(run_id: int):
     """Poll mapping progress."""
-    return _tag_map_progress.get(run_id, {"state": "idle", "done": 0, "total": 0})
+    with _tag_map_lock:
+        return _tag_map_progress.get(run_id, {"state": "idle", "done": 0, "total": 0})
 
 
 @router.get("/meta-analysis/tag-consolidation-cache/{run_id}")
@@ -4739,6 +5638,7 @@ class CoMentionPairRequest(BaseModel):
     max_contexts: int = 400
     min_comentions: int = 1
     target_only: bool = False
+    target_entity: str = ""  # Override target entity (uses consolidated name if available)
     model: str = "gpt-5.4-mini"
     max_workers: int = 6
 
@@ -4823,7 +5723,7 @@ def meta_comention_pairs(req: CoMentionPairRequest):
 
         # If target_only, keep only pairs where at least one entity is the target
         if req.target_only:
-            target = project.target_company or "" if project else ""
+            target = req.target_entity.strip() or (project.target_company or "" if project else "")
             if target:
                 pairs = {k: v for k, v in pairs.items() if target in k}
 
@@ -5066,6 +5966,7 @@ class DimensionCellMetaRequest(BaseModel):
     model: str = "gpt-5.4-mini"
     max_workers: int = 6
     target_only: bool = False
+    target_entity: str = ""  # Override target entity (uses consolidated name if available)
 
 
 def _iter_dim_entries(dim: dict):
@@ -5105,15 +6006,14 @@ def meta_dimension_cells(req: DimensionCellMetaRequest):
     try:
         # Resolve configured entities
         project = session.query(Project).get(req.project_id)
-        target = project.target_company or "" if project else ""
-        competitors = project.get_competitors() if project else []
-        configured = []
-        if target:
-            configured.append(target)
-        for c in competitors:
-            if c and c not in configured:
-                configured.append(c)
+        from ...api.routes.analysis import _build_entity_list_from_project, _discover_entities_from_data
+        configured = _build_entity_list_from_project(project)
+        if not configured:
+            configured = _discover_entities_from_data(session, req.run_id)
         configured_set = set(configured) if configured else None
+
+        # Resolve effective target entity: explicit override > project config
+        target = req.target_entity.strip() or (project.target_company or "" if project else "")
 
         # If target_only, restrict to just the target entity
         if req.target_only and target:
@@ -5336,7 +6236,7 @@ def meta_dimension_consolidate(req: DimConsolidateRequest):
         )
 
         raw = run_gpt(client, model_name, [
-            {"role": "system", "content": "You are a data cleanup expert. Map messy dimension names to canonical names."},
+            {"role": "system", "content": _get_meta_prompt(req.project_id, "dimension_consolidate", "system") or "You are a data cleanup expert. Map messy dimension names to canonical names."},
             {"role": "user", "content": map_prompt},
         ], response_type="json", max_tokens=8192)
         parsed = parse_json_string(raw, client, model_name) if raw else {}
@@ -5503,6 +6403,363 @@ def meta_dimension_apply(req: DimApplyRequest):
         session.close()
 
 
+# ---------- Entity name consolidation ----------
+
+class EntityConsolidateRequest(MetaRequest):
+    frequency: list[dict] = Field(default_factory=list, description="[{entity_name, entity_type, count}]")
+    context_hint: str = Field("", description="Optional domain context for the LLM")
+
+
+_entity_map_progress: dict[int, dict] = {}
+_entity_map_lock = _threading.Lock()
+
+
+class EntityMapRequest(MetaRequest):
+    frequency: list[dict] = Field(default_factory=list, description="[{entity_name, entity_type, count}]")
+    canonical_entities: list[dict] = Field(default_factory=list, description="[{canonical_name, variants, entity_type}]")
+
+
+class EntityApplyRequest(MetaRequest):
+    mappings: list[dict] = Field(default_factory=list, description="[{original, canonical_name}]")
+    omit_unmapped: bool = Field(True, description="If true, entities mapped to OMIT get canonical_name set to empty string")
+
+
+@router.post("/meta-analysis/entity-frequency")
+def meta_entity_frequency(req: MetaRequest):
+    """Step 1: Frequency table of entity names.
+    Sources: PostEntity table first, falls back to ThreadAnalysisResult (entity_sentiment) items."""
+    from ...db.models import PostEntity, ThreadAnalysisResult
+    from sqlalchemy import func as sa_func
+    session = get_session()
+    try:
+        # Try PostEntity table first
+        pe_count = session.query(sa_func.count(PostEntity.id)).filter_by(analysis_run_id=req.run_id).scalar()
+        if pe_count > 0:
+            rows = session.query(
+                PostEntity.entity_name,
+                PostEntity.entity_type,
+                sa_func.count(PostEntity.id).label("cnt"),
+                sa_func.avg(PostEntity.sentiment_score).label("avg_score"),
+            ).filter_by(analysis_run_id=req.run_id).group_by(
+                PostEntity.entity_name, PostEntity.entity_type
+            ).order_by(sa_func.count(PostEntity.id).desc()).all()
+
+            freq = [{"entity_name": r.entity_name, "entity_type": r.entity_type or "",
+                     "count": r.cnt, "avg_score": round(r.avg_score or 0, 3)} for r in rows]
+        else:
+            # Fall back to ThreadAnalysisResult entity_sentiment items
+            tar_rows = session.query(ThreadAnalysisResult).filter_by(
+                analysis_run_id=req.run_id, analysis_type="entity_sentiment"
+            ).all()
+            entity_counts: dict[str, dict] = {}  # name -> {type, count, score_sum}
+            for row in tar_rows:
+                try:
+                    result = json_mod.loads(row.result_json) if row.result_json else {}
+                except Exception:
+                    continue
+                for it in (result.get("items") or []):
+                    name = it.get("entity") or it.get("entity_name") or ""
+                    if not name:
+                        continue
+                    if name not in entity_counts:
+                        entity_counts[name] = {"type": "", "count": 0, "score_sum": 0.0}
+                    entity_counts[name]["count"] += 1
+                    entity_counts[name]["score_sum"] += float(it.get("score") or 0)
+                    # Guess entity type from sentiment/role if available
+                    if not entity_counts[name]["type"]:
+                        entity_counts[name]["type"] = it.get("entity_type") or ""
+            freq = sorted([
+                {"entity_name": name, "entity_type": d["type"],
+                 "count": d["count"],
+                 "avg_score": round(d["score_sum"] / d["count"], 3) if d["count"] else 0}
+                for name, d in entity_counts.items()
+            ], key=lambda x: -x["count"])
+
+        result = {
+            "total_unique": len(freq),
+            "total_mentions": sum(f["count"] for f in freq),
+            "frequency": freq,
+        }
+        out_dir = DATA_DIR / "logs" / "meta_analysis" / str(req.run_id)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "entity_frequency.json").write_text(
+            json_mod.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        return result
+    finally:
+        session.close()
+
+
+@router.post("/meta-analysis/entity-consolidate")
+def meta_entity_consolidate(req: EntityConsolidateRequest):
+    """Step 2: LLM groups variant entity names into canonical entities."""
+    from ...llm.gpt_config import azure_api_5_4_mini
+    from ...llm.gpt_tools import get_client, run_gpt, parse_json_string
+
+    freq = req.frequency
+    if not freq:
+        return {"error": "No frequency data. Run entity-frequency first."}
+
+    sys_prompt = _get_meta_prompt(req.project_id, "entity_consolidate", "system")
+    client = get_client(azure_api_5_4_mini)
+    model = azure_api_5_4_mini["deployment"]
+
+    entity_lines = "\n".join(
+        f"  {item['entity_name']} (type={item.get('entity_type','')}, mentions={item['count']})"
+        for item in freq
+    )
+    user_prompt = (
+        "Below is a frequency table of entity names extracted from social media posts.\n"
+        "Many entries are variant spellings, abbreviations, or casing differences of the same real entity "
+        "(e.g. 'Wells Fargo', 'WF', 'wells fargo', 'Wells Fargo & Co' should all map to 'Wells Fargo').\n\n"
+        f"Entities ({len(freq)} unique names):\n{entity_lines}\n\n"
+        "Group them into canonical entities. For each canonical entity:\n"
+        "- Pick the most common / formal / official spelling as the canonical name\n"
+        "- List all variant names (including the canonical itself) as 'variants'\n"
+        "- Assign an entity_type: company, person, product, brand, org, other\n"
+        "- Only group names that genuinely refer to the same real-world entity\n"
+        "- Entities that have no variants should still appear as a single-variant group\n"
+    )
+    if req.context_hint:
+        user_prompt += f"- Domain context: {req.context_hint}\n"
+    user_prompt += (
+        "\nReturn JSON:\n"
+        '{"canonical_entities": [\n'
+        '  {"canonical_name": "Wells Fargo", "variants": ["Wells Fargo", "WF", "wells fargo"], "entity_type": "company"}\n'
+        "]}\n"
+    )
+
+    raw = run_gpt(client, model, [
+        {"role": "system", "content": sys_prompt},
+        {"role": "user", "content": user_prompt},
+    ], response_type="json", max_tokens=16000)
+    parsed = parse_json_string(raw, client, model) if raw else {}
+    canonical = parsed.get("canonical_entities", []) if isinstance(parsed, dict) else []
+
+    result = {
+        "canonical_entities": canonical,
+        "canonical_count": len(canonical),
+        "original_count": len(freq),
+    }
+    out_dir = DATA_DIR / "logs" / "meta_analysis" / str(req.run_id)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "entity_canonical.json").write_text(
+        json_mod.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    return result
+
+
+@router.post("/meta-analysis/entity-map")
+def meta_entity_map(req: EntityMapRequest, background_tasks: BackgroundTasks):
+    """Step 3: Build mapping from every variant → canonical name (batched LLM for large sets)."""
+    if not req.canonical_entities:
+        return {"error": "No canonical entities. Run entity-consolidate first."}
+    if not req.frequency:
+        return {"error": "No frequency data."}
+
+    all_entities = [item["entity_name"] for item in req.frequency]
+    with _entity_map_lock:
+        _entity_map_progress[req.run_id] = {
+            "state": "running", "done": 0, "total": len(all_entities),
+            "mappings": [], "canonical_entities": req.canonical_entities,
+        }
+    background_tasks.add_task(
+        _run_entity_mapping, req.run_id, req.project_id,
+        all_entities, req.canonical_entities, req.frequency,
+    )
+    return {"state": "running", "total": len(all_entities)}
+
+
+@router.get("/meta-analysis/entity-map-progress/{run_id}")
+def entity_map_progress(run_id: int):
+    with _entity_map_lock:
+        return _entity_map_progress.get(run_id, {"state": "idle", "done": 0, "total": 0})
+
+
+@router.get("/meta-analysis/entity-consolidation-cache/{run_id}")
+def entity_consolidation_cache(run_id: int):
+    """Load cached results from entity consolidation steps."""
+    cache_dir = DATA_DIR / "logs" / "meta_analysis" / str(run_id)
+    result: dict = {}
+    for key, fname in [("frequency", "entity_frequency.json"),
+                       ("canonical", "entity_canonical.json"),
+                       ("mappings", "entity_consolidation.json")]:
+        fpath = cache_dir / fname
+        if fpath.exists():
+            try:
+                result[key] = json_mod.loads(fpath.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+    return result
+
+
+def _run_entity_mapping(run_id: int, project_id: int, all_entities: list[str],
+                        canonical_entities: list[dict], frequency: list[dict]):
+    """Background task: map entity names to canonical names in batches."""
+    from ...llm.gpt_config import azure_api_5_4_mini
+    from ...llm.gpt_tools import get_client, run_gpt, parse_json_string
+
+    client = get_client(azure_api_5_4_mini)
+    model = azure_api_5_4_mini["deployment"]
+
+    # Build the canonical list string
+    canon_list_str = "\n".join(
+        f"  - {ce['canonical_name']} ({ce.get('entity_type','')}) — variants: {', '.join(ce.get('variants', []))}"
+        for ce in canonical_entities
+    )
+
+    BATCH = 150
+    mappings = []
+    progress = _entity_map_progress[run_id]
+
+    for i in range(0, len(all_entities), BATCH):
+        batch = all_entities[i:i + BATCH]
+        entity_list_str = "\n".join(f"  - {e}" for e in batch)
+        map_prompt = (
+            f"Map each entity name below to exactly one canonical entity.\n\n"
+            f"Canonical entities:\n{canon_list_str}\n\n"
+            f"Entity names to map:\n{entity_list_str}\n\n"
+            'Return JSON:\n{"mappings": [{"original": "entity_name", "canonical_name": "canonical_or_OMIT"}]}\n'
+            "Include ALL entity names in the output.\n"
+            "Use ONLY canonical names from the list above.\n"
+            'If an entity name does NOT match any canonical entity (e.g. generic terms like "lenders", '
+            '"mortgage broker", product names, roles, or concepts that are not named entities in the list), '
+            'set canonical_name to "OMIT".'
+        )
+        try:
+            raw = run_gpt(client, model, [
+                {"role": "system", "content": "You are a named-entity resolution expert. Map each entity name to its canonical form."},
+                {"role": "user", "content": map_prompt},
+            ], response_type="json", max_tokens=max(20000, len(batch) * 80))
+            parsed = parse_json_string(raw, client, model) if raw else {}
+            batch_mappings = parsed.get("mappings", []) if isinstance(parsed, dict) else []
+            mappings.extend(batch_mappings)
+        except Exception as e:
+            import logging
+            logging.getLogger(__name__).error(f"Entity mapping batch error: {e}")
+        progress["done"] = min(i + BATCH, len(all_entities))
+        progress["mappings"] = mappings
+
+    # Catch unmapped entities — mark as OMIT
+    mapped_set = {m.get("original") for m in mappings}
+    for entity in all_entities:
+        if entity not in mapped_set:
+            mappings.append({"original": entity, "canonical_name": "OMIT"})
+
+    # Save to disk
+    out_dir = DATA_DIR / "logs" / "meta_analysis" / str(run_id)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "canonical_entities": canonical_entities,
+        "mappings": mappings,
+        "canonical_count": len(canonical_entities),
+        "original_count": len(all_entities),
+        "run_id": run_id,
+    }
+    (out_dir / "entity_consolidation.json").write_text(
+        json_mod.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    progress["state"] = "done"
+    progress["mappings"] = mappings
+
+
+@router.post("/meta-analysis/entity-apply")
+def meta_entity_apply(req: EntityApplyRequest):
+    """Step 4: Apply entity consolidation.
+    Updates PostEntity.canonical_name AND adds consolidated_entity_name to ThreadAnalysisResult items."""
+    from ...db.models import PostEntity, ThreadAnalysisResult, AnalysisRun
+
+    raw_mappings = req.mappings
+    if not raw_mappings:
+        cache_file = DATA_DIR / "logs" / "meta_analysis" / str(req.run_id) / "entity_consolidation.json"
+        if cache_file.exists():
+            try:
+                cached = json_mod.loads(cache_file.read_text(encoding="utf-8"))
+                raw_mappings = cached.get("mappings", [])
+            except Exception:
+                pass
+    if not raw_mappings:
+        return {"error": "No mappings provided and no cache found. Run steps 2-3 first."}
+
+    entity_map: dict[str, str] = {}
+    omit_set: set[str] = set()
+    for m in raw_mappings:
+        orig = m.get("original", "")
+        canon = m.get("canonical_name", "")
+        if not orig:
+            continue
+        if canon == "OMIT":
+            omit_set.add(orig)
+            if req.omit_unmapped:
+                entity_map[orig] = ""  # empty = omitted
+        elif canon:
+            entity_map[orig] = canon
+
+    if not entity_map and not omit_set:
+        return {"error": "No valid mappings."}
+
+    session = get_session()
+    try:
+        # Update PostEntity.canonical_name
+        entities = session.query(PostEntity).filter_by(analysis_run_id=req.run_id).all()
+        entity_rows_updated = 0
+        for ent in entities:
+            if ent.entity_name in entity_map:
+                canon = entity_map[ent.entity_name]
+                if canon != ent.canonical_name:
+                    ent.canonical_name = canon
+                    entity_rows_updated += 1
+
+        # Update ThreadAnalysisResult (entity_sentiment type): add consolidated_entity_name
+        results = session.query(ThreadAnalysisResult).filter_by(
+            analysis_run_id=req.run_id,
+            analysis_type="entity_sentiment"
+        ).all()
+        tar_updated = 0
+        for row in results:
+            try:
+                result = json_mod.loads(row.result_json) if row.result_json else {}
+            except Exception:
+                continue
+            if not isinstance(result, dict):
+                continue
+            changed = False
+            for it in (result.get("items") or []):
+                old_name = it.get("entity") or it.get("entity_name") or ""
+                if old_name in entity_map:
+                    canon = entity_map[old_name]
+                    it["consolidated_entity_name"] = canon if canon else "OMIT"
+                    changed = True
+            if changed:
+                row.result_json = json_mod.dumps(result, ensure_ascii=False)
+                tar_updated += 1
+
+        # Set flag
+        run = session.query(AnalysisRun).get(req.run_id)
+        if run:
+            run.has_consolidated_entities = 1
+
+        session.commit()
+
+        log_data = {
+            "mappings_applied": len(entity_map),
+            "omitted": len(omit_set),
+            "entity_rows_updated": entity_rows_updated,
+            "total_entity_rows": len(entities),
+            "result_rows_updated": tar_updated,
+            "total_result_rows": len(results),
+            "run_id": req.run_id,
+        }
+        out_dir = DATA_DIR / "logs" / "meta_analysis" / str(req.run_id)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "entity_apply_log.json").write_text(
+            json_mod.dumps(log_data, ensure_ascii=False, indent=2), encoding="utf-8")
+        return log_data
+    except Exception as e:
+        session.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        session.close()
+
+
 # ---------- Heatmap cell insights meta-analysis (batch for target entity) ----------
 
 class HeatmapCellBatchRequest(BaseModel):
@@ -5510,6 +6767,7 @@ class HeatmapCellBatchRequest(BaseModel):
     run_id: int
     source_level: str = "all"  # "all", "post", "comment"
     entity_scope: str = "all"  # "all" = every entity, "target" = target company only
+    target_entity: str = ""  # Override target entity (uses consolidated name if available)
     model: str = "gpt-5.4-mini"
     x_mode: str = "consolidated_tags"
     max_workers: int = 6
@@ -5537,18 +6795,19 @@ def meta_heatmap_cells(req: HeatmapCellBatchRequest):
     session = get_session()
     try:
         project = session.query(Project).get(req.project_id)
-        target = (project.target_company or "").strip() if project else ""
 
-        # Build entity list: target + all competitors (or target only)
-        entity_list = []
-        if target:
-            entity_list.append(target)
-        if req.entity_scope != "target" and project:
-            for c in project.get_competitors():
-                if c and c not in entity_list:
-                    entity_list.append(c)
+        # Resolve effective target entity: explicit override > project config
+        target = req.target_entity.strip() or ((project.target_company or "").strip() if project else "")
+
+        # Build entity list: target + all competitors (or target only), with data fallback
+        from ...api.routes.analysis import _build_entity_list_from_project, _discover_entities_from_data
+        entity_list = _build_entity_list_from_project(project)
         if not entity_list:
-            raise HTTPException(400, "No entities configured")
+            entity_list = _discover_entities_from_data(session, req.run_id)
+        if req.entity_scope == "target" and target:
+            entity_list = [target]
+        if not entity_list:
+            raise HTTPException(400, "No entities found")
 
         # 1. Collect entity_sentiment scores for ALL entities
         es_rows = session.query(ThreadAnalysisResult).filter_by(
@@ -5775,6 +7034,7 @@ class DimensionCellTagsRequest(BaseModel):
     model: str = "gpt-5.4-mini"
     max_workers: int = 6
     target_only: bool = False
+    target_entity: str = ""  # Override target entity (uses consolidated name if available)
 def meta_dimension_cell_tags(req: DimensionCellTagsRequest):
     """For every dimension x entity cell, tag each thread with 1-3 short topic labels.
 
@@ -5793,15 +7053,14 @@ def meta_dimension_cell_tags(req: DimensionCellTagsRequest):
     try:
         # Resolve configured entities
         project = session.query(Project).get(req.project_id)
-        target = project.target_company or "" if project else ""
-        competitors = project.get_competitors() if project else []
-        configured = []
-        if target:
-            configured.append(target)
-        for c in competitors:
-            if c and c not in configured:
-                configured.append(c)
+        from ...api.routes.analysis import _build_entity_list_from_project, _discover_entities_from_data
+        configured = _build_entity_list_from_project(project)
+        if not configured:
+            configured = _discover_entities_from_data(session, req.run_id)
         configured_set = set(configured) if configured else None
+
+        # Resolve effective target entity: explicit override > project config
+        target = req.target_entity.strip() or (project.target_company or "" if project else "")
 
         # If target_only, restrict to just the target entity
         if req.target_only and target:
@@ -5960,6 +7219,7 @@ def get_dimension_cell_tags(run_id: int = Query(...)):
 class DimensionPairBatchRequest(BaseModel):
     project_id: int
     run_id: int
+    target_entity: str = ""  # Override target entity (uses consolidated name if available)
     model: str = "gpt-5.4-mini"
     max_workers: int = 4
 
@@ -5986,12 +7246,18 @@ def meta_dimension_pair_batch(req: DimensionPairBatchRequest):
     session = get_session()
     try:
         project = session.query(Project).get(req.project_id)
-        if not project or not project.target_company:
-            raise HTTPException(status_code=400, detail="Project has no target company")
-        target = project.target_company
-        competitors = project.get_competitors()
+        # Resolve effective target entity: explicit override > project config
+        target = req.target_entity.strip() or ((project.target_company or "").strip() if project else "")
+        if not target:
+            raise HTTPException(status_code=400, detail="No target entity specified and project has no target company")
+        # Resolve competitor list from project config or data
+        from ...api.routes.analysis import _build_entity_list_from_project, _discover_entities_from_data
+        all_entities = _build_entity_list_from_project(project)
+        if not all_entities:
+            all_entities = _discover_entities_from_data(session, req.run_id)
+        competitors = [e for e in all_entities if e != target]
         if not competitors:
-            raise HTTPException(status_code=400, detail="No competitors configured")
+            raise HTTPException(status_code=400, detail="No other entities found to compare against")
 
         # Load dimension data
         rows = session.query(ThreadAnalysisResult).filter_by(
@@ -6338,6 +7604,75 @@ def repair_fix(req: RepairFixRequest):
     }
 
 
+# --- Result JSON templates per analysis type ---
+_RESULT_TEMPLATES = {
+    "identification": '{\n  "items": [\n    {\n      "source_type": "thread",\n      "comment_id": "",\n      "author": "",\n      "entities": [{"name": "", "type": "company", "mentions": 1, "confidence": 1.0}],\n      "topics": [],\n      "entity_topics": {}\n    }\n  ]\n}',
+    "sentiment": '{\n  "items": [\n    {\n      "source_type": "thread",\n      "comment_id": "",\n      "author": "",\n      "label": "neutral",\n      "score": 0.0,\n      "emotions": [],\n      "tags": [],\n      "summary": ""\n    }\n  ]\n}',
+    "entity_sentiment": '{\n  "items": [\n    {\n      "source_type": "thread",\n      "comment_id": "",\n      "author": "",\n      "entity": "",\n      "sentiment": "neutral",\n      "score": 0.0,\n      "context": "",\n      "tags": []\n    }\n  ]\n}',
+    "pairwise_comparison": '{\n  "comparisons": [\n    {\n      "source_type": "thread",\n      "comment_id": "",\n      "author": "",\n      "entity_a": "",\n      "entity_b": "",\n      "topics": [],\n      "winner": "",\n      "evidence": "",\n      "score_delta": 0.0\n    }\n  ]\n}',
+    "dimension": '{\n  "dimensions": [\n    {\n      "source_type": "thread",\n      "comment_id": "",\n      "author": "",\n      "name": "",\n      "question": "",\n      "evidence": "",\n      "entity_scores": {},\n      "tags": []\n    }\n  ]\n}',
+    "topic_tagging": '{\n  "items": [\n    {\n      "source_type": "thread",\n      "author": "",\n      "entity": "",\n      "tag": "",\n      "confidence": 1.0,\n      "evidence": ""\n    }\n  ],\n  "flagged_comments": []\n}',
+}
+
+
+@router.get("/meta-analysis/repair-row/{row_id}")
+def repair_get_row(row_id: int):
+    """Get a single ThreadAnalysisResult row for manual editing."""
+    from ...db.models import ThreadAnalysisResult
+    session = get_session()
+    try:
+        row = session.query(ThreadAnalysisResult).get(row_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="Row not found")
+        template = _RESULT_TEMPLATES.get(row.analysis_type, '{"items": []}')
+        return {
+            "id": row.id,
+            "analysis_type": row.analysis_type,
+            "analysis_spec_id": row.analysis_spec_id,
+            "source_url": row.source_url or "",
+            "error": row.error or "",
+            "result_json": row.result_json or "",
+            "template": template,
+        }
+    finally:
+        session.close()
+
+
+class ManualFixRequest(BaseModel):
+    row_id: int
+    result_json: str
+
+
+@router.post("/meta-analysis/repair-manual")
+def repair_manual(req: ManualFixRequest):
+    """Save a manually edited result_json for a ThreadAnalysisResult row."""
+    from ...db.models import ThreadAnalysisResult
+    # Validate JSON
+    try:
+        parsed = json_mod.loads(req.result_json)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON: {e}")
+    if not isinstance(parsed, dict):
+        raise HTTPException(status_code=400, detail="result_json must be a JSON object")
+
+    session = get_session()
+    try:
+        row = session.query(ThreadAnalysisResult).get(req.row_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="Row not found")
+        row.result_json = json_mod.dumps(parsed, ensure_ascii=False)
+        row.error = ""  # Clear error since user manually fixed it
+        session.commit()
+        return {"id": row.id, "status": "saved", "category": _classify_result_row(row)}
+    except HTTPException:
+        raise
+    except Exception as e:
+        session.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        session.close()
+
+
 # ==================================================================
 #  Semantic Sentiment Map — ada embeddings + UMAP 3D
 # ==================================================================
@@ -6352,6 +7687,8 @@ class BuildEmbeddingsRequest(BaseModel):
 
 class BuildUmapRequest(BaseModel):
     run_id: int
+    method: str = "pca"          # "pca" or "tsne"
+    perplexity: float = 30.0     # t-SNE perplexity (ignored for PCA)
 
 
 def _semantic_map_dir(run_id: int) -> Path:
@@ -6484,9 +7821,12 @@ def build_semantic_map_embeddings(req: BuildEmbeddingsRequest):
 
 @router.post("/semantic-map/build-umap")
 def build_semantic_map_umap(req: BuildUmapRequest):
-    """Run PCA 3D projection on previously generated embeddings."""
+    """Run PCA or t-SNE 3D projection on previously generated embeddings."""
     import numpy as np
-    from sklearn.decomposition import PCA
+
+    method = req.method.lower()
+    if method not in ("pca", "tsne"):
+        raise HTTPException(400, "method must be 'pca' or 'tsne'")
 
     out_dir = _semantic_map_dir(req.run_id)
     emb_path = out_dir / "embeddings.npy"
@@ -6496,22 +7836,40 @@ def build_semantic_map_umap(req: BuildUmapRequest):
     embeddings = np.load(str(emb_path))
     n_items = embeddings.shape[0]
 
-    n_components = min(3, n_items, embeddings.shape[1])
-    pca = PCA(n_components=n_components, random_state=42)
-    coords_3d = pca.fit_transform(embeddings)
+    extra_info = {}
 
-    # Pad to 3 columns if fewer components than 3
-    if n_components < 3:
-        pad = np.zeros((n_items, 3 - n_components), dtype=np.float32)
-        coords_3d = np.hstack([coords_3d, pad])
+    if method == "tsne":
+        from sklearn.manifold import TSNE
+        perp = min(req.perplexity, max(1, n_items - 1))
+        n_components = min(3, n_items)
+        tsne = TSNE(n_components=n_components, perplexity=perp, random_state=42,
+                     init="pca", learning_rate="auto")
+        coords_3d = tsne.fit_transform(embeddings)
+        if n_components < 3:
+            pad = np.zeros((n_items, 3 - n_components), dtype=np.float32)
+            coords_3d = np.hstack([coords_3d, pad])
+        extra_info["perplexity"] = perp
+        extra_info["kl_divergence"] = round(float(tsne.kl_divergence_), 4)
+    else:
+        from sklearn.decomposition import PCA
+        n_components = min(3, n_items, embeddings.shape[1])
+        pca = PCA(n_components=n_components, random_state=42)
+        coords_3d = pca.fit_transform(embeddings)
+        if n_components < 3:
+            pad = np.zeros((n_items, 3 - n_components), dtype=np.float32)
+            coords_3d = np.hstack([coords_3d, pad])
+        extra_info["explained_variance"] = [round(float(v), 4) for v in pca.explained_variance_ratio_]
 
     # Save coordinates (keep filename for backward compat)
     np.save(str(out_dir / "umap_3d.npy"), coords_3d.astype(np.float32))
+    # Persist which method was used so frontend can display it
+    (out_dir / "projection_method.txt").write_text(method, encoding="utf-8")
 
     return {
         "items": n_items,
         "shape": list(coords_3d.shape),
-        "explained_variance": [round(float(v), 4) for v in pca.explained_variance_ratio_],
+        "method": method,
+        **extra_info,
     }
 
 
@@ -6535,6 +7893,7 @@ def semantic_map_status(run_id: int = Query(...)):
         "has_embeddings": has_embeddings,
         "has_umap": has_umap,
         "n_items": n_items,
+        "projection_method": (out_dir / "projection_method.txt").read_text(encoding="utf-8").strip() if (out_dir / "projection_method.txt").exists() else "pca",
     }
 
 
@@ -6563,9 +7922,10 @@ def semantic_map_data(
     if len(items) != coords.shape[0]:
         raise HTTPException(500, "Item count / UMAP coord mismatch")
 
-    # Build indices
+    # Build indices (deterministic seed so /clusters labels align)
     indices = list(range(len(items)))
     if len(indices) > sample:
+        random.seed(42)
         indices = sorted(random.sample(indices, sample))
 
     points = []
@@ -6609,4 +7969,107 @@ def semantic_map_data(
             "topics": sorted(all_topics),
             "tags": sorted(all_tags),
         },
+    }
+
+
+# ---------- Semantic Map — Cluster analysis ----------
+
+@router.get("/semantic-map/clusters")
+def semantic_map_clusters(
+    run_id: int = Query(...),
+    method: str = Query("dbscan", description="dbscan or kmeans"),
+    eps: float = Query(0, description="DBSCAN eps (0 = auto)"),
+    min_samples: int = Query(5, description="DBSCAN min_samples"),
+    k: int = Query(8, description="KMeans k"),
+    sample: int = Query(2000, description="Max points to cluster"),
+):
+    """Run DBSCAN or KMeans on the projected 3D coordinates.
+
+    Returns cluster assignments plus per-cluster summaries (entities, avg score, topics).
+    """
+    import numpy as np
+    import random
+
+    out_dir = _semantic_map_dir(run_id)
+    items_path = out_dir / "items.json"
+    umap_path = out_dir / "umap_3d.npy"
+
+    if not items_path.exists() or not umap_path.exists():
+        raise HTTPException(400, "Semantic map not built. Run build-embeddings + build-umap first.")
+
+    items = json_mod.loads(items_path.read_text(encoding="utf-8"))
+    coords = np.load(str(umap_path))
+
+    # Sample if needed (same deterministic approach as /data)
+    indices = list(range(len(items)))
+    if len(indices) > sample:
+        random.seed(42)
+        indices = sorted(random.sample(indices, sample))
+    sub_coords = coords[indices]
+    sub_items = [items[i] for i in indices]
+
+    if method == "kmeans":
+        from sklearn.cluster import KMeans
+        km = KMeans(n_clusters=min(k, len(sub_items)), random_state=42, n_init=10)
+        labels = km.fit_predict(sub_coords)
+    else:
+        from sklearn.cluster import DBSCAN
+        if eps <= 0:
+            # Auto-eps: use the median nearest-neighbor distance
+            from sklearn.neighbors import NearestNeighbors
+            nn = NearestNeighbors(n_neighbors=min(min_samples, len(sub_coords)))
+            nn.fit(sub_coords)
+            dists, _ = nn.kneighbors(sub_coords)
+            eps = float(np.median(dists[:, -1])) * 1.2
+        db = DBSCAN(eps=eps, min_samples=min_samples)
+        labels = db.fit_predict(sub_coords)
+
+    # Build per-cluster summaries
+    from collections import Counter, defaultdict
+    cluster_data = defaultdict(lambda: {
+        "scores": [], "entities": Counter(), "topics": Counter(),
+        "sentiments": Counter(), "point_indices": [], "contexts": [],
+    })
+    for idx, label in enumerate(labels):
+        cl = int(label)
+        it = sub_items[idx]
+        cd = cluster_data[cl]
+        cd["scores"].append(it["score"])
+        cd["entities"][it["entity"]] += 1
+        cd["sentiments"][it.get("sentiment", "unknown")] += 1
+        for t in it.get("topics", []):
+            cd["topics"][t] += 1
+        cd["point_indices"].append(idx)
+        if len(cd["contexts"]) < 5:
+            cd["contexts"].append(it["context"][:200])
+
+    clusters = []
+    for cl_id in sorted(cluster_data.keys()):
+        cd = cluster_data[cl_id]
+        n = len(cd["scores"])
+        avg = round(sum(cd["scores"]) / n, 3) if n else 0
+        top_entities = cd["entities"].most_common(10)
+        top_topics = cd["topics"].most_common(10)
+        clusters.append({
+            "id": cl_id,
+            "label": "Noise" if cl_id == -1 else f"Cluster {cl_id + 1}",
+            "size": n,
+            "avg_score": avg,
+            "sentiment_distribution": dict(cd["sentiments"]),
+            "top_entities": [{"name": e, "count": c} for e, c in top_entities],
+            "top_topics": [{"name": t, "count": c} for t, c in top_topics],
+            "sample_contexts": cd["contexts"],
+            "point_indices": cd["point_indices"],
+        })
+
+    point_labels = [int(l) for l in labels]
+
+    return {
+        "method": method,
+        "eps": round(eps, 4) if method == "dbscan" else None,
+        "k": k if method == "kmeans" else None,
+        "n_clusters": len([c for c in clusters if c["id"] != -1]),
+        "n_noise": len(cluster_data.get(-1, {}).get("scores", [])),
+        "clusters": clusters,
+        "point_labels": point_labels,
     }

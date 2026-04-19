@@ -37,6 +37,46 @@ def _safe_parse_result(raw_json: str | None, fallback=None):
     return parsed
 
 
+def _discover_entities_from_data(session, run_id: int) -> list[str]:
+    """Discover entity names from entity_sentiment results for a run.
+
+    Returns a sorted list of all entities found in the actual analysis data.
+    Used as a fallback when no target_company/competitors are configured on the project.
+    """
+    rows = session.query(ThreadAnalysisResult.result_json).filter_by(
+        analysis_run_id=run_id, analysis_type="entity_sentiment"
+    ).filter(
+        (ThreadAnalysisResult.error.is_(None)) | (ThreadAnalysisResult.error == ""),
+        ThreadAnalysisResult.result_json.isnot(None),
+    ).all()
+    entities: set[str] = set()
+    for (rj,) in rows:
+        result = _safe_parse_result(rj)
+        if not result:
+            continue
+        for it in result.get("items") or []:
+            ent = it.get("entity", "")
+            if ent:
+                entities.add(ent)
+    return sorted(entities)
+
+
+def _build_entity_list_from_project(project) -> list[str]:
+    """Build an ordered entity list from project config (target first, then competitors).
+
+    Returns an empty list if no entities are configured.
+    """
+    entities: list[str] = []
+    if project:
+        tc = (project.target_company or "").strip()
+        if tc:
+            entities.append(tc)
+        for c in (project.get_competitors() if project else []):
+            if c and c not in entities:
+                entities.append(c)
+    return entities
+
+
 def _resolve_run_id(session, project_id: int, run_id: Optional[int]) -> Optional[int]:
     """Resolve run_id: if provided use it, otherwise find the latest completed run."""
     if run_id:
@@ -395,16 +435,9 @@ def pipeline_heatmap(
 
         # Build entity list
         entity_filter = [e.strip() for e in entities.split(",") if e.strip()] if entities else []
-        all_configured = []
-        if project:
-            if project.target_company:
-                all_configured.append(project.target_company)
-            for c in (project.get_competitors() if project else []):
-                if c and c not in all_configured:
-                    all_configured.append(c)
+        all_configured = _build_entity_list_from_project(project)
         entity_list = entity_filter if entity_filter else all_configured
-        if not entity_list:
-            return {"x_axis": [], "y_axis": [], "matrix": [], "metric": metric}
+        # entity_list may be empty; if so, discover from data below
 
         level_filter = "thread" if source_level == "post" else source_level
 
@@ -416,12 +449,15 @@ def pipeline_heatmap(
         ).all()
 
         url_entity = defaultdict(lambda: defaultdict(list))
+        discovered_entities: set[str] = set()
         for row in es_rows:
             result = _safe_parse_result(row.result_json)
             if not result: continue
             for it in result.get("items") or []:
                 ent = it.get("entity", "")
-                if ent not in entity_list:
+                if not ent:
+                    continue
+                if entity_list and ent not in entity_list:
                     continue
                 st = it.get("source_type", "")
                 if source_level != "all" and st != level_filter:
@@ -429,6 +465,12 @@ def pipeline_heatmap(
                 score = it.get("score")
                 if score is not None:
                     url_entity[row.source_url][ent].append(score)
+                    discovered_entities.add(ent)
+
+        # Resolve final entity list: use configured order when available,
+        # otherwise use entities discovered from data.
+        if not entity_list:
+            entity_list = sorted(discovered_entities)
 
         # Step 2: build x-axis labels per URL
         use_consolidated = x_mode == "consolidated_tags"
@@ -1874,10 +1916,18 @@ def comention_drilldown(
 
 
 @router.get("/drilldown-entities")
-def drilldown_entities(run_id: int = Query(...)):
+def drilldown_entities(
+    run_id: int = Query(...),
+    use_consolidated: bool = Query(False, description="Return consolidated entity names when available"),
+):
     """List entities from the pipeline for use as drill-down filters."""
     session = get_session()
     try:
+        has_consolidated = False
+        if use_consolidated:
+            ar = session.query(AnalysisRun).get(run_id)
+            has_consolidated = bool(ar and getattr(ar, "has_consolidated_entities", 0))
+
         rows = session.query(ThreadAnalysisResult).filter_by(
             analysis_run_id=run_id, analysis_type="entity_sentiment"
         ).filter(
@@ -1888,8 +1938,11 @@ def drilldown_entities(run_id: int = Query(...)):
             res = _safe_parse_result(row.result_json)
             if not res: continue
             for it in res.get("items") or []:
-                ent = it.get("entity", "")
-                if ent:
+                if has_consolidated:
+                    ent = it.get("consolidated_entity_name") or it.get("entity", "")
+                else:
+                    ent = it.get("entity", "")
+                if ent and ent != "OMIT":
                     counts[ent] = counts.get(ent, 0) + 1
         return sorted([{"name": e, "count": c} for e, c in counts.items()], key=lambda x: -x["count"])
     finally:
@@ -3636,19 +3689,15 @@ def comention_chat(req: CoMentionChatRequest):
     session = get_session()
     try:
         project = session.query(Project).get(req.project_id)
-        target = project.target_company if project else ""
-        competitors = []
-        if project and project.competitors:
-            try:
-                competitors = json_module.loads(project.competitors) if project.competitors.startswith("[") else [c.strip() for c in project.competitors.split(",")]
-            except Exception:
-                competitors = []
-        all_entities = [target] + competitors if target else competitors
+        target = (project.target_company or "").strip() if project else ""
+        all_entities = _build_entity_list_from_project(project)
+        if not all_entities:
+            all_entities = _discover_entities_from_data(session, req.run_id)
 
         # Step 1: Interpret the question → structured entity filter
         interpret_prompt = (
             f"You are analysing social media co-mention data about these entities: {', '.join(all_entities)}.\n"
-            f"The primary/target entity is: {target}\n\n"
+            f"The primary/target entity is: {target or all_entities[0] if all_entities else 'unknown'}\n\n"
             f"User question: {req.question}\n\n"
             "Identify which entity comparisons the user wants. Return JSON:\n"
             '{"entities": ["EntityA", "EntityB", ...], "description": "brief interpretation"}\n'
@@ -4099,8 +4148,10 @@ def comention_pair_chat_history(
 # -------------------------------------------------------
 
 # Cache: project_id → {normalized_url → {title, body, author, ...}} (full in-memory)
+import threading as _threading
 _thread_content_cache = {}  # project_id → dict
 _thread_content_cache_files = {}  # project_id → set of file paths already indexed
+_thread_cache_lock = _threading.Lock()
 
 # Lightweight persistent index: project_id → {normalized_url → (file_path, byte_offset)}
 _thread_offset_index = {}  # project_id → dict
@@ -4545,14 +4596,8 @@ def dimension_summary(
         if project_id:
             project = session.query(Project).get(project_id)
             if project:
-                target_company = project.target_company or ""
-                competitors = project.get_competitors()
-                configured_entities = []
-                if target_company:
-                    configured_entities.append(target_company)
-                for c in competitors:
-                    if c and c not in configured_entities:
-                        configured_entities.append(c)
+                target_company = (project.target_company or "").strip()
+                configured_entities = _build_entity_list_from_project(project) or None
 
         sub_list = [s.strip() for s in subreddits.split(",")] if subreddits else None
         topic_list = [t.strip() for t in topics.split(",")] if topics else None
@@ -4810,9 +4855,10 @@ def dimension_chat(req: DimensionChatRequest):
     session = get_session()
     try:
         project = session.query(Project).get(req.project_id)
-        target = project.target_company if project else ""
-        competitors = project.get_competitors() if project else []
-        all_entities = ([target] + competitors) if target else competitors
+        target = (project.target_company or "").strip() if project else ""
+        all_entities = _build_entity_list_from_project(project)
+        if not all_entities:
+            all_entities = _discover_entities_from_data(session, req.run_id)
 
         # Load all dimension results
         q = session.query(ThreadAnalysisResult).filter_by(
@@ -5370,7 +5416,7 @@ def dimension_pair_compare(req: DimensionPairCompareRequest):
     session = get_session()
     try:
         project = session.query(Project).get(req.project_id)
-        target = project.target_company if project else ""
+        target = (project.target_company or "").strip() if project else ""
 
         rows = session.query(ThreadAnalysisResult).filter_by(
             analysis_run_id=req.run_id, analysis_type="dimension",

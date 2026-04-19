@@ -75,9 +75,12 @@ class ScrapeJob(Base):
 
     id = Column(String(36), primary_key=True)  # UUID
     project_id = Column(Integer, ForeignKey("projects.id"), nullable=True)
+    nickname = Column(String(200), default="")  # User-friendly label
     source_type = Column(String(50), nullable=False)  # reddit, twitter, news, csv
     source_subtype = Column(String(50), default="")   # subreddit, search, thread
     source_config = Column(Text, default="{}")  # JSON: query params, subreddit name, etc.
+    default_entity = Column(String(200), default="")  # Default target entity (e.g. "Wells Fargo")
+    default_geography = Column(String(200), default="")  # Default target geography (e.g. "US", "Mexico")
     status = Column(String(20), default="pending")  # pending, discovering, filtering, scraping, done, failed
     phase = Column(String(20), default="discover")  # discover, filter, scrape
     checkpoint = Column(Text, default="{}")  # JSON: last page, last id, etc.
@@ -144,6 +147,8 @@ class AnalysisRun(Base):
     log_file = Column(String(1024), default="")
     has_consolidated_tags = Column(Integer, default=0)  # 1 if tag consolidation has been applied
     has_consolidated_dims = Column(Integer, default=0)  # 1 if dimension name consolidation has been applied
+    has_consolidated_entities = Column(Integer, default=0)  # 1 if entity name consolidation has been applied
+    data_capabilities = Column(Text, default="{}")  # JSON: cached map of what data types exist for this run
     started_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
     completed_at = Column(DateTime, nullable=True)
 
@@ -286,6 +291,7 @@ class PostEntity(Base):
     sentiment_toward = Column(String(20), default="")  # positive, negative, neutral, mixed
     sentiment_score = Column(Float, default=0.0)  # -1.0 to 1.0
     role = Column(String(50), default="")  # target, competitor, comparison, mentioned
+    canonical_name = Column(String(255), default="")  # Consolidated canonical entity name
 
     raw_post = relationship("RawPost", back_populates="entities")
     analysis_run = relationship("AnalysisRun", back_populates="post_entities")
@@ -350,11 +356,17 @@ class TagDefinition(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
     name = Column(String(100), nullable=False)
-    method = Column(String(20), default="llm")  # "llm" or "keyword"
+    method = Column(String(20), default="llm")  # "llm", "keyword", "prescreen", "supplemental", "both"
     # For LLM: prompt text.  For keyword: JSON list of keywords/phrases.
     config = Column(Text, default="")
+    keyword_config = Column(Text, default="")  # For hybrid modes: keywords/regex list (JSON or comma-separated)
     model = Column(String(50), default="gpt-4.1-nano")  # LLM model to use
     data_source = Column(String(20), default="combined")  # "combined" (RawPost DB) or "fetched" (staging JSONL)
+    # Thread text parameters
+    max_body_chars = Column(Integer, default=3000)
+    max_comments = Column(Integer, default=30)
+    max_comment_chars = Column(Integer, default=300)
+    max_total_chars = Column(Integer, default=9000)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
     updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc),
                         onupdate=lambda: datetime.now(timezone.utc))
@@ -545,7 +557,23 @@ def get_engine(db_path=None):
     if db_path is None:
         db_path = DB_PATH
     os.makedirs(os.path.dirname(db_path), exist_ok=True)
-    return create_engine(f"sqlite:///{db_path}", echo=False)
+    from sqlalchemy.pool import NullPool
+    engine = create_engine(
+        f"sqlite:///{db_path}",
+        echo=False,
+        connect_args={"check_same_thread": False},
+        poolclass=NullPool,        # No pooling — closes connection on session.close()
+    )
+    # Enable WAL mode for better concurrency (allows concurrent reads + one writer)
+    from sqlalchemy import event, text
+    @event.listens_for(engine, "connect")
+    def _set_sqlite_pragma(dbapi_conn, connection_record):
+        cursor = dbapi_conn.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA busy_timeout=5000")  # Wait up to 5s on lock
+        cursor.execute("PRAGMA synchronous=NORMAL")
+        cursor.close()
+    return engine
 
 
 # Module-level singleton engine — avoids creating a new engine on every request
@@ -559,11 +587,28 @@ def _get_default_engine():
     return _default_engine
 
 
+# Module-level singleton sessionmaker — avoids re-creating factory every call
+_SessionFactory = None
+_ScopedSession = None
+
+
 def get_session(engine=None):
-    if engine is None:
-        engine = _get_default_engine()
-    Session = sessionmaker(bind=engine)
-    return Session()
+    """Return a thread-local session.  Call remove_session() when done (middleware does this)."""
+    global _SessionFactory, _ScopedSession
+    if engine is not None:
+        # Caller-provided engine → one-off session (e.g. tests, migrations)
+        return sessionmaker(bind=engine)()
+    if _ScopedSession is None:
+        _SessionFactory = sessionmaker(bind=_get_default_engine())
+        from sqlalchemy.orm import scoped_session
+        _ScopedSession = scoped_session(_SessionFactory)
+    return _ScopedSession()
+
+
+def remove_session():
+    """Remove (close + discard) the thread-local session.  Call after each request."""
+    if _ScopedSession is not None:
+        _ScopedSession.remove()
 
 
 @contextmanager
@@ -626,6 +671,17 @@ def _migrate_columns(engine):
         ("analysis_runs", "has_consolidated_dims", "INTEGER DEFAULT 0"),
         ("thread_tags", "source_url", "VARCHAR(2048) DEFAULT ''"),
         ("thread_tags", "reviewed", "INTEGER DEFAULT 0"),
+        ("tag_definitions", "keyword_config", "TEXT DEFAULT ''"),
+        ("tag_definitions", "max_body_chars", "INTEGER DEFAULT 3000"),
+        ("tag_definitions", "max_comments", "INTEGER DEFAULT 30"),
+        ("tag_definitions", "max_comment_chars", "INTEGER DEFAULT 300"),
+        ("tag_definitions", "max_total_chars", "INTEGER DEFAULT 9000"),
+        ("scrape_jobs", "nickname", "VARCHAR(200) DEFAULT ''"),
+        ("scrape_jobs", "default_entity", "VARCHAR(200) DEFAULT ''"),
+        ("scrape_jobs", "default_geography", "VARCHAR(200) DEFAULT ''"),
+        ("analysis_runs", "has_consolidated_entities", "INTEGER DEFAULT 0"),
+        ("post_entities", "canonical_name", "VARCHAR(255) DEFAULT ''"),
+        ("analysis_runs", "data_capabilities", "TEXT DEFAULT '{}'"),
     ]
     with engine.connect() as conn:
         for table, column, col_type in migrations:

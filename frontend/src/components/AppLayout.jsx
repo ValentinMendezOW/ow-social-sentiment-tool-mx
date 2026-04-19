@@ -4,11 +4,13 @@ import {
   DashboardOutlined, LineChartOutlined, MessageOutlined,
   SettingOutlined, SmileOutlined, HeatMapOutlined, BranchesOutlined,
   ApartmentOutlined, TeamOutlined, BulbOutlined, SwapOutlined,
-  FundProjectionScreenOutlined, RadarChartOutlined, DotChartOutlined
+  FundProjectionScreenOutlined, RadarChartOutlined, DotChartOutlined,
+  DisconnectOutlined
 } from '@ant-design/icons'
 import { Outlet, useNavigate, useLocation } from 'react-router-dom'
 import TopicFilterSidebar from './TopicFilterSidebar'
-import api from '../api/client'
+import HelpButton from './HelpButton'
+import api, { onConnectionChange, isConnected } from '../api/client'
 
 const { Header, Sider, Content } = Layout
 const { RangePicker } = DatePicker
@@ -35,6 +37,9 @@ export default function AppLayout() {
   const location = useLocation()
   const [filters, setFilters] = useState({ keyword: '', source: '', dateRange: null })
   const [selectedTopics, setSelectedTopics] = useState([])
+  const [helpContext, setHelpContext] = useState({})  // { configTab, pipelinePhaseView }
+  const [connected, setConnected] = useState(isConnected())
+  useEffect(() => onConnectionChange(setConnected), [])
   const [projectId, setProjectIdLocal] = useState(() => {
     const saved = localStorage.getItem('selectedProjectId')
     return saved ? Number(saved) : null
@@ -56,13 +61,15 @@ export default function AppLayout() {
   }, [])
   const [runs, setRuns] = useState([])
 
-  useEffect(() => {
+  const refreshProjects = useCallback(() => {
     api.get('/projects').then(r => {
       const list = Array.isArray(r.data) ? r.data : []
       setProjects(list)
       if (!projectId && list.length > 0) setProjectId(list[0].id)
     }).catch(() => {})
-  }, [])
+  }, [projectId])
+
+  useEffect(() => { refreshProjects() }, [])
 
   const refreshRuns = useCallback(() => {
     if (!projectId) return
@@ -135,6 +142,16 @@ export default function AppLayout() {
           />
         </Sider>
         <Content style={{ padding: 24, background: '#f5f5f5', minHeight: 280, display: 'flex', flexDirection: 'column', gap: 0 }}>
+          {!connected && (
+            <Alert
+              type="error"
+              showIcon
+              icon={<DisconnectOutlined />}
+              closable={false}
+              message="Connection lost — the API server is unreachable. Data may be stale. The dashboard will auto-reconnect when the server is back."
+              style={{ marginBottom: 12 }}
+            />
+          )}
           {filters.dateRange?.length === 2 && (
             <Alert
               type="warning"
@@ -156,11 +173,12 @@ export default function AppLayout() {
             </div>
           )}
           <div style={{ flex: 1, minWidth: 0 }}>
-            <Outlet context={{ filters, setFilters, selectedTopics, projectId, setProjectId, runId, runs, refreshRuns, project: projects.find(p => p.id === projectId) || null }} />
+            <Outlet context={{ filters, setFilters, selectedTopics, projectId, setProjectId, runId, runs, refreshRuns, refreshProjects, setHelpContext, project: projects.find(p => p.id === projectId) || null }} />
           </div>
           </div>
         </Content>
       </Layout>
+      <HelpButton configTab={helpContext.configTab} pipelinePhaseView={helpContext.pipelinePhaseView} />
     </Layout>
   )
 }

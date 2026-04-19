@@ -24,17 +24,27 @@ router = APIRouter()
 
 class TagDefCreate(BaseModel):
     name: str
-    method: str = "llm"        # "llm" or "keyword"
-    config: str = ""           # prompt (llm) or JSON keyword list (keyword)
+    method: str = "llm"        # "llm", "keyword", "prescreen", "supplemental", "both"
+    config: str = ""           # prompt (llm/hybrid) or JSON keyword list (keyword-only)
+    keyword_config: str = ""   # keywords/regex for hybrid modes
     model: str = "gpt-4.1-nano"
     data_source: str = "combined"  # "combined" (RawPost DB) or "fetched" (staging JSONL)
+    max_body_chars: int = 3000
+    max_comments: int = 30
+    max_comment_chars: int = 300
+    max_total_chars: int = 9000
 
 class TagDefUpdate(BaseModel):
     name: Optional[str] = None
     method: Optional[str] = None
     config: Optional[str] = None
+    keyword_config: Optional[str] = None
     model: Optional[str] = None
     data_source: Optional[str] = None
+    max_body_chars: Optional[int] = None
+    max_comments: Optional[int] = None
+    max_comment_chars: Optional[int] = None
+    max_total_chars: Optional[int] = None
 
 
 # ── CRUD ─────────────────────────────────────────────────────────────
@@ -53,8 +63,13 @@ def list_tags(project_id: int):
             "name": td.name,
             "method": td.method,
             "config": td.config,
+            "keyword_config": td.keyword_config or "",
             "model": td.model,
             "data_source": td.data_source or "combined",
+            "max_body_chars": td.max_body_chars or 3000,
+            "max_comments": td.max_comments or 30,
+            "max_comment_chars": td.max_comment_chars or 300,
+            "max_total_chars": td.max_total_chars or 9000,
             "total_tagged": total,
             "total_matched": matched,
             "created_at": str(td.created_at),
@@ -78,8 +93,13 @@ def create_tag(project_id: int, body: TagDefCreate):
         name=body.name,
         method=body.method,
         config=body.config,
+        keyword_config=body.keyword_config,
         model=body.model,
         data_source=body.data_source,
+        max_body_chars=body.max_body_chars,
+        max_comments=body.max_comments,
+        max_comment_chars=body.max_comment_chars,
+        max_total_chars=body.max_total_chars,
     )
     session.add(td)
     session.commit()
@@ -101,10 +121,20 @@ def update_tag(project_id: int, tag_id: int, body: TagDefUpdate):
         td.method = body.method
     if body.config is not None:
         td.config = body.config
+    if body.keyword_config is not None:
+        td.keyword_config = body.keyword_config
     if body.model is not None:
         td.model = body.model
     if body.data_source is not None:
         td.data_source = body.data_source
+    if body.max_body_chars is not None:
+        td.max_body_chars = body.max_body_chars
+    if body.max_comments is not None:
+        td.max_comments = body.max_comments
+    if body.max_comment_chars is not None:
+        td.max_comment_chars = body.max_comment_chars
+    if body.max_total_chars is not None:
+        td.max_total_chars = body.max_total_chars
     session.commit()
     session.close()
     return {"detail": "updated"}
@@ -126,12 +156,16 @@ def delete_tag(project_id: int, tag_id: int):
 # ── Run tagging ──────────────────────────────────────────────────────
 
 # In-memory progress tracking (simple, single-server)
+import threading as _threading
 _tag_progress: dict = {}  # tag_id -> {state, done, total, matched, errors}
+_tag_progress_lock = _threading.Lock()
 
 
 @router.post("/{project_id}/{tag_id}/run")
-def run_tag(project_id: int, tag_id: int, mode: str = "full"):
-    """Run (or re-run) tagging.  mode=full (delete existing, tag all) or continue (skip already tagged)."""
+def run_tag(project_id: int, tag_id: int, mode: str = "full", job_ids: str = "", max_workers: int = 8):
+    """Run (or re-run) tagging.  mode=full (delete existing, tag all) or continue (skip already tagged).
+    job_ids: comma-separated list of job IDs to scope tagging to specific datasets.
+    max_workers: number of parallel LLM threads (default 8)."""
     session = get_session()
     td = session.query(TagDefinition).filter_by(id=tag_id, project_id=project_id).first()
     if not td:
@@ -139,12 +173,16 @@ def run_tag(project_id: int, tag_id: int, mode: str = "full"):
         raise HTTPException(404, "Tag not found")
 
     data_source = td.data_source or "combined"
+    _job_id_list = [j.strip() for j in job_ids.split(",") if j.strip()] if job_ids else []
 
     if data_source == "fetched":
-        total = _count_fetched_items(project_id, session)
+        total = _count_fetched_items(project_id, session, job_id_list=_job_id_list or None)
     else:
-        job_ids = [j.id for j in session.query(ScrapeJob).filter_by(project_id=project_id).all()]
-        total = session.query(RawPost).filter(RawPost.scrape_job_id.in_(job_ids)).count() if job_ids else 0
+        if _job_id_list:
+            q_job_ids = _job_id_list
+        else:
+            q_job_ids = [j.id for j in session.query(ScrapeJob).filter_by(project_id=project_id).all()]
+        total = session.query(RawPost).filter(RawPost.scrape_job_id.in_(q_job_ids)).count() if q_job_ids else 0
 
     session.close()
 
@@ -153,7 +191,7 @@ def run_tag(project_id: int, tag_id: int, mode: str = "full"):
 
     _tag_progress[tag_id] = {"state": "running", "done": 0, "total": total, "matched": 0, "errors": 0}
 
-    bg = BgThread(target=_run_tagging_bg, args=(project_id, tag_id, mode), daemon=True)
+    bg = BgThread(target=_run_tagging_bg, args=(project_id, tag_id, mode, _job_id_list or None, max(1, max_workers)), daemon=True)
     bg.start()
     return {"detail": "started", "total": total, "mode": mode}
 
@@ -361,7 +399,7 @@ def get_thread_tags(project_id: int):
 
 # ── Background tagging worker ────────────────────────────────────────
 
-def _run_tagging_bg(project_id: int, tag_id: int, mode: str = "full"):
+def _run_tagging_bg(project_id: int, tag_id: int, mode: str = "full", job_id_list: list[str] = None, max_workers: int = 8):
     """Execute tagging in background thread."""
     try:
         session = get_session()
@@ -379,10 +417,21 @@ def _run_tagging_bg(project_id: int, tag_id: int, mode: str = "full"):
             session.commit()
 
         if data_source == "fetched":
-            posts = _load_fetched_items(project_id, session)
+            posts = _load_fetched_items(project_id, session, job_id_list=job_id_list)
         else:
-            job_ids = [j.id for j in session.query(ScrapeJob).filter_by(project_id=project_id).all()]
-            posts = session.query(RawPost).filter(RawPost.scrape_job_id.in_(job_ids)).all() if job_ids else []
+            if job_id_list:
+                q_job_ids = job_id_list
+            else:
+                q_job_ids = [j.id for j in session.query(ScrapeJob).filter_by(project_id=project_id).all()]
+            posts = session.query(RawPost).filter(RawPost.scrape_job_id.in_(q_job_ids)).all() if q_job_ids else []
+            # Deduplicate by raw_post_id (multiple datasets may reference overlapping posts)
+            seen_ids = set()
+            deduped = []
+            for p in posts:
+                if p.id not in seen_ids:
+                    seen_ids.add(p.id)
+                    deduped.append(p)
+            posts = deduped
 
         if mode == "continue":
             # Skip posts already tagged
@@ -400,10 +449,21 @@ def _run_tagging_bg(project_id: int, tag_id: int, mode: str = "full"):
 
         _tag_progress[tag_id]["total"] = len(posts)
 
+        text_params = {
+            "max_body_chars": td.max_body_chars or 3000,
+            "max_comments": td.max_comments or 30,
+            "max_comment_chars": td.max_comment_chars or 300,
+            "max_total_chars": td.max_total_chars or 9000,
+        }
+
         if td.method == "keyword":
-            _run_keyword_tagging(session, td, posts, data_source)
+            _run_keyword_tagging(session, td, posts, data_source, text_params=text_params)
+        elif td.method in ("prescreen", "supplemental", "both"):
+            _run_hybrid_tagging(session, td, posts, data_source,
+                                max_workers=max_workers, text_params=text_params)
         else:
-            _run_llm_tagging(session, td, posts, data_source)
+            _run_llm_tagging(session, td, posts, data_source, max_workers=max_workers,
+                             text_params=text_params)
 
         session.close()
         _tag_progress[tag_id]["state"] = "done"
@@ -414,34 +474,58 @@ def _run_tagging_bg(project_id: int, tag_id: int, mode: str = "full"):
 
 
 def _run_keyword_tagging(session, td: TagDefinition, posts: list, data_source: str = "combined",
-                         progress_offset: int = 0):
+                         progress_offset: int = 0, text_params: dict = None):
     """Tag threads by keyword/phrase matching."""
+    kw_config = td.config  # for keyword-only mode, keywords are in config
     try:
-        keywords = json_mod.loads(td.config) if td.config else []
+        keywords = json_mod.loads(kw_config) if kw_config else []
     except json_mod.JSONDecodeError:
-        keywords = [k.strip() for k in td.config.split(",") if k.strip()]
+        keywords = [k.strip() for k in kw_config.split(",") if k.strip()]
 
     patterns = [re.compile(re.escape(kw), re.IGNORECASE) for kw in keywords if kw]
 
+    tp = text_params or {}
     for i, post in enumerate(posts):
         # Use full thread text (body + comments) for keyword matching
-        text = _build_tag_thread_text(post, data_source)
+        text = _build_tag_thread_text(post, data_source, **tp)
         matched_kws = []
         for kw, pat in zip(keywords, patterns):
             if pat.search(text):
                 matched_kws.append(kw)
 
-        tt = ThreadTag(
-            tag_definition_id=td.id,
-            matched=len(matched_kws) > 0,
-            score=len(matched_kws) / max(len(keywords), 1),
-            reason=", ".join(matched_kws) if matched_kws else "",
-        )
-        if data_source == "fetched":
-            tt.source_url = post.get("url", "")
+        is_match = len(matched_kws) > 0
+        score = len(matched_kws) / max(len(keywords), 1)
+        reason = ", ".join(matched_kws) if matched_kws else ""
+
+        # Check for existing tag to avoid UNIQUE constraint violation
+        post_id = post.id if data_source != "fetched" else None
+        post_url = post.get("url", "") if data_source == "fetched" else ""
+        existing = None
+        if post_id:
+            existing = session.query(ThreadTag).filter_by(
+                raw_post_id=post_id, tag_definition_id=td.id
+            ).first()
+        elif post_url:
+            existing = session.query(ThreadTag).filter_by(
+                source_url=post_url, tag_definition_id=td.id
+            ).first()
+
+        if existing:
+            existing.matched = is_match
+            existing.score = score
+            existing.reason = reason
         else:
-            tt.raw_post_id = post.id
-        session.add(tt)
+            tt = ThreadTag(
+                tag_definition_id=td.id,
+                matched=is_match,
+                score=score,
+                reason=reason,
+            )
+            if data_source == "fetched":
+                tt.source_url = post_url
+            else:
+                tt.raw_post_id = post_id
+            session.add(tt)
 
         _tag_progress[td.id]["done"] = progress_offset + i + 1
         if matched_kws:
@@ -471,7 +555,7 @@ def _build_tag_system_prompt(user_prompt: str) -> str:
 
 
 def _run_llm_tagging(session, td: TagDefinition, posts: list, data_source: str = "combined",
-                     progress_offset: int = 0):
+                     progress_offset: int = 0, max_workers: int = 8, text_params: dict = None):
     """Tag threads using LLM classification. Feeds full thread content (body + comments)."""
     from ...llm.gpt_tools import get_client, parallel_run_gpt, parse_json_string
     from ...llm import gpt_config
@@ -491,13 +575,14 @@ def _run_llm_tagging(session, td: TagDefinition, posts: list, data_source: str =
 
     system_prompt = _build_tag_system_prompt(td.config)
 
+    tp = text_params or {}
     # Process in batches to show progress and avoid memory issues
     BATCH = 50
     for batch_start in range(0, len(posts), BATCH):
         batch = posts[batch_start:batch_start + BATCH]
         messages_list = []
         for post in batch:
-            user_text = _build_tag_thread_text(post, data_source)
+            user_text = _build_tag_thread_text(post, data_source, **tp)
             messages_list.append([
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_text},
@@ -505,7 +590,7 @@ def _run_llm_tagging(session, td: TagDefinition, posts: list, data_source: str =
 
         results = parallel_run_gpt(
             client=client, model_name=model, messages_list=messages_list,
-            response_type="json", max_tokens=500, max_workers=8,
+            response_type="json", max_tokens=500, max_workers=max_workers,
         )
 
         for post, result in zip(batch, results):
@@ -523,17 +608,36 @@ def _run_llm_tagging(session, td: TagDefinition, posts: list, data_source: str =
                 reason = f"parse_error: {str(e)[:200]}"
                 _tag_progress[td.id]["errors"] += 1
 
-            tt = ThreadTag(
-                tag_definition_id=td.id,
-                matched=is_match,
-                score=score,
-                reason=reason,
-            )
-            if data_source == "fetched":
-                tt.source_url = post.get("url", "")
+            # Check for existing tag to avoid UNIQUE constraint violation
+            post_id = post.id if data_source != "fetched" else None
+            post_url = post.get("url", "") if data_source == "fetched" else ""
+            existing = None
+            if post_id:
+                existing = session.query(ThreadTag).filter_by(
+                    raw_post_id=post_id, tag_definition_id=td.id
+                ).first()
+            elif post_url:
+                existing = session.query(ThreadTag).filter_by(
+                    source_url=post_url, tag_definition_id=td.id
+                ).first()
+
+            if existing:
+                # Update in place instead of inserting a duplicate
+                existing.matched = is_match
+                existing.score = score
+                existing.reason = reason
             else:
-                tt.raw_post_id = post.id
-            session.add(tt)
+                tt = ThreadTag(
+                    tag_definition_id=td.id,
+                    matched=is_match,
+                    score=score,
+                    reason=reason,
+                )
+                if data_source == "fetched":
+                    tt.source_url = post_url
+                else:
+                    tt.raw_post_id = post_id
+                session.add(tt)
 
             if is_match:
                 _tag_progress[td.id]["matched"] += 1
@@ -542,9 +646,171 @@ def _run_llm_tagging(session, td: TagDefinition, posts: list, data_source: str =
         _tag_progress[td.id]["done"] = progress_offset + min(batch_start + len(batch), len(posts))
 
 
+def _run_hybrid_tagging(session, td: TagDefinition, posts: list, data_source: str = "combined",
+                        max_workers: int = 8, text_params: dict = None):
+    """Hybrid tagging: combines keyword/regex matching with LLM classification.
+
+    Modes:
+      prescreen    — regex first; only send regex-positive posts to LLM. LLM decides final score.
+      supplemental — regex first; regex-positive posts are auto-kept (score 1).
+                     Regex-negative posts go to LLM for a second chance.
+      both         — run keyword AND LLM on all posts; both must agree to match.
+    """
+    from ...llm.gpt_tools import get_client, parallel_run_gpt, parse_json_string
+    from ...llm import gpt_config
+
+    tp = text_params or {}
+
+    # Parse keyword config (stored in keyword_config for hybrid modes)
+    kw_raw = td.keyword_config or ""
+    try:
+        keywords = json_mod.loads(kw_raw) if kw_raw else []
+    except json_mod.JSONDecodeError:
+        keywords = [k.strip() for k in kw_raw.split(",") if k.strip()]
+    patterns = [re.compile(re.escape(kw), re.IGNORECASE) for kw in keywords if kw]
+
+    # --- Phase 1: keyword matching on all posts ---
+    kw_results = {}  # index -> (bool, matched_kws)
+    for i, post in enumerate(posts):
+        text = _build_tag_thread_text(post, data_source, **tp)
+        matched_kws = [kw for kw, pat in zip(keywords, patterns) if pat.search(text)]
+        kw_results[i] = (len(matched_kws) > 0, matched_kws)
+
+    # --- Decide which posts need LLM ---
+    if td.method == "prescreen":
+        # Only regex-positive posts go to LLM
+        llm_indices = [i for i, (hit, _) in kw_results.items() if hit]
+    elif td.method == "supplemental":
+        # Only regex-negative posts go to LLM (regex-positive are auto-kept)
+        llm_indices = [i for i, (hit, _) in kw_results.items() if not hit]
+    else:  # "both"
+        # All posts go to LLM
+        llm_indices = list(range(len(posts)))
+
+    # --- Phase 2: LLM on selected posts ---
+    MODEL_MAP = {
+        "gpt-4.1": "azure_api",
+        "gpt-4.1-mini": "azure_api_mini",
+        "gpt-4.1-nano": "azure_api_nano",
+        "gpt-5-mini": "azure_api_5_mini",
+        "gpt-5.4-mini": "azure_api_5_4_mini",
+        "gpt-5.1": "azure_api_5",
+    }
+    config_attr = MODEL_MAP.get(td.model, "azure_api_nano")
+    api_config = getattr(gpt_config, config_attr)
+    client = get_client(api_config)
+    model = api_config["deployment"]
+    system_prompt = _build_tag_system_prompt(td.config)
+
+    llm_scores = {}  # index -> (score, reason)
+    BATCH = 50
+    for batch_start in range(0, len(llm_indices), BATCH):
+        batch_idx = llm_indices[batch_start:batch_start + BATCH]
+        messages_list = []
+        for idx in batch_idx:
+            user_text = _build_tag_thread_text(posts[idx], data_source, **tp)
+            messages_list.append([
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_text},
+            ])
+        results = parallel_run_gpt(
+            client=client, model_name=model, messages_list=messages_list,
+            response_type="json", max_tokens=500, max_workers=max_workers,
+        )
+        for idx, result in zip(batch_idx, results):
+            try:
+                parsed = parse_json_string(result) if isinstance(result, str) else result
+                if not isinstance(parsed, dict) or "score" not in parsed:
+                    raise ValueError(f"Unparseable response: {str(result)[:200]}")
+                raw_score = float(parsed["score"])
+                llm_scores[idx] = (1.0 if raw_score >= 0.5 else 0.0, "")
+            except Exception as e:
+                llm_scores[idx] = (-1.0, f"parse_error: {str(e)[:200]}")
+                _tag_progress[td.id]["errors"] += 1
+
+    # --- Phase 3: combine results and persist ---
+    for i, post in enumerate(posts):
+        kw_hit, matched_kws = kw_results[i]
+        kw_reason = ", ".join(matched_kws) if matched_kws else ""
+
+        if td.method == "prescreen":
+            if not kw_hit:
+                # Regex negative → skip LLM, discard
+                score, is_match, reason = 0.0, False, "regex:no_match"
+            else:
+                # Regex positive → use LLM result
+                llm_sc, llm_reason = llm_scores.get(i, (-1.0, "missing"))
+                score = llm_sc
+                is_match = score >= 1.0
+                reason = f"regex:[{kw_reason}] llm:{score}" + (f" {llm_reason}" if llm_reason else "")
+        elif td.method == "supplemental":
+            if kw_hit:
+                # Regex positive → auto-keep, skip LLM
+                score, is_match = 1.0, True
+                reason = f"regex:[{kw_reason}]"
+            else:
+                # Regex negative → use LLM as second chance
+                llm_sc, llm_reason = llm_scores.get(i, (-1.0, "missing"))
+                score = llm_sc
+                is_match = score >= 1.0
+                reason = f"llm:{score}" + (f" {llm_reason}" if llm_reason else "")
+        else:  # "both"
+            llm_sc, llm_reason = llm_scores.get(i, (-1.0, "missing"))
+            if kw_hit and llm_sc >= 1.0:
+                score, is_match = 1.0, True
+                reason = f"regex:[{kw_reason}] llm:1.0"
+            else:
+                score, is_match = 0.0, False
+                parts = []
+                parts.append(f"regex:{'[' + kw_reason + ']' if kw_hit else 'no_match'}")
+                parts.append(f"llm:{llm_sc}" + (f" {llm_reason}" if llm_reason else ""))
+                reason = " ".join(parts)
+
+        # Persist (upsert)
+        post_id = post.id if data_source != "fetched" else None
+        post_url = post.get("url", "") if data_source == "fetched" else ""
+        existing = None
+        if post_id:
+            existing = session.query(ThreadTag).filter_by(
+                raw_post_id=post_id, tag_definition_id=td.id
+            ).first()
+        elif post_url:
+            existing = session.query(ThreadTag).filter_by(
+                source_url=post_url, tag_definition_id=td.id
+            ).first()
+
+        if existing:
+            existing.matched = is_match
+            existing.score = score
+            existing.reason = reason
+        else:
+            tt = ThreadTag(
+                tag_definition_id=td.id,
+                matched=is_match,
+                score=score,
+                reason=reason,
+            )
+            if data_source == "fetched":
+                tt.source_url = post_url
+            else:
+                tt.raw_post_id = post_id
+            session.add(tt)
+
+        _tag_progress[td.id]["done"] = i + 1
+        if is_match:
+            _tag_progress[td.id]["matched"] += 1
+
+        if (i + 1) % 100 == 0:
+            session.commit()
+
+    session.commit()
+
+
 # ── Helpers for building thread text ─────────────────────────────────
 
-def _build_tag_thread_text(post, data_source: str, max_chars: int = 9000) -> str:
+def _build_tag_thread_text(post, data_source: str, max_total_chars: int = 9000,
+                           max_body_chars: int = 3000, max_comments: int = 30,
+                           max_comment_chars: int = 300) -> str:
     """Build full thread text (title + body + comments) for LLM tagging.
     Works with both RawPost objects (combined) and dicts (fetched)."""
     from pathlib import Path
@@ -566,22 +832,22 @@ def _build_tag_thread_text(post, data_source: str, max_chars: int = 9000) -> str
 
     parts = [f"Title: {title}"]
     if body:
-        parts.append(f"Body: {body[:3000]}")
+        parts.append(f"Body: {body[:max_body_chars]}")
     parts.append(f"Subreddit: {subreddit}")
     parts.append(f"Score: {score}  |  Comments: {num_comments}")
 
     if comments:
         comment_lines = []
-        for c in comments[:30]:
+        for c in comments[:max_comments]:
             cbody = ""
             if isinstance(c, dict):
                 cbody = str(c.get("body", "") or "").strip()
             if cbody:
-                comment_lines.append(f"- {cbody[:300]}")
+                comment_lines.append(f"- {cbody[:max_comment_chars]}")
         if comment_lines:
             parts.append(f"Comments ({len(comment_lines)}):\n" + "\n".join(comment_lines))
 
-    return "\n".join(parts)[:max_chars]
+    return "\n".join(parts)[:max_total_chars]
 
 
 def _load_rawpost_content(post) -> tuple[str, list]:
@@ -610,9 +876,16 @@ def _load_rawpost_content(post) -> tuple[str, list]:
 
 # ── Helpers for fetched data source ──────────────────────────────────
 
-def _count_fetched_items(project_id: int, session) -> int:
-    """Count total fetched items across all jobs for a project."""
-    jobs = session.query(ScrapeJob).filter_by(project_id=project_id).all()
+def _count_fetched_items(project_id: int, session, job_id: str = None, job_id_list: list[str] = None) -> int:
+    """Count total fetched items across jobs for a project (or specific jobs)."""
+    if job_id_list:
+        jobs = [session.query(ScrapeJob).get(jid) for jid in job_id_list]
+        jobs = [j for j in jobs if j and j.project_id == project_id]
+    elif job_id:
+        jobs = [session.query(ScrapeJob).get(job_id)]
+        jobs = [j for j in jobs if j and j.project_id == project_id]
+    else:
+        jobs = session.query(ScrapeJob).filter_by(project_id=project_id).all()
     total = 0
     for job in jobs:
         fp = staging_path(job.id, project_id) / "fetched.jsonl"
@@ -622,10 +895,17 @@ def _count_fetched_items(project_id: int, session) -> int:
     return total
 
 
-def _load_fetched_items(project_id: int, session) -> list[dict]:
-    """Load all fetched items from staging for all jobs in a project.
+def _load_fetched_items(project_id: int, session, job_id: str = None, job_id_list: list[str] = None) -> list[dict]:
+    """Load fetched items from staging for jobs in a project (or specific jobs).
     Returns list of dicts with url, title, body, subreddit, etc."""
-    jobs = session.query(ScrapeJob).filter_by(project_id=project_id).all()
+    if job_id_list:
+        jobs = [session.query(ScrapeJob).get(jid) for jid in job_id_list]
+        jobs = [j for j in jobs if j and j.project_id == project_id]
+    elif job_id:
+        jobs = [session.query(ScrapeJob).get(job_id)]
+        jobs = [j for j in jobs if j and j.project_id == project_id]
+    else:
+        jobs = session.query(ScrapeJob).filter_by(project_id=project_id).all()
     items = []
     seen_urls = set()
     for job in jobs:
@@ -674,7 +954,7 @@ def _enrich_fetched_results(items: list[dict], project_id: int) -> list[dict]:
 # ── Detached tagging ─────────────────────────────────────────────────
 
 @router.post("/{project_id}/{tag_id}/run-detached")
-def run_tag_detached(project_id: int, tag_id: int, mode: str = "full"):
+def run_tag_detached(project_id: int, tag_id: int, mode: str = "full", job_ids: str = "", max_workers: int = 8):
     """Launch tagging in a separate console window that survives tool restarts."""
     import subprocess, sys
     from pathlib import Path
@@ -692,6 +972,10 @@ def run_tag_detached(project_id: int, tag_id: int, mode: str = "full"):
     cmd = [python, script, str(project_id), str(tag_id)]
     if mode == "continue":
         cmd.append("--continue")
+    if job_ids:
+        cmd.extend(["--job-ids", job_ids])
+    if max_workers != 8:
+        cmd.extend(["--max-workers", str(max_workers)])
 
     creation_flags = 0
     if sys.platform == "win32":

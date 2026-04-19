@@ -491,14 +491,10 @@ def export_sentiment(
         if entity:
             entity_list = [entity]
         else:
-            entity_list = []
-            if project:
-                target = (project.target_company or "").strip()
-                if target:
-                    entity_list.append(target)
-                for c in (project.get_competitors() if project else []):
-                    if c and c not in entity_list:
-                        entity_list.append(c)
+            from .analysis import _build_entity_list_from_project, _discover_entities_from_data
+            entity_list = _build_entity_list_from_project(project)
+            if not entity_list:
+                entity_list = _discover_entities_from_data(session, run_id)
             if not entity_list:
                 raise HTTPException(400, "No entities found for this project")
 
@@ -863,15 +859,11 @@ def export_heatmap(
 
         # Build entity list
         entity_filter = [e.strip() for e in entities.split(",") if e.strip()] if entities else []
-        entity_list = []
-        target_entity = ""
-        if project:
-            target_entity = (project.target_company or "").strip()
-            if target_entity:
-                entity_list.append(target_entity)
-            for c in (project.get_competitors() if project else []):
-                if c and c not in entity_list:
-                    entity_list.append(c)
+        from .analysis import _build_entity_list_from_project, _discover_entities_from_data
+        entity_list = _build_entity_list_from_project(project)
+        target_entity = entity_list[0] if entity_list else ""
+        if not entity_list:
+            entity_list = _discover_entities_from_data(session, run_id)
         if entity_filter:
             entity_list = [e for e in entity_list if e in entity_filter] or entity_filter
 

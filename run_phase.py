@@ -100,7 +100,7 @@ def main():
                 project_id=project_id,
                 subreddits=config.get("subreddits", []),
                 search_queries=config.get("search_queries", []),
-                max_pages=config.get("max_pages", 5),
+                max_pages=config.get("max_pages", 40),
                 sort=config.get("sort", "new"),
                 time_filter=config.get("time_filter", "all"),
                 search_sort=config.get("search_sort", "relevance"),
@@ -126,7 +126,13 @@ def main():
                 fetch_full=args.full,
             )
             logger.info(f"Fetch complete: {fetched} threads fetched")
-            _finish(args.job_id, project_id, done_status, next_phase)
+            if args.full:
+                # Full Fetch: bypass filter/scrape/combine, write directly to DB
+                logger.info("Full Fetch mode — auto-combining all items into DB...")
+                from src.api.routes.jobs import _auto_combine_full_fetch
+                _auto_combine_full_fetch(args.job_id, project_id, logger)
+            else:
+                _finish(args.job_id, project_id, done_status, next_phase)
 
         elif args.phase == "filter":
             scraper = RedditScraper()

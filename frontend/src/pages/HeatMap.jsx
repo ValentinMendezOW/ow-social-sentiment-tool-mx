@@ -9,6 +9,7 @@ import api from '../api/client'
 import { downloadCSV } from '../utils/csvExport'
 import ExportHtmlButton from '../components/ExportHtmlButton'
 import VerifiedQuoteRenderer from '../utils/VerifiedQuoteRenderer'
+import useEntityOptions from '../utils/useEntityOptions'
 
 const { Text, Paragraph } = Typography
 const SENTIMENT_COLORS = { positive: 'green', negative: 'red', neutral: 'default', mixed: 'orange' }
@@ -22,19 +23,8 @@ export default function HeatMap() {
   const [metric, setMetric] = useState('avg_score')
   const [sourceLevel, setSourceLevel] = useState('all')
 
-  // Entity filter
-  const entityOptions = useMemo(() => {
-    if (!project) return []
-    const opts = []
-    if (project.target_company) opts.push(project.target_company)
-    if (project.competitors) {
-      const comps = typeof project.competitors === 'string'
-        ? project.competitors.split(',').map(s => s.trim()).filter(Boolean)
-        : Array.isArray(project.competitors) ? project.competitors : []
-      comps.forEach(c => { if (!opts.includes(c)) opts.push(c) })
-    }
-    return opts
-  }, [project])
+  // Entity filter — prefer project config, fall back to data discovery
+  const entityOptions = useEntityOptions(project, runId)
 
   const [selectedEntities, setSelectedEntities] = useState([])
   const [entityFilterAll, setEntityFilterAll] = useState(true)

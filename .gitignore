@@ -12,4 +12,12 @@ frontend/build/
 frontend/dist/
 *.sqlite
 *.db
+.api_pids
 old/
+
+# IDE
+.vscode/
+.idea/
+
+# Archives
+*.zip

@@ -326,9 +326,13 @@ class RedditScraper(BaseScraper):
                     src_track["after_param"] = after_param
                     manifest["search_tracking"] = search_tracking
                     write_manifest(job_id, manifest, project_id)
-                    logger.info(f"    {new_count} new (total: {len(existing_urls)})")
+                    logger.info(f"    {new_count} new, {len(post_divs)} on page (total: {len(existing_urls)})")
 
                     if not after_param:
+                        logger.info(f"  No more pages from Reddit for {src_label} (Reddit returned no 'next' link after page {page_num + 1})")
+                        break
+                    if len(post_divs) == 0:
+                        logger.info(f"  Empty page from Reddit for {src_label} — stopping pagination")
                         break
 
                 except Exception as e:
@@ -349,7 +353,14 @@ class RedditScraper(BaseScraper):
             manifest["search_tracking"] = search_tracking
             manifest["sources_completed"] = src_idx + 1
             write_manifest(job_id, manifest, project_id)
+            logger.info(f"  Source complete: {src_label} → {source_count} posts from this source")
 
+        total = len(existing_urls)
+        logger.info(f"Discovery finished: {total} total unique posts across {len(sources)} sources")
+        if total < (max_posts_per_search or 9999) * len(sources):
+            logger.info("  TIP: If fewer results than expected, Reddit's search index is limited. "
+                        "Try: different search_sort (e.g. 'new'), search_time_filter='all', "
+                        "or add more subreddits/queries to broaden coverage.")
         manifest["status"] = "discovered"
         manifest["phase"] = "preview"
         write_manifest(job_id, manifest, project_id)
