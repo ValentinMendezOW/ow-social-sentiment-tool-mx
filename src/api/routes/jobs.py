@@ -410,7 +410,7 @@ def _compute_data_capabilities(run_id: int, session=None) -> dict:
 
 def _cache_capabilities(run_id: int, session=None):
     """Compute and persist capabilities to the AnalysisRun row."""
-    from ...db.models import AnalysisRun
+    from ...db.models import AnalysisRun, RawPost
     close = False
     if session is None:
         session = get_session()
@@ -3362,7 +3362,7 @@ def _run_analysis(project_id: int, steps: list[str], run_id: int = None, use_llm
     """Run analysis steps sequentially with per-project logging."""
     import logging
     from ...analysis.sentiment import _build_project_context
-    from ...db.models import AnalysisRun
+    from ...db.models import AnalysisRun, RawPost
 
     # Set up per-project analysis log
     log_file = DATA_DIR / "logs" / f"analysis_{project_id}.log"
@@ -4810,10 +4810,9 @@ def meta_keyword_cleanup(req: MetaRequest):
             if comps:
                 domain_hint += f" and competitors: {', '.join(comps)}"
 
-        # Get the raw_post_ids in scope (either from an analysis run or whole project)
-        post_filter = Keyword.raw_post_id.in_(
-            session.query(RawPost.id).filter_by(project_id=req.project_id)
-        )
+        # Scope cleanup to the selected analysis run. RawPost has no project_id
+        # column; the run id is the reliable boundary for generated keywords.
+        post_filter = Keyword.analysis_run_id == req.run_id
 
         # Aggregate top words
         top_words = (
@@ -5095,9 +5094,21 @@ def meta_sentiment_cluster(req: SentimentClusterRequest):
                 {"role": "user", "content": stage1_prompt},
             ], response_type="json", max_tokens=100000)
             parsed1 = parse_json_string(raw1, client, model_name) if raw1 else {}
-            groups = parsed1.get("groups", []) if isinstance(parsed1, dict) else []
+            groups = []
+            if isinstance(parsed1, dict):
+                groups = (
+                    parsed1.get("groups")
+                    or parsed1.get("clusters")
+                    or parsed1.get("themes")
+                    or []
+                )
+            elif isinstance(parsed1, list):
+                groups = parsed1
             if not groups:
-                return {"groups": [], "item_count": len(filtered), "skipped": False, "error": "LLM returned no groups"}
+                groups = [{
+                    "name": "Negative Sentiment" if polarity == "low" else "Positive Sentiment",
+                    "item_ids": list(range(1, len(filtered) + 1)),
+                }]
 
             # If we sampled, assign remaining items to groups via a fast classification pass
             if len(filtered) > len(sample):
@@ -6042,7 +6053,7 @@ def meta_dimension_cells(req: DimensionCellMetaRequest):
                 if not name:
                     continue
                 for ent, sc, ev in _iter_dim_entries(dim):
-                    if sc == 0 or not ev:
+                    if (sc == 0 and not dim.get("relevant")) or not ev:
                         continue
                     if configured_set and ent not in configured_set:
                         continue
@@ -6769,7 +6780,7 @@ class HeatmapCellBatchRequest(BaseModel):
     entity_scope: str = "all"  # "all" = every entity, "target" = target company only
     target_entity: str = ""  # Override target entity (uses consolidated name if available)
     model: str = "gpt-5.4-mini"
-    x_mode: str = "consolidated_tags"
+    x_mode: str = "topics"
     max_workers: int = 6
 
 
@@ -6965,7 +6976,7 @@ def meta_heatmap_cells(req: HeatmapCellBatchRequest):
         logger.info(f"Heatmap cells: {len(messages_list)} cells queued for LLM ({len(entity_list)} entities)")
         for idx, (ent, top) in enumerate(cells_to_run):
             ev_count = len(cell_evidence[(ent, top)])
-            print(f"  [{idx+1}/{len(cells_to_run)}] {ent} × {top}  ({ev_count} evidence items)")
+            print(f"  [{idx+1}/{len(cells_to_run)}] {ent} x {top} ({ev_count} evidence items)")
 
         raw_results = parallel_run_gpt(
             client, deployment, messages_list,
@@ -7011,7 +7022,9 @@ def meta_heatmap_cells(req: HeatmapCellBatchRequest):
             }
             if parsed.get("positive_drivers") or parsed.get("negative_drivers"):
                 new_count += 1
-            print(f"  ✓ [{i+1}/{len(cells_to_run)}] {entity} × {topic} — {'+' if parsed.get('positive_drivers') else '✗'}pos {'+' if parsed.get('negative_drivers') else '✗'}neg")
+            pos_mark = "+" if parsed.get("positive_drivers") else "-"
+            neg_mark = "+" if parsed.get("negative_drivers") else "-"
+            print(f"  OK [{i+1}/{len(cells_to_run)}] {entity} x {topic} - {pos_mark}pos {neg_mark}neg")
 
         _save_heatmap_cell_cache(req.run_id, cache, req.source_level)
         print(f"\nHeatmap AI complete: {new_count} new, {cached_count} cached, {len(cell_evidence)} total")
@@ -7035,6 +7048,9 @@ class DimensionCellTagsRequest(BaseModel):
     max_workers: int = 6
     target_only: bool = False
     target_entity: str = ""  # Override target entity (uses consolidated name if available)
+
+
+@router.post("/meta-analysis/dimension-cell-tags")
 def meta_dimension_cell_tags(req: DimensionCellTagsRequest):
     """For every dimension x entity cell, tag each thread with 1-3 short topic labels.
 
@@ -7089,7 +7105,7 @@ def meta_dimension_cell_tags(req: DimensionCellTagsRequest):
                 if not name:
                     continue
                 for ent, sc, ev in _iter_dim_entries(dim):
-                    if sc == 0 or not ev:
+                    if (sc == 0 and not dim.get("relevant")) or not ev:
                         continue
                     if configured_set and ent not in configured_set:
                         continue
@@ -7140,6 +7156,23 @@ def meta_dimension_cell_tags(req: DimensionCellTagsRequest):
             max_workers=min(req.max_workers, len(messages_list)),
         )
 
+        def _extract_tag_rows(value):
+            if isinstance(value, list):
+                if any(isinstance(row, dict) for row in value):
+                    return value
+                return []
+            if isinstance(value, dict):
+                for key in ("tags", "posts", "results", "items"):
+                    rows = value.get(key)
+                    extracted = _extract_tag_rows(rows)
+                    if extracted:
+                        return extracted
+                for rows in value.values():
+                    extracted = _extract_tag_rows(rows)
+                    if extracted:
+                        return extracted
+            return []
+
         output = []
         for i, (dim_name, ent) in enumerate(cell_keys):
             raw = raw_results[i] if i < len(raw_results) else None
@@ -7148,14 +7181,9 @@ def meta_dimension_cell_tags(req: DimensionCellTagsRequest):
                 parsed = raw
             elif isinstance(raw, str) and raw.strip():
                 p = parse_json_string(raw, client, model_name)
-                if isinstance(p, list):
-                    parsed = p
+                parsed = _extract_tag_rows(p)
             elif isinstance(raw, dict) and "error" not in raw:
-                # Sometimes the LLM wraps in an object
-                for key in ("tags", "posts", "results", "items"):
-                    if isinstance(raw.get(key), list):
-                        parsed = raw[key]
-                        break
+                parsed = _extract_tag_rows(raw)
 
             # Build per-thread tag map
             thread_tags: dict[str, list[str]] = {}
@@ -7285,7 +7313,7 @@ def meta_dimension_pair_batch(req: DimensionPairBatchRequest):
                 dim_names.add(name)
                 ev_text = dim.get("evidence", "")
                 for ent, sc, _e in _iter_dimension_entries(dim):
-                    if sc == 0:
+                    if sc == 0 and not dim.get("relevant"):
                         continue
                     if ent == target or ent in competitors:
                         evidence_map.setdefault((name, ent), []).append(

@@ -101,7 +101,11 @@ export default function CoMention() {
   const [detailSort, setDetailSort] = useState('gap_desc')
 
   const selectedRun = runs?.find(r => r.id === runId)
-  const hasPipeline = selectedRun?.steps?.includes('pipeline') || false
+  const hasPipeline = (
+    selectedRun?.steps?.includes('pipeline') ||
+    (selectedRun?.capabilities?.entity_sentiment || 0) > 0 ||
+    (selectedRun?.capabilities?.has_post_entities || false)
+  )
   const useConsolidated = selectedRun?.has_consolidated_tags === 1
   const targetCompany = project?.target_company || ''
 

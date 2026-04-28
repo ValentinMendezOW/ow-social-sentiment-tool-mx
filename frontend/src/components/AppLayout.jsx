@@ -11,6 +11,7 @@ import { Outlet, useNavigate, useLocation } from 'react-router-dom'
 import TopicFilterSidebar from './TopicFilterSidebar'
 import HelpButton from './HelpButton'
 import api, { onConnectionChange, isConnected } from '../api/client'
+import { pickDefaultRun, sortCompletedRuns } from '../utils/runs'
 
 const { Header, Sider, Content } = Layout
 const { RangePicker } = DatePicker
@@ -77,15 +78,9 @@ export default function AppLayout() {
       .then(r => {
         const data = Array.isArray(r.data) ? r.data : []
         setRuns(data)
-        const done = data.filter(run => run.status === 'done')
-        // Keep saved runId if it exists in the list, otherwise default to latest
         const savedId = Number(localStorage.getItem('selectedRunId'))
-        if (savedId && done.some(run => run.id === savedId)) {
-          setRunId(savedId)
-        } else {
-          const latest = done.length > 0 ? done[done.length - 1] : null
-          setRunId(latest?.id || null)
-        }
+        const selected = pickDefaultRun(data, savedId)
+        setRunId(selected?.id || null)
       })
       .catch(() => { setRuns([]); setRunId(null) })
   }, [projectId])
@@ -119,9 +114,8 @@ export default function AppLayout() {
           placeholder="Analysis Run"
           allowClear
           disabled={!projectId}
-          options={runs.filter(r => r.status === 'done').map(r => ({
-            value: r.id, label: r.name,
-          }))}
+          options={sortCompletedRuns(runs)
+            .map(r => ({ value: r.id, label: r.name }))}
         />
         <div style={{ flex: 1 }} />
         <RangePicker

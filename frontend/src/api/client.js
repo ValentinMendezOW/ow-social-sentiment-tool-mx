@@ -1,7 +1,9 @@
 import axios from 'axios'
 
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '/api').replace(/\/+$/, '')
+
 const api = axios.create({
-  baseURL: '/api',
+  baseURL: API_BASE_URL,
   timeout: 60000,
 })
 
@@ -70,7 +72,7 @@ function _startHealthPing() {
   _healthInterval = setInterval(async () => {
     if (_connectionOk) return  // Only ping when disconnected
     try {
-      await axios.get('/api/health', { timeout: 5000 })
+      await axios.get(`${API_BASE_URL}/health`, { timeout: 5000 })
       _setConnected(true)
     } catch {
       // still disconnected

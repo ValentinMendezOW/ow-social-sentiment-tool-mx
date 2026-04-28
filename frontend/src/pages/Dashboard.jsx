@@ -11,6 +11,7 @@ import {
 import ReactECharts from 'echarts-for-react'
 import { useOutletContext } from 'react-router-dom'
 import api from '../api/client'
+import { findPreferredDefaultRun, sortCompletedRuns } from '../utils/runs'
 
 const { Text, Paragraph, Title } = Typography
 const { Panel } = Collapse
@@ -46,10 +47,11 @@ export default function Dashboard() {
     if (!projectId) return
     api.get('/jobs/analysis-runs', { params: { project_id: projectId } })
       .then(r => {
-        const list = (Array.isArray(r.data) ? r.data : []).filter(x => x.status === 'done')
+        const list = sortCompletedRuns(r.data)
         setRuns(list)
-        const latest = list.length > 0 ? list[list.length - 1] : null
-        setSelectedRunId(runId || latest?.id || null)
+        const contextRun = runId ? list.find(run => run.id === runId) : null
+        const preferred = findPreferredDefaultRun(list)
+        setSelectedRunId(contextRun?.id || preferred?.id || null)
       }).catch(() => setRuns([]))
   }, [projectId, runId])
 

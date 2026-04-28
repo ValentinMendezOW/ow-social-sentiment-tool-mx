@@ -4,10 +4,28 @@ Keywords are enriched with the post's sentiment context for heatmap net-sentimen
 """
 import logging
 import re
+import unicodedata
 from sklearn.feature_extraction.text import TfidfVectorizer
 from ..db.models import get_session, Keyword, RawPost, PostAnalysis
 
 logger = logging.getLogger(__name__)
+
+STOP_WORDS = {
+    "a", "al", "algo", "algun", "alguna", "algunas", "alguno", "algunos",
+    "alguien", "ante", "antes", "aqui", "asi", "aunque", "banco", "bancos",
+    "cada", "como", "con",
+    "contra", "cual", "cuando", "de", "del", "desde", "donde", "dos",
+    "el", "ella", "ellas", "ellos", "en", "entre", "era", "eres", "es",
+    "esa", "esas", "ese", "eso", "esos", "esta", "estan", "estar",
+    "este", "esto", "estos", "fue", "ha", "hacer", "hace", "hay", "la",
+    "las", "le", "les", "lo", "los", "mas", "me", "mi", "mis", "muy",
+    "hola", "mexico", "no", "nos", "o", "para", "pero", "por", "porque",
+    "puede", "puedo", "que", "se", "sera", "si", "sin", "sobre", "solo",
+    "son", "su", "sus", "te", "tener", "tengo", "todos", "tu", "un",
+    "una", "uno", "unos", "y", "ya", "yo",
+    "the", "and", "for", "with", "from", "that", "this", "you", "your",
+    "are", "was", "were", "have", "has", "had", "but", "not", "in",
+}
 
 
 def extract_keywords(project_id: int = None, max_words: int = 50, max_phrases: int = 30,
@@ -62,7 +80,7 @@ def extract_keywords(project_id: int = None, max_words: int = 50, max_phrases: i
 
     # Single-word TF-IDF
     word_vec = TfidfVectorizer(
-        max_features=max_words, stop_words="english",
+        max_features=max_words, stop_words=sorted(STOP_WORDS),
         min_df=min_df, max_df=max_df, ngram_range=(1, 1)
     )
     word_matrix = word_vec.fit_transform(texts)
@@ -70,7 +88,7 @@ def extract_keywords(project_id: int = None, max_words: int = 50, max_phrases: i
 
     # Phrase TF-IDF (2-3 grams)
     phrase_vec = TfidfVectorizer(
-        max_features=max_phrases, stop_words="english",
+        max_features=max_phrases, stop_words=sorted(STOP_WORDS),
         min_df=min_df, max_df=max_df, ngram_range=(2, 3)
     )
     phrase_matrix = phrase_vec.fit_transform(texts)
@@ -123,6 +141,8 @@ def extract_keywords(project_id: int = None, max_words: int = 50, max_phrases: i
 
 def _clean_text(text: str) -> str:
     """Basic text cleaning for TF-IDF."""
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
     text = re.sub(r"https?://\S+", "", text)
     text = re.sub(r"[^a-zA-Z0-9\s]", " ", text)
     text = re.sub(r"\s+", " ", text)

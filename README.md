@@ -10,6 +10,7 @@ An end-to-end tool for scraping social media, analyzing sentiment with LLMs, and
    - [Option A: End-User Setup (Zip Distribution)](#option-a-end-user-setup-zip-distribution)
    - [Option B: Local Developer Setup](#option-b-local-developer-setup)
    - [Option C: Cloud / Docker Deployment](#option-c-cloud--docker-deployment)
+   - [Option D: Vercel Frontend Deployment](#option-d-vercel-frontend-deployment)
 4. [Configuration](#configuration)
 5. [Project Structure](#project-structure)
 6. [Data Pipeline](#data-pipeline)
@@ -268,6 +269,30 @@ docker compose up -d --build
 git pull
 docker compose up --build -d  # Rebuilds and restarts, data volume is preserved
 ```
+
+### Option D: Vercel Frontend Deployment
+
+Use this option when Vercel hosts the React dashboard and the FastAPI backend runs separately with persistent storage, for example on a VM, Render, Railway, Fly.io, or Docker host.
+
+1. Push this repo to GitHub.
+2. In Vercel, import the GitHub repo.
+3. Vercel will read `vercel.json` from the repo root:
+   - install: `npm --prefix frontend ci`
+   - build: `npm --prefix frontend run build`
+   - output: `frontend/dist`
+4. Set this Vercel environment variable:
+
+   ```bash
+   VITE_API_BASE_URL=https://your-backend-domain.com/api
+   ```
+
+5. Make sure the backend `CORS_ORIGINS` includes the Vercel domain:
+
+   ```bash
+   CORS_ORIGINS=https://your-vercel-app.vercel.app
+   ```
+
+For local development, `VITE_API_BASE_URL` defaults to `/api`, so the Vite proxy in `frontend/vite.config.js` continues to use the local FastAPI server at `http://127.0.0.1:8000`.
 
 ---
 

@@ -2,7 +2,16 @@ import openai
 import json
 from tqdm import tqdm
 
+try:
+    import truststore
+    truststore.inject_into_ssl()
+except Exception:
+    pass
+
 def get_client(azure_api):
+    if azure_api.get("api_type") == "openai":
+        return openai.OpenAI(api_key=azure_api["api_key"])
+
     client = openai.AzureOpenAI(
         azure_endpoint = azure_api['api_base'],
         api_key = azure_api['api_key'],  
@@ -274,4 +283,3 @@ def parse_json_string(string, client=None, model_name=None):
                 return fixed_json
             else:
                 raise ValueError("Failed to fix JSON")
-    

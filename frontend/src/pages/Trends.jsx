@@ -47,7 +47,11 @@ export default function Trends() {
 
   // Run detection
   const selectedRun = runs?.find(r => r.id === runId)
-  const hasPipeline = selectedRun?.steps?.includes('pipeline') || false
+  const hasPipeline = (
+    selectedRun?.steps?.includes('pipeline') ||
+    (selectedRun?.capabilities?.sentiment || 0) > 0 ||
+    (selectedRun?.capabilities?.entity_sentiment || 0) > 0
+  )
   const hasConsolidated = selectedRun?.has_consolidated_tags || false
   const usePipeline = dataSource === 'pipeline' || (dataSource === 'auto' && hasPipeline)
 

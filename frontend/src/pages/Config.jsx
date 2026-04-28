@@ -14,6 +14,7 @@ import {
 } from '@ant-design/icons'
 import { useOutletContext } from 'react-router-dom'
 import api from '../api/client'
+import { findPreferredDefaultRun, sortCompletedRuns } from '../utils/runs'
 
 const { Text, Paragraph } = Typography
 const { Panel } = Collapse
@@ -54,7 +55,7 @@ function ProjectsTab({ projects, loadProjects, selectedProject, setSelectedProje
 
   const handleCreate = async (values) => {
     try {
-      await api.post('/projects/', {
+      await api.post('/projects', {
         name: values.name,
         description: values.description || '',
       })
@@ -418,7 +419,7 @@ function DataSourcesTab({ selectedProject, loadJobs }) {
     }
     setLoading(true)
     try {
-      await api.post('/jobs/', {
+      await api.post('/jobs', {
         project_id: selectedProject,
         source_type: 'reddit',
         source_subtype: cfg.subreddits.length > 0 ? 'subreddit' : 'search',
@@ -3727,7 +3728,7 @@ function AnalysisTab({ selectedProject, projects, loadProjects, jobs = [] }) {
   const loadTopics = useCallback(() => {
     if (!selectedProject) return
     setTopicsLoading(true)
-    api.get('/topics/', { params: { project_id: selectedProject } })
+    api.get('/topics', { params: { project_id: selectedProject } })
       .then(r => setTopics(Array.isArray(r.data) ? r.data : []))
       .catch(() => setTopics([]))
       .finally(() => setTopicsLoading(false))
@@ -3736,7 +3737,7 @@ function AnalysisTab({ selectedProject, projects, loadProjects, jobs = [] }) {
   const handleCreateTopic = async () => {
     if (!newTopic.name.trim()) { message.warning('Topic name is required'); return }
     try {
-      await api.post('/topics/', { project_id: selectedProject, ...newTopic })
+      await api.post('/topics', { project_id: selectedProject, ...newTopic })
       message.success('Topic created')
       setNewTopic({ name: '', group_name: '', description: '', rules_json: '' })
       setShowCreate(false)
@@ -5815,13 +5816,13 @@ function MetaAnalysisConfigTab({ selectedProject, contextProjectId, contextRunId
     if (!selectedProject) return
     api.get('/jobs/analysis-runs', { params: { project_id: selectedProject } })
       .then(r => {
-        const list = (Array.isArray(r.data) ? r.data : []).filter(x => x.status === 'done')
+        const list = sortCompletedRuns(r.data)
         setRuns(list)
         // If same project as dashboard, use the dashboard's selected run
         if (selectedProject === contextProjectId && contextRunId && list.some(x => x.id === contextRunId)) {
           setSelectedRunId(contextRunId)
         } else if (list.length > 0) {
-          setSelectedRunId(list[list.length - 1].id)
+          setSelectedRunId(findPreferredDefaultRun(list)?.id || null)
         }
       }).catch(() => setRuns([]))
   }, [selectedProject, contextProjectId, contextRunId])
@@ -7461,7 +7462,7 @@ export default function Config() {
   }, [])
 
   const loadProjects = () => {
-    api.get('/projects/').then(res => {
+    api.get('/projects').then(res => {
       setProjects(res.data)
       if (res.data.length > 0 && !selectedProject) setSelectedProject(res.data[0].id)
     }).catch(() => {})
@@ -7471,7 +7472,7 @@ export default function Config() {
 
   const loadJobs = useCallback(() => {
     const params = selectedProject ? { project_id: selectedProject } : {}
-    api.get('/jobs/', { params }).then(res => setJobs(res.data)).catch(() => {})
+    api.get('/jobs', { params }).then(res => setJobs(res.data)).catch(() => {})
   }, [selectedProject])
 
   useEffect(() => { loadProjects() }, [])

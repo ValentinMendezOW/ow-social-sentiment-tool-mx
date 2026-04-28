@@ -2898,6 +2898,16 @@ def _load_comention_rows(session, run_id, subreddits=None, topics=None):
     return rows
 
 
+def _normalize_comention_level(level: str | None) -> str:
+    """Normalize URL/query variants for co-mention granularity."""
+    value = (level or "post").strip().lower().replace(" ", "+")
+    if value in {"all", "thread+post", "post_comment", "post-comment"}:
+        return "post+comment"
+    if value not in {"thread", "post", "comment", "post+comment"}:
+        return "post"
+    return value
+
+
 @router.get("/pipeline-comention-subreddits")
 def pipeline_comention_subreddits(run_id: int = Query(...)):
     """List all subreddits that appear in entity_sentiment results for a run."""
@@ -2956,6 +2966,7 @@ def pipeline_comention_matrix(
     """
     session = get_session()
     try:
+        level = _normalize_comention_level(level)
         sub_list = [s.strip() for s in subreddits.split(",")] if subreddits else None
         topic_list = [t.strip() for t in topics.split(",")] if topics else None
         rows = _load_comention_rows(session, run_id, sub_list, topic_list)
@@ -3071,6 +3082,7 @@ def pipeline_comention_detail(
     """
     session = get_session()
     try:
+        level = _normalize_comention_level(level)
         sub_list = [s.strip() for s in subreddits.split(",")] if subreddits else None
         topic_list = [t.strip() for t in topics.split(",")] if topics else None
         rows = _load_comention_rows(session, run_id, sub_list, topic_list)
@@ -4673,7 +4685,7 @@ def dimension_summary(
                 if not name:
                     continue
                 for ent, sc, _ev in _iter_dimension_entries(dim):
-                    if sc == 0:
+                    if sc == 0 and not dim.get("relevant"):
                         continue  # skip irrelevant (score=0) entries
                     if configured_entities is not None and ent not in configured_entities:
                         continue
@@ -4783,7 +4795,7 @@ def dimension_threads(
                 # Build entity_scores from both schemas
                 entry_scores = {}
                 for ent_name, sc, ev in _iter_dimension_entries(dim):
-                    if sc == 0:
+                    if sc == 0 and not dim.get("relevant"):
                         continue
                     entry_scores[ent_name] = sc
                 if entity:
@@ -5451,7 +5463,7 @@ def dimension_pair_compare(req: DimensionPairCompareRequest):
                 url_id = row.source_url.rstrip("/").split("/")[-1] if row.source_url else ""
                 ev_text = dim.get("evidence", "")
                 for ent, sc, _e in _iter_dimension_entries(dim):
-                    if sc == 0:
+                    if sc == 0 and not dim.get("relevant"):
                         continue
                     snippet = f"[post:{url_id}] (score {sc:+.1f}) {ev_text[:300]}"
                     if ent == req.entity_a:
@@ -5808,9 +5820,20 @@ def insights_analyze(body: dict):
             )},
         ], response_type="json", max_tokens=256)
 
+        def _extract_schema_categories(value):
+            if isinstance(value, list):
+                return [str(v).strip() for v in value if str(v).strip()]
+            if isinstance(value, dict):
+                for key in ("categories", "keys", "schema", "items"):
+                    rows = value.get(key)
+                    if isinstance(rows, list):
+                        return [str(v).strip() for v in rows if str(v).strip()]
+            return []
+
         try:
-            categories = json_module.loads(schema_raw) if isinstance(schema_raw, str) else schema_raw
-            if not isinstance(categories, list) or not categories:
+            parsed_schema = parse_json_string(schema_raw, client, deployment) if isinstance(schema_raw, str) else schema_raw
+            categories = _extract_schema_categories(parsed_schema)
+            if not categories:
                 categories = ["intent", "theme", "key_claims"]
         except Exception:
             categories = ["intent", "theme", "key_claims"]
@@ -5949,7 +5972,7 @@ def insights_analyze(body: dict):
             filters_json=json_module.dumps(filters_data),
             schema_json=json_module.dumps(categories),
             result_json=json_module.dumps(final_result),
-            post_count=len(posts),
+            post_count=len(urls_list),
             model_used=model_name,
             status="done",
         )
@@ -5960,7 +5983,7 @@ def insights_analyze(body: dict):
             "id": ir.id,
             "categories": categories,
             "result": final_result,
-            "post_count": len(posts),
+            "post_count": len(urls_list),
             "created_at": str(ir.created_at),
         }
     except HTTPException:
@@ -6546,6 +6569,114 @@ def comparison_run_detail(comparison_run_id: int):
 
 # ---------- Pipeline Data Overview ----------
 
+def _classic_pipeline_overview(session, run_id: int):
+    """Fallback overview for runs produced by the classic PostAnalysis pipeline."""
+    run = session.query(AnalysisRun).get(run_id)
+    if not run:
+        return None
+
+    analyses = (
+        session.query(PostAnalysis)
+        .filter(
+            PostAnalysis.analysis_run_id == run_id,
+            PostAnalysis.project_id == run.project_id,
+        )
+        .all()
+    )
+    if not analyses:
+        return None
+
+    post_ids = sorted({pa.raw_post_id for pa in analyses if pa.raw_post_id})
+    posts = session.query(RawPost).filter(RawPost.id.in_(post_ids)).all() if post_ids else []
+
+    thread_keys = {(p.source_url or str(p.id)) for p in posts}
+    sub_counts = defaultdict(int)
+    daily = defaultdict(int)
+    dates = []
+    total_comments = 0
+    for p in posts:
+        if p.subreddit:
+            sub_counts[p.subreddit] += 1
+        if p.source_created_date:
+            day = str(p.source_created_date)[:10]
+            dates.append(day)
+            daily[day] += 1
+        total_comments += int(p.num_comments or 0)
+
+    sent_counts = defaultdict(int)
+    for pa in analyses:
+        label = (pa.sentiment_label or "neutral").strip().lower() or "neutral"
+        sent_counts[label] += 1
+
+    entity_data = defaultdict(lambda: {"count": 0, "pos": 0, "neg": 0, "neu": 0})
+    ent_rows = (
+        session.query(PostEntity)
+        .filter(
+            PostEntity.analysis_run_id == run_id,
+            PostEntity.project_id == run.project_id,
+        )
+        .all()
+    )
+    for ent in ent_rows:
+        name = (ent.canonical_name or ent.entity_name or "").strip()
+        if not name:
+            continue
+        entity_data[name]["count"] += 1
+        label = (ent.sentiment_toward or "neutral").strip().lower()
+        if label == "positive":
+            entity_data[name]["pos"] += 1
+        elif label == "negative":
+            entity_data[name]["neg"] += 1
+        else:
+            entity_data[name]["neu"] += 1
+
+    topic_rows = (
+        session.query(Topic.name, func.count(PostTopic.id))
+        .join(PostTopic, PostTopic.topic_id == Topic.id)
+        .filter(
+            Topic.project_id == run.project_id,
+            PostTopic.analysis_run_id == run_id,
+        )
+        .group_by(Topic.name)
+        .all()
+    )
+
+    return {
+        "total_threads": len(thread_keys),
+        "total_posts": len(analyses),
+        "total_comments": total_comments,
+        "date_range": {"min": min(dates) if dates else None, "max": max(dates) if dates else None},
+        "subreddits": sorted(
+            [{"name": s, "count": c} for s, c in sub_counts.items()],
+            key=lambda x: -x["count"],
+        ),
+        "entities": sorted(
+            [
+                {
+                    "name": name,
+                    "count": data["count"],
+                    "positive": data["pos"],
+                    "negative": data["neg"],
+                    "neutral": data["neu"],
+                }
+                for name, data in entity_data.items()
+            ],
+            key=lambda x: -x["count"],
+        )[:50],
+        "tags": sorted(
+            [{"name": name, "count": count} for name, count in topic_rows if name],
+            key=lambda x: -x["count"],
+        )[:50],
+        "sentiment_dist": [{"label": label, "count": count} for label, count in sent_counts.items()],
+        "daily_volume": sorted(
+            [{"date": day, "count": count} for day, count in daily.items()],
+            key=lambda x: x["date"],
+        ),
+        "has_consolidated_tags": False,
+        "source": "classic",
+    }
+
+
 @router.get("/pipeline-overview")
 def pipeline_overview(run_id: int = Query(...)):
     """Comprehensive macro-level overview of pipeline data for an analysis run.
@@ -6555,6 +6686,13 @@ def pipeline_overview(run_id: int = Query(...)):
     """
     session = get_session()
     try:
+        # Classic analysis runs store the same concepts in PostAnalysis/PostEntity/PostTopic.
+        # Prefer that source when present so the overview keeps accurate post/comment counts,
+        # even if compatibility ThreadAnalysisResult rows have been backfilled for pipeline pages.
+        fallback = _classic_pipeline_overview(session, run_id)
+        if fallback:
+            return fallback
+
         # Load all TARs for this run
         all_rows = session.query(ThreadAnalysisResult).filter_by(
             analysis_run_id=run_id
