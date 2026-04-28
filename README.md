@@ -21,6 +21,14 @@ An end-to-end tool for scraping social media, analyzing sentiment with LLMs, and
 
 ---
 
+> **DISCLAIMER — Experimental:** This tool is still somewhat fragile and
+> may encounter edge-cases or unexpected failures. Please treat it as
+> experimental software and report reproducible issues when you find them.
+>
+> Quick post-clone setup: copy `src/llm/gpt_config.example.py` to
+> `src/llm/gpt_config.py` and fill in your Azure OpenAI endpoint and key.
+> Never commit `src/llm/gpt_config.py`.
+
 ## Overview
 
 This tool provides a complete pipeline for competitive social media intelligence:

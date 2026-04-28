@@ -5,7 +5,7 @@ data/
 *.egg-info/
 dist/
 build/
-.env
+.env*
 node_modules/
 src/llm/gpt_config.py
 frontend/build/
@@ -21,3 +21,22 @@ old/
 
 # Archives
 *.zip
+
+# Common credential files and secret material
+credentials.json
+service_account.json
+google-credentials.json
+azure_credentials.json
+.azure/
+.aws/
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.secret
+*.enc
+id_rsa
+id_dsa
+id_ecdsa
+id_ed25519
