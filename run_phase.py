@@ -34,6 +34,21 @@ PHASE_STATUS = {
     "combine":  ("combining",   "done",       "done"),
 }
 
+
+def _reddit_market_filter_kwargs(config: dict) -> dict:
+    config = config or {}
+    return {
+        "subreddit_allowlist": config.get("subreddit_allowlist") or config.get("allowed_subreddits") or [],
+        "subreddit_blocklist": config.get("subreddit_blocklist") or config.get("blocked_subreddits") or [],
+        "market_keywords": config.get("market_keywords") or config.get("market_terms") or [],
+        "require_market_signal": bool(
+            config.get("require_market_signal")
+            or config.get("require_mx_signal")
+            or config.get("require_market_keyword")
+        ),
+    }
+
+
 # Status to fall back to on cancel/interrupt per phase
 CANCEL_STATUS = {
     "discover": "pending",
@@ -111,6 +126,7 @@ def main():
                 max_posts_per_search=config.get("max_posts_per_search", 0),
                 date_from=config.get("date_from", ""),
                 date_to=config.get("date_to", ""),
+                **_reddit_market_filter_kwargs(config),
             )
             logger.info(f"Discover complete: {count} threads discovered")
             _finish(args.job_id, project_id, done_status, next_phase,
@@ -130,7 +146,7 @@ def main():
                 # Full Fetch: bypass filter/scrape/combine, write directly to DB
                 logger.info("Full Fetch mode — auto-combining all items into DB...")
                 from src.api.routes.jobs import _auto_combine_full_fetch
-                _auto_combine_full_fetch(args.job_id, project_id, logger)
+                _auto_combine_full_fetch(args.job_id, project_id, logger, config)
             else:
                 _finish(args.job_id, project_id, done_status, next_phase)
 
@@ -166,6 +182,7 @@ def main():
                 job_id=args.job_id,
                 project_id=project_id,
                 confidence_threshold=config.get("relevance_threshold", 0.5),
+                **_reddit_market_filter_kwargs(config),
             )
             logger.info(f"Combine complete: {combined} posts written to DB")
             _finish(args.job_id, project_id, done_status, next_phase,

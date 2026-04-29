@@ -7,6 +7,7 @@ import json
 import hashlib
 import logging
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -157,8 +158,17 @@ def write_manifest(job_id: str, manifest: dict, project_id: int = None):
     """Write/update the manifest for a staging job."""
     manifest_path = staging_path(job_id, project_id) / "manifest.json"
     manifest["updated_at"] = datetime.now(timezone.utc).isoformat()
-    with open(manifest_path, "w", encoding="utf-8") as f:
-        json.dump(manifest, f, indent=2, ensure_ascii=False, default=str)
+    payload = json.dumps(manifest, indent=2, ensure_ascii=False, default=str)
+    last_error = None
+    for attempt in range(8):
+        try:
+            with open(manifest_path, "w", encoding="utf-8") as f:
+                f.write(payload)
+            return
+        except PermissionError as exc:
+            last_error = exc
+            time.sleep(0.1 * (attempt + 1))
+    raise last_error
 
 
 def reset_staging(job_id: str, project_id: int = None):

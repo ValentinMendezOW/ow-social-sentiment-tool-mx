@@ -21,8 +21,9 @@ export function isHeuristicRun(run) {
 
 export function findPreferredDefaultRun(runs = []) {
   const completed = sortCompletedRuns(runs)
+  const preferredName = PREFERRED_RUN_NAME.toLowerCase()
   return (
-    completed.find(run => String(run.name || '').toLowerCase() === PREFERRED_RUN_NAME.toLowerCase()) ||
+    completed.find(run => !isHeuristicRun(run) && String(run.name || '').toLowerCase().startsWith(preferredName)) ||
     completed.find(run => !isHeuristicRun(run)) ||
     completed[0] ||
     null
@@ -36,5 +37,6 @@ export function pickDefaultRun(runs = [], savedRunId = null) {
 
   if (!saved) return preferred
   if (preferred && isHeuristicRun(saved)) return preferred
+  if (preferred && runTimestamp(preferred) > runTimestamp(saved)) return preferred
   return saved
 }

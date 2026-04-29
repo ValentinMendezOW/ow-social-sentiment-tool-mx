@@ -2754,6 +2754,21 @@ def _load_job_config(job_id: str) -> dict:
         session.close()
 
 
+def _reddit_market_filter_kwargs(config: dict) -> dict:
+    """Forward optional market guard settings to Reddit scrape phases."""
+    config = config or {}
+    return {
+        "subreddit_allowlist": config.get("subreddit_allowlist") or config.get("allowed_subreddits") or [],
+        "subreddit_blocklist": config.get("subreddit_blocklist") or config.get("blocked_subreddits") or [],
+        "market_keywords": config.get("market_keywords") or config.get("market_terms") or [],
+        "require_market_signal": bool(
+            config.get("require_market_signal")
+            or config.get("require_mx_signal")
+            or config.get("require_market_keyword")
+        ),
+    }
+
+
 def _run_discover(job_id: str, source_type: str, config: dict, project_id: int = None):
     """Background task: run discovery phase."""
     from ...scraping.base import get_cancel_event, clear_cancel_event, CancelledError
@@ -2784,6 +2799,7 @@ def _run_discover(job_id: str, source_type: str, config: dict, project_id: int =
                 max_posts_per_search=config.get("max_posts_per_search", 0),
                 date_from=config.get("date_from", ""),
                 date_to=config.get("date_to", ""),
+                **_reddit_market_filter_kwargs(config),
             )
             jlog.info(f"Discovery complete: {count} threads found")
             _update_job_db(job_id, status="discovered", phase="preview", total_discovered=count)
@@ -2862,6 +2878,7 @@ def _run_incremental_discover(job_id: str, source_type: str, config: dict,
                 max_posts_per_search=config.get("max_posts_per_search", 0),
                 date_from=config.get("date_from", ""),
                 date_to=config.get("date_to", ""),
+                **_reddit_market_filter_kwargs(config),
             )
             jlog.info(f"Incremental discovery complete: {count} total threads")
             _restore_incremental_status(job_id, project_id, return_status,
@@ -3014,7 +3031,7 @@ def _run_incremental_all(job_id: str, project_id: int):
         if fetch_full:
             # Full Fetch: bypass filter/scrape, auto-combine all items
             jlog.info("Full Fetch mode — bypassing filter/scrape/combine, writing directly to DB...")
-            _auto_combine_full_fetch(job_id, project_id, jlog)
+            _auto_combine_full_fetch(job_id, project_id, jlog, config)
         else:
             # Filter
             _set_incr_all_phase("filtering", "filter")
@@ -3043,6 +3060,7 @@ def _run_incremental_all(job_id: str, project_id: int):
             combined = scraper4.combine(
                 job_id=job_id, project_id=project_id,
                 confidence_threshold=config.get("relevance_threshold", 0.5),
+                **_reddit_market_filter_kwargs(config),
             )
             jlog.info(f"Combine done: {combined} posts in DB")
             _set_incr_all_phase("done", "done")
@@ -3084,7 +3102,7 @@ def _run_preview(job_id: str, project_id: int = None):
         if fetch_full:
             # Full Fetch mode: bypass Filter, Scrape, Combine — go straight to done
             jlog.info("Full Fetch mode — bypassing filter/scrape/combine, writing directly to DB...")
-            _auto_combine_full_fetch(job_id, project_id, jlog)
+            _auto_combine_full_fetch(job_id, project_id, jlog, config)
         else:
             _update_job_db(job_id, status="fetched", phase="filter")
     except CancelledError:
@@ -3098,7 +3116,7 @@ def _run_preview(job_id: str, project_id: int = None):
         _cleanup_job_logger(job_id)
 
 
-def _auto_combine_full_fetch(job_id: str, project_id: int, jlog):
+def _auto_combine_full_fetch(job_id: str, project_id: int, jlog, config: dict = None):
     """After a full-fetch, skip filter/scrape and combine all fetched items
     directly into the DB + raw files."""
     from datetime import datetime, timezone as _tz
@@ -3158,7 +3176,8 @@ def _auto_combine_full_fetch(job_id: str, project_id: int, jlog):
     scraper = RedditScraper()
     combined = scraper.combine(
         job_id=job_id, project_id=project_id,
-        confidence_threshold=0,  # keep all — no filter was applied
+        confidence_threshold=0,
+        **_reddit_market_filter_kwargs(config or _load_job_config(job_id)),
     )
     jlog.info(f"Auto-combine complete: {combined} posts written to DB")
     _update_job_db(job_id, total_relevant=len(entries), total_scraped=combined,
@@ -3243,6 +3262,7 @@ def _run_combine(job_id: str, project_id: int = None):
         combined = scraper.combine(
             job_id=job_id, project_id=project_id,
             confidence_threshold=config.get("relevance_threshold", 0.5),
+            **_reddit_market_filter_kwargs(config),
         )
         jlog.info(f"Combine complete: {combined} posts written to DB")
         _update_job_db(job_id, total_scraped=combined, status="done", phase="done")
@@ -3425,6 +3445,8 @@ def _run_analysis(project_id: int, steps: list[str], run_id: int = None, use_llm
             ar.status = status
             if error:
                 ar.error_detail = error
+            elif status in ("running", "done"):
+                ar.error_detail = ""
             if status == "done":
                 ar.completed_at = datetime.now(timezone.utc)
             s.commit()
@@ -3544,6 +3566,8 @@ def _run_combined_analysis(
             ar.status = status
             if error:
                 ar.error_detail = error
+            elif status in ("running", "done"):
+                ar.error_detail = ""
             if status == "done":
                 ar.completed_at = datetime.now(timezone.utc)
             s.commit()
@@ -3732,10 +3756,28 @@ def _run_modular_pipeline(project_id: int, run_id: int, use_preview: bool = Fals
                         )
                         if os.path.exists(full_path):
                             with open(full_path, "r", encoding="utf-8") as f:
-                                raw_data = json_mod.load(f)
+                                raw_text = f.read().strip()
+                            raw_data = {}
+                            if raw_text:
+                                try:
+                                    raw_data = json_mod.loads(raw_text)
+                                except Exception:
+                                    raw_rows = [
+                                        json_mod.loads(line)
+                                        for line in raw_text.splitlines()
+                                        if line.strip()
+                                    ]
+                                    raw_data = next(
+                                        (
+                                            row for row in reversed(raw_rows)
+                                            if row.get("source_url") == post.source_url
+                                            or row.get("source_id") == (post.source_url or "").rstrip("/").split("/")[-1]
+                                        ),
+                                        raw_rows[-1] if raw_rows else {},
+                                    )
                             for c in raw_data.get("comments", []):
                                 comments.append(CommentInput(
-                                    comment_id=c.get("id", ""),
+                                    comment_id=c.get("comment_id", c.get("id", "")),
                                     parent_id=c.get("parent_id", ""),
                                     author=c.get("author", ""),
                                     body=c.get("body", ""),
@@ -3800,6 +3842,14 @@ def _run_modular_pipeline(project_id: int, run_id: int, use_preview: bool = Fals
                 thread_dates[t.thread_id] = t.created_date
         if thread_dates:
             dates_file = run_output_dir / "thread_dates.json"
+            if dates_file.exists():
+                try:
+                    existing_dates = json_mod.loads(dates_file.read_text(encoding="utf-8"))
+                    if isinstance(existing_dates, dict):
+                        existing_dates.update(thread_dates)
+                        thread_dates = existing_dates
+                except Exception:
+                    pass
             dates_file.write_text(json_mod.dumps(thread_dates), encoding="utf-8")
             plog.info(f"Persisted {len(thread_dates)} thread dates to {dates_file}")
 
@@ -3818,7 +3868,8 @@ def _run_modular_pipeline(project_id: int, run_id: int, use_preview: bool = Fals
         # ── Persist parsed ThreadOutputs to JSONL before DB storage ──
         outputs_file = run_output_dir / "thread_outputs.jsonl"
         try:
-            with open(outputs_file, "w", encoding="utf-8") as of:
+            mode = "a" if continue_run_id and outputs_file.exists() else "w"
+            with open(outputs_file, mode, encoding="utf-8") as of:
                 for out in outputs:
                     of.write(out.model_dump_json() + "\n")
             plog.info(f"Persisted {len(outputs)} parsed thread outputs to {outputs_file}")

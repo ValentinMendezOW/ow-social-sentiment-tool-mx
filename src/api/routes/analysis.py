@@ -97,6 +97,25 @@ def _run_filter(q, run_id, model=PostAnalysis):
     return q
 
 
+def _post_ids_for_run(session, run_id: Optional[int]) -> set[int] | None:
+    """Return raw post ids represented in a run, or None when no run is scoped."""
+    if not run_id:
+        return None
+    post_ids = {
+        r[0] for r in session.query(PostAnalysis.raw_post_id)
+        .filter(PostAnalysis.analysis_run_id == run_id)
+        .all()
+        if r[0]
+    }
+    post_ids.update(
+        r[0] for r in session.query(ThreadAnalysisResult.raw_post_id)
+        .filter(ThreadAnalysisResult.analysis_run_id == run_id)
+        .all()
+        if r[0]
+    )
+    return post_ids
+
+
 @router.get("/sentiment-distribution")
 def sentiment_distribution(
     project_id: int = Query(...),
@@ -2550,12 +2569,14 @@ def posts_filter_options(
     rid = _resolve_run_id(session, project_id, run_id)
     try:
         # Subreddits
-        sub_rows = (
+        run_post_ids = _post_ids_for_run(session, rid)
+        sub_q = (
             session.query(RawPost.subreddit, func.count(RawPost.id))
             .filter(RawPost.subreddit != "", RawPost.subreddit.isnot(None))
-            .group_by(RawPost.subreddit)
-            .all()
         )
+        if run_post_ids is not None:
+            sub_q = sub_q.filter(RawPost.id.in_(run_post_ids) if run_post_ids else RawPost.id == -1)
+        sub_rows = sub_q.group_by(RawPost.subreddit).all()
         subreddits = sorted(
             [{"name": s, "count": c} for s, c in sub_rows if s],
             key=lambda x: -x["count"]
@@ -2647,12 +2668,19 @@ def posts_filtered(
     """
     session = get_session()
     rid = _resolve_run_id(session, project_id, run_id)
+    run_post_ids = _post_ids_for_run(session, rid)
+    join_condition = (PostAnalysis.raw_post_id == RawPost.id) & (PostAnalysis.project_id == project_id)
+    if rid:
+        join_condition = join_condition & (PostAnalysis.analysis_run_id == rid)
     q = (
         session.query(RawPost, PostAnalysis)
-        .outerjoin(PostAnalysis, (PostAnalysis.raw_post_id == RawPost.id) & (PostAnalysis.project_id == project_id))
+        .outerjoin(PostAnalysis, join_condition)
     )
-    if rid:
-        q = q.filter((PostAnalysis.analysis_run_id == rid) | (PostAnalysis.id.is_(None)))
+    if run_post_ids is not None:
+        if run_post_ids:
+            q = q.filter(RawPost.id.in_(run_post_ids))
+        else:
+            q = q.filter(RawPost.id == -1)
 
     # Keyword text search
     if keyword:
@@ -2701,23 +2729,35 @@ def posts_filtered(
             Topic.project_id == project_id, Topic.name == topic_name
         ).first()
         if topic:
-            topic_post_ids = {r[0] for r in session.query(PostTopic.raw_post_id)
-                              .filter(PostTopic.topic_id == topic.id).all()}
+            topic_q = session.query(PostTopic.raw_post_id).filter(PostTopic.topic_id == topic.id)
+            if rid:
+                topic_q = topic_q.filter(PostTopic.analysis_run_id == rid)
+            topic_post_ids = {r[0] for r in topic_q.all()}
             q = q.filter(RawPost.id.in_(topic_post_ids))
 
     # Entity filter
     if entity_name:
-        ent_post_ids = {r[0] for r in session.query(PostEntity.raw_post_id)
-                        .filter(PostEntity.project_id == project_id,
-                                PostEntity.entity_name == entity_name).all()}
+        ent_q = session.query(PostEntity.raw_post_id).filter(
+            PostEntity.project_id == project_id,
+            PostEntity.entity_name == entity_name,
+        )
+        if rid:
+            ent_q = ent_q.filter(PostEntity.analysis_run_id == rid)
+        ent_post_ids = {r[0] for r in ent_q.all()}
         q = q.filter(RawPost.id.in_(ent_post_ids))
 
     # Word / phrase filter
     if word:
-        kw_ids = {r[0] for r in session.query(Keyword.raw_post_id).filter(Keyword.word == word).all()}
+        kw_q = session.query(Keyword.raw_post_id).filter(Keyword.word == word)
+        if rid:
+            kw_q = kw_q.filter(Keyword.analysis_run_id == rid)
+        kw_ids = {r[0] for r in kw_q.all()}
         q = q.filter(RawPost.id.in_(kw_ids))
     if phrase:
-        kp_ids = {r[0] for r in session.query(Keyword.raw_post_id).filter(Keyword.phrase == phrase).all()}
+        kp_q = session.query(Keyword.raw_post_id).filter(Keyword.phrase == phrase)
+        if rid:
+            kp_q = kp_q.filter(Keyword.analysis_run_id == rid)
+        kp_ids = {r[0] for r in kp_q.all()}
         q = q.filter(RawPost.id.in_(kp_ids))
 
     total = q.count()

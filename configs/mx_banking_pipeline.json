@@ -1,0 +1,157 @@
+{
+  "pipeline": "builtin",
+  "max_workers": 8,
+  "prompt_libraries": [
+    {
+      "id": "mx_market_scope",
+      "label": "Mexico market scope",
+      "content": "This project is limited to Mexico retail banking and fintech. Treat Santander as Santander Mexico. Compare only Mexican operations or products available to Mexican users. Ignore Spain, Argentina, Guatemala, Colombia, Chile, UK, US, and other-market contexts unless the source explicitly discusses use in Mexico."
+    },
+    {
+      "id": "mx_banking_terms",
+      "label": "Mexican banking terms",
+      "content": "Preserve Mexican banking language and signals: TDC, tarjeta de credito, debito, nomina, portabilidad, SPEI, CoDi, CAT, MSI, anualidad, cashback, puntos, aclaracion, cargos no reconocidos, CONDUSEF, Banxico, IPAB, SOFIPO, app bancaria, sucursal, cajero, rendimiento, cuenta, limite de credito, buro de credito."
+    }
+  ],
+  "analyses": [
+    {
+      "id": "mx_identification",
+      "type": "identification",
+      "enabled": true,
+      "config": {
+        "entities": [
+          "Santander Mexico",
+          "BBVA Mexico",
+          "Citibanamex",
+          "Banorte",
+          "HSBC Mexico",
+          "Scotiabank Mexico",
+          "Inbursa",
+          "Banco Azteca",
+          "Banregio",
+          "BanBajio",
+          "Bancoppel",
+          "Afirme",
+          "Nu Mexico",
+          "Plata Card",
+          "Revolut Mexico",
+          "Hey Banco",
+          "Klar",
+          "Stori",
+          "Mercado Pago",
+          "Uala Mexico",
+          "Bineo",
+          "DolarApp"
+        ],
+        "topics": [
+          "credit cards and rewards",
+          "fees and annual fees",
+          "customer service and claims",
+          "fraud and chargebacks",
+          "mobile app and digital experience",
+          "payroll and accounts",
+          "transfers and SPEI",
+          "savings yield",
+          "branch and ATM access"
+        ]
+      }
+    },
+    {
+      "id": "mx_sentiment",
+      "type": "sentiment",
+      "enabled": true,
+      "config": {}
+    },
+    {
+      "id": "mx_entity_sentiment",
+      "type": "entity_sentiment",
+      "enabled": true,
+      "config": {
+        "entity_sentiment_tags": [
+          "praise",
+          "complaint",
+          "comparison",
+          "switching intent",
+          "fees",
+          "app",
+          "service",
+          "fraud",
+          "rewards",
+          "yield"
+        ]
+      }
+    },
+    {
+      "id": "mx_topic_tagging",
+      "type": "topic_tagging",
+      "enabled": true,
+      "config": {
+        "topics": [
+          "Credit Cards and Rewards",
+          "Customer Service and Claims",
+          "Fraud and Security",
+          "Savings and Yield",
+          "Digital App Experience",
+          "Payroll and Accounts",
+          "Transfers and Payments",
+          "Bank Comparisons",
+          "Neobanks and Fintech",
+          "Branches and ATMs"
+        ]
+      }
+    },
+    {
+      "id": "mx_dimension",
+      "type": "dimension",
+      "enabled": true,
+      "config": {
+        "dimensions": [
+          {
+            "name": "Digital Experience",
+            "question": "How do users perceive each bank's app, digital onboarding, token, login, and online banking reliability?",
+            "guidance": "Score positive when users praise reliability, speed, UX, digital account opening, or controls. Score negative for app failures, poor UX, blocked access, or unresolved digital issues."
+          },
+          {
+            "name": "Customer Service and Claims",
+            "question": "How well does each bank resolve support requests, disputes, chargebacks, fraud claims, and branch/phone service needs?",
+            "guidance": "Focus on service quality, resolution speed, clarity, escalation, and trust in support channels."
+          },
+          {
+            "name": "Fees and Product Value",
+            "question": "How do users judge fees, annual fees, CAT, cashback, rewards, yields, and overall value for money?",
+            "guidance": "Score positive for transparent pricing, strong rewards, high yield, or waived fees. Score negative for high fees, low value, confusing charges, or poor reward economics."
+          },
+          {
+            "name": "Credit and Approval Experience",
+            "question": "How do users discuss credit card approvals, credit limits, bureau impact, MSI, and credit product suitability?",
+            "guidance": "Capture approval friction, low limits, upgrades, risk perception, and credit-building value."
+          },
+          {
+            "name": "Payments and Money Movement",
+            "question": "How do users perceive transfers, SPEI reliability, payments, payroll, deposits, withdrawals, and cash access?",
+            "guidance": "Score reliability, speed, limits, failed transfers, and convenience across digital and physical channels."
+          },
+          {
+            "name": "Trust and Security",
+            "question": "How much trust or concern do users express about fraud, security, institutional stability, and protection mechanisms?",
+            "guidance": "Include scams, unauthorized charges, account blocks, CONDUSEF/IPAB references, and perceived institutional trust."
+          }
+        ]
+      }
+    }
+  ],
+  "llm_groups": [
+    {
+      "id": 1,
+      "model": "gpt-5.4-mini",
+      "analyses": [
+        "mx_identification",
+        "mx_sentiment",
+        "mx_entity_sentiment",
+        "mx_topic_tagging",
+        "mx_dimension"
+      ]
+    }
+  ],
+  "prefilters": []
+}

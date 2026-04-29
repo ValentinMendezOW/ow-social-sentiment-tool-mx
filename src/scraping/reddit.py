@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import threading
+import unicodedata
 from datetime import datetime, timezone
 from urllib.parse import quote
 
@@ -24,6 +25,101 @@ logger = logging.getLogger(__name__)
 
 REDDIT_BASE = "https://old.reddit.com"
 REDDIT_JSON_BASE = "https://www.reddit.com"   # still used for thread .json fetches
+
+
+def _fold_text(value: str) -> str:
+    """Lowercase text and strip accents for robust Spanish/Mexico matching."""
+    text = unicodedata.normalize("NFKD", str(value or ""))
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    return text.casefold()
+
+
+def _normalize_subreddit(value: str) -> str:
+    value = str(value or "").strip()
+    if value.startswith("/r/"):
+        value = value[3:]
+    elif value.lower().startswith("r/"):
+        value = value[2:]
+    return value.strip().casefold()
+
+
+def _normalize_subreddit_set(values) -> set[str]:
+    if not values:
+        return set()
+    if isinstance(values, str):
+        values = [v.strip() for v in values.split(",")]
+    return {_normalize_subreddit(v) for v in values if str(v or "").strip()}
+
+
+def _normalize_term_list(values) -> list[str]:
+    if not values:
+        return []
+    if isinstance(values, str):
+        values = [v.strip() for v in values.split(",")]
+    return [_fold_text(v) for v in values if str(v or "").strip()]
+
+
+def _build_market_filter(
+    subreddit_allowlist=None,
+    subreddit_blocklist=None,
+    market_keywords=None,
+    require_market_signal=False,
+    kwargs=None,
+) -> dict:
+    kwargs = kwargs or {}
+    allow_values = (
+        subreddit_allowlist
+        or kwargs.get("allowed_subreddits")
+        or kwargs.get("subreddit_whitelist")
+        or []
+    )
+    block_values = (
+        subreddit_blocklist
+        or kwargs.get("blocked_subreddits")
+        or kwargs.get("subreddit_blacklist")
+        or []
+    )
+    keyword_values = (
+        market_keywords
+        or kwargs.get("market_terms")
+        or kwargs.get("required_terms")
+        or []
+    )
+    require_signal = bool(
+        require_market_signal
+        or kwargs.get("require_mx_signal")
+        or kwargs.get("require_market_keyword")
+    )
+    return {
+        "allow_subreddits": _normalize_subreddit_set(allow_values),
+        "block_subreddits": _normalize_subreddit_set(block_values),
+        "market_keywords": _normalize_term_list(keyword_values),
+        "require_market_signal": require_signal,
+    }
+
+
+def _passes_market_filter(item: dict, filters: dict) -> tuple[bool, str]:
+    sub = _normalize_subreddit(item.get("subreddit", ""))
+    allow = filters.get("allow_subreddits") or set()
+    block = filters.get("block_subreddits") or set()
+    terms = filters.get("market_keywords") or []
+
+    if block and sub in block:
+        return False, f"blocked subreddit: {item.get('subreddit', '')}"
+    if allow and sub not in allow:
+        return False, f"subreddit not in allowlist: {item.get('subreddit', '')}"
+    if filters.get("require_market_signal") and terms:
+        haystack = _fold_text(
+            " ".join([
+                item.get("title", ""),
+                item.get("snippet", ""),
+                item.get("body", ""),
+                item.get("subreddit", ""),
+            ])
+        )
+        if not any(term in haystack for term in terms):
+            return False, "missing market signal"
+    return True, ""
 
 
 class RedditScraper(BaseScraper):
@@ -46,6 +142,10 @@ class RedditScraper(BaseScraper):
                  cartesian_mode: bool = False,
                  max_posts_per_search: int = 0,
                  date_from: str = "", date_to: str = "",
+                 subreddit_allowlist: list[str] = None,
+                 subreddit_blocklist: list[str] = None,
+                 market_keywords: list[str] = None,
+                 require_market_signal: bool = False,
                  **kwargs) -> int:
         """
         Discover thread links from one or more subreddits/search queries.
@@ -58,6 +158,14 @@ class RedditScraper(BaseScraper):
         max_posts_per_search: if > 0, stop each individual search after this many posts.
         date_from/date_to: ISO date strings to filter threads by creation date.
         """
+        market_filter = _build_market_filter(
+            subreddit_allowlist=subreddit_allowlist,
+            subreddit_blocklist=subreddit_blocklist,
+            market_keywords=market_keywords,
+            require_market_signal=require_market_signal,
+            kwargs=kwargs,
+        )
+
         # Build source list from all inputs
         sub_list = []
         query_list = []
@@ -121,7 +229,10 @@ class RedditScraper(BaseScraper):
                            "min_score": min_score, "min_comments": min_comments,
                            "cartesian_mode": cartesian_mode,
                            "max_posts_per_search": max_posts_per_search,
-                           "date_from": date_from, "date_to": date_to},
+                           "date_from": date_from, "date_to": date_to,
+                           "subreddit_allowlist": sorted(market_filter["allow_subreddits"]),
+                           "subreddit_blocklist": sorted(market_filter["block_subreddits"]),
+                           "require_market_signal": market_filter["require_market_signal"]},
                 "status": "discovering",
                 "sources_completed": 0,
                 "pages_completed": 0,
@@ -296,13 +407,27 @@ class RedditScraper(BaseScraper):
                             if date_to_dt and created > date_to_dt:
                                 continue
 
+                        candidate_subreddit = (
+                            subreddit_name
+                            or source.get("subreddit")
+                            or (src_value if src_type == "subreddit" else "")
+                        )
+                        passes, reason = _passes_market_filter({
+                            "subreddit": candidate_subreddit,
+                            "title": title,
+                            "snippet": snippet,
+                        }, market_filter)
+                        if not passes:
+                            logger.debug("Skipping discovered Reddit result: %s", reason)
+                            continue
+
                         link = DiscoveredLink(
                             url=post_url,
                             title=title,
                             snippet=snippet,
                             score=score,
                             num_comments=num_comments,
-                            subreddit=subreddit_name or source.get("subreddit", src_value if src_type == "subreddit" else ""),
+                            subreddit=candidate_subreddit,
                             source_id=source_id,
                             source_created_date=created,
                         )
@@ -1095,7 +1220,12 @@ class RedditScraper(BaseScraper):
     # Phase D: Combine (merge all data → raw files + DB)
     # -------------------------------------------------------
     def combine(self, job_id: str, project_id: int = None,
-                confidence_threshold: float = 0.5, **kwargs) -> int:
+                confidence_threshold: float = 0.5,
+                subreddit_allowlist: list[str] = None,
+                subreddit_blocklist: list[str] = None,
+                market_keywords: list[str] = None,
+                require_market_signal: bool = False,
+                **kwargs) -> int:
         """Final combine step: merge filtered+fetched+scraped data into
         raw output files and the RawPost database table.
 
@@ -1103,6 +1233,14 @@ class RedditScraper(BaseScraper):
         user_override=True) are excluded from the final output.
         """
         from ..db.models import get_session, RawPost
+
+        market_filter = _build_market_filter(
+            subreddit_allowlist=subreddit_allowlist,
+            subreddit_blocklist=subreddit_blocklist,
+            market_keywords=market_keywords,
+            require_market_signal=require_market_signal,
+            kwargs=kwargs,
+        )
 
         sdir = staging_path(job_id, project_id)
         index_file = sdir / "filter_index.jsonl"
@@ -1139,6 +1277,11 @@ class RedditScraper(BaseScraper):
         for url in kept_urls:
             ft = fetched_map.get(url)
             if not ft:
+                continue
+
+            passes, reason = _passes_market_filter(ft, market_filter)
+            if not passes:
+                logger.info("Skipping filtered Reddit result during combine: %s (%s)", url, reason)
                 continue
 
             # Merge comments from fetched + scraped (union by comment_id, no duplicates)
@@ -1194,9 +1337,17 @@ class RedditScraper(BaseScraper):
             try:
                 existing = session.query(RawPost).filter_by(source_url=url).first()
                 if existing:
+                    existing.scrape_job_id = job_id
+                    existing.source_type = post.source_type
                     existing.scrape_status = post.scrape_status
                     existing.file_path = str(dest / "posts.jsonl")
+                    existing.title = post.title
                     existing.snippet = post.snippet
+                    existing.author = post.author
+                    existing.source_created_date = created
+                    existing.score = post.score
+                    existing.num_comments = post.num_comments
+                    existing.subreddit = sub
                 else:
                     db_post = RawPost(
                         scrape_job_id=job_id, source_type="reddit",

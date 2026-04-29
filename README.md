@@ -339,6 +339,26 @@ Projects are configured via the dashboard (`/config`) or CLI. Each project defin
 - **Aspect Categories** — custom dimensions for sentiment analysis (e.g., `customer_service`, `product`, `pricing`, `brand`)
 - **Analysis Guidance** — free-text instructions that contextualize LLM analysis
 
+### Mexico Banking Profile
+
+This repo includes a Mexico-specific Santander banking profile:
+
+- `configs/mx_banking_project.json` defines Santander Mexico, Mexican incumbent banks, relevant neobanks/fintechs, aliases, dimensions, and guidance.
+- `configs/mx_banking_reddit.json` expands Reddit discovery from the original small sample by searching more Mexico-focused subreddits for the April 28, 2025-April 28, 2026 window, using `search_time_filter: "all"`, `max_pages: 4`, and `max_posts_per_search: 75`.
+- `configs/mx_banking_pipeline.json` configures the LLM pipeline for entity sentiment, topic tagging, dimensions, and sentiment scoped to Mexican banking.
+- The Reddit profile uses `cartesian_mode: true` plus a `subreddit_allowlist`/`subreddit_blocklist` so global matches from Guatemala, Argentina, Spain, the UK, sports, etc. do not get mixed into the Mexico analysis.
+- The profile sets `fetch_full: false` so the LLM relevance filter runs before final combine. Full-fetch mode is still supported, but Mexico allowlist/blocklist guards are now enforced during combine too.
+
+Apply it to a local DB with:
+
+```bash
+python scripts/apply_mx_banking_profile.py --create-job
+```
+
+Then run the created job through Discover -> Fetch -> Filter -> Scrape -> Combine, and run analysis on that clean dataset.
+
+`data/` and SQLite DB files are intentionally gitignored. Push code/config to GitHub, but deploy persistent datasets through your backend/database environment rather than committing local scrape output.
+
 ---
 
 ## Project Structure
