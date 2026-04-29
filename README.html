@@ -279,17 +279,20 @@ social_sentiment_tool/
 <h3>6.1 LLM Credentials</h3>
 <p>Edit <code>src/llm/gpt_config.py</code> with your Azure OpenAI endpoint and key. This file is gitignored for security.</p>
 <div class="card">
-  <strong>Required deployments:</strong>
+  <strong>Config variables (not tied to specific models):</strong>
+  <p>The tool does <strong>not</strong> require specific GPT model versions. You can use any Azure OpenAI chat deployment (e.g., GPT-4.1-nano, GPT-5.4-mini, or future models). The config variable names are just labels — fill each with whichever deployment you have access to.</p>
   <table>
-    <tr><th>Config Variable</th><th>Model</th><th>Used For</th></tr>
-    <tr><td><code>azure_api</code></td><td>GPT-4.1</td><td>Topic discovery, category synthesis, overall summary</td></tr>
-    <tr><td><code>azure_api_mini</code></td><td>GPT-4.1-mini</td><td>Sentiment analysis, topic classification, thread summaries</td></tr>
-    <tr><td><code>azure_api_nano</code></td><td>GPT-4.1-nano</td><td>Relevance filtering (cheapest, used in bulk)</td></tr>
+    <tr><th>Config Variable</th><th>Purpose</th><th>Suggested Tier</th></tr>
+    <tr><td><code>azure_api</code></td><td>Heavier analysis tasks (topic discovery, summarization)</td><td>Any chat model</td></tr>
+    <tr><td><code>azure_api_mini</code></td><td>Sentiment analysis, topic classification, thread summaries</td><td>Any chat model</td></tr>
+    <tr><td><code>azure_api_nano</code></td><td>Relevance filtering (cheapest tier, used in bulk)</td><td>Any chat model (cheapest recommended)</td></tr>
+    <tr><td><code>azure_word_embedding</code></td><td>Text embeddings for semantic map</td><td><code>text-embedding-ada-002</code> or equivalent</td></tr>
   </table>
+  <p><strong>Tip:</strong> You can point all three chat variables at the same deployment if you only have one. The dashboard's model dropdowns are populated automatically from your config.</p>
 </div>
 
 <div class="warn">
-  <strong>⚠ gpt_config.py template:</strong> If you're setting up fresh, create <code>src/llm/gpt_config.py</code> with dicts named <code>azure_api</code>, <code>azure_api_mini</code>, and <code>azure_api_nano</code>. Each dict needs: <code>api_base</code>, <code>api_key</code>, <code>api_version</code>, <code>deployment</code>.
+  <strong>⚠ gpt_config.py template:</strong> If you're setting up fresh, copy <code>src/llm/gpt_config.template.py</code> to <code>src/llm/gpt_config.py</code> and fill in your Azure OpenAI endpoint, key, and deployment name. Each config dict needs: <code>api_base</code>, <code>api_key</code>, <code>api_version</code>, <code>deployment</code>.
 </div>
 
 <h3>6.2 Project Configuration</h3>

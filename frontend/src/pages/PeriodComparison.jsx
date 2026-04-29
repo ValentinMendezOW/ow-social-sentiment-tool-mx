@@ -5,6 +5,7 @@ import ReactECharts from 'echarts-for-react'
 import { useOutletContext } from 'react-router-dom'
 import api from '../api/client'
 import ExportHtmlButton from '../components/ExportHtmlButton'
+import useAvailableModels from '../utils/useAvailableModels'
 
 const { Text, Paragraph } = Typography
 const { TextArea } = Input
@@ -114,6 +115,7 @@ function RunBox({ run, defaultOpen }) {
 
 export default function PeriodComparison() {
   const { filters, projectId, runId, runs } = useOutletContext()
+  const { models: modelOpts, raw: modelNames } = useAvailableModels('gpt-5.4-mini')
   const [filterData, setFilterData] = useState({ items: [], subreddits: [], entities: [] })
   const [filterLoading, setFilterLoading] = useState(false)
 
@@ -133,6 +135,10 @@ export default function PeriodComparison() {
   const [prompt, setPrompt] = useState(DEFAULT_PROMPT)
   const [promptEditing, setPromptEditing] = useState(false)
   const [model, setModel] = useState('gpt-5.4-mini')
+
+  useEffect(() => {
+    if (modelNames.length && !modelNames.includes(model)) setModel(modelNames[0])
+  }, [modelNames, model])
 
   // Runs
   const [pastRuns, setPastRuns] = useState([])
@@ -307,14 +313,7 @@ export default function PeriodComparison() {
           extra={
             <Space>
               <Select size="small" value={model} onChange={setModel} style={{ width: 130 }}
-                options={[
-                  { value: 'gpt-4.1-nano', label: 'gpt-4.1-nano' },
-                  { value: 'gpt-4.1-mini', label: 'gpt-4.1-mini' },
-                  { value: 'gpt-4.1', label: 'gpt-4.1' },
-                  { value: 'gpt-5-mini', label: 'gpt-5-mini' },
-                  { value: 'gpt-5.4-mini', label: 'gpt-5.4-mini' },
-                  { value: 'gpt-5.1', label: 'gpt-5.1' },
-                ]} />
+                options={modelOpts} />
               <Button type="primary" icon={<ThunderboltOutlined />}
                 loading={analyzing} disabled={!runId || !canCompare}
                 onClick={runComparison}>

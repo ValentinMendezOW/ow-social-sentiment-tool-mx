@@ -8,6 +8,7 @@ import api from '../api/client'
 import { downloadCSV } from '../utils/csvExport'
 import ExportHtmlButton from '../components/ExportHtmlButton'
 import VerifiedQuoteRenderer from '../utils/VerifiedQuoteRenderer'
+import useAvailableModels from '../utils/useAvailableModels'
 
 const { Text, Paragraph } = Typography
 
@@ -35,6 +36,7 @@ function heatLabel(val, max) {
 
 export default function CoMention() {
   const { filters, projectId, runId, runs, project } = useOutletContext()
+  const { raw: availableModels } = useAvailableModels('gpt-5.4-mini')
   const [loading, setLoading] = useState(false)
   const [level, setLevel] = useState('post')
   const [matrixData, setMatrixData] = useState(null)
@@ -95,6 +97,12 @@ export default function CoMention() {
   const [pairChatTagIds, setPairChatTagIds] = useState([])
   const [chatRequestQuotes, setChatRequestQuotes] = useState(false)
   const [pairChatRequestQuotes, setPairChatRequestQuotes] = useState(false)
+
+  useEffect(() => {
+    if (!availableModels.length) return
+    if (!availableModels.includes(chatModel)) setChatModel(availableModels[0])
+    if (!availableModels.includes(pairChatModel)) setPairChatModel(availableModels[0])
+  }, [availableModels, chatModel, pairChatModel])
 
   // Detail thread topic filter + sort
   const [detailTopicFilter, setDetailTopicFilter] = useState(null)
@@ -484,7 +492,7 @@ export default function CoMention() {
                 <Text style={{ fontSize: 11 }}>Verify quotes</Text>
               </Checkbox>
               <Select size="small" value={chatModel} onChange={setChatModel} style={{ width: 130 }}
-                options={['gpt-4.1', 'gpt-4.1-mini', 'gpt-5-mini', 'gpt-5.4-mini', 'gpt-5.1'].map(m => ({ value: m, label: m }))} />
+                options={availableModels.map(m => ({ value: m, label: m }))} />
               {history.length > 0 && (
                 <Button size="small" icon={<HistoryOutlined />} onClick={() => setHistoryOpen(true)}>
                   History ({history.length})
@@ -562,7 +570,7 @@ export default function CoMention() {
                     <Text style={{ fontSize: 10 }}>Verify quotes</Text>
                   </Checkbox>
                   <Select size="small" value={pairChatModel} onChange={setPairChatModel} style={{ width: 120, fontSize: 11 }}
-                    options={['gpt-4.1', 'gpt-4.1-mini', 'gpt-5-mini', 'gpt-5.4-mini', 'gpt-5.1'].map(m => ({ value: m, label: m }))} />
+                    options={availableModels.map(m => ({ value: m, label: m }))} />
                 </Space>
               }>
               <div style={{ display: 'flex', gap: 8 }}>

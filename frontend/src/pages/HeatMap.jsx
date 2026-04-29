@@ -10,13 +10,15 @@ import { downloadCSV } from '../utils/csvExport'
 import ExportHtmlButton from '../components/ExportHtmlButton'
 import VerifiedQuoteRenderer from '../utils/VerifiedQuoteRenderer'
 import useEntityOptions from '../utils/useEntityOptions'
+import useAvailableModels from '../utils/useAvailableModels'
 
 const { Text, Paragraph } = Typography
 const SENTIMENT_COLORS = { positive: 'green', negative: 'red', neutral: 'default', mixed: 'orange' }
-const MODEL_OPTIONS = ['gpt-4.1-mini', 'gpt-5-mini', 'gpt-5.4-mini', 'gpt-5.1']
+// MODEL_OPTIONS populated dynamically from backend
 
 export default function HeatMap() {
   const { filters, projectId, runId, runs, project } = useOutletContext()
+  const { raw: MODEL_OPTIONS, defaultModel: defaultAIModel } = useAvailableModels('gpt-5.4-mini')
   const [loading, setLoading] = useState(false)
   const [data, setData] = useState({ x_axis: [], y_axis: [], matrix: [], metric: 'avg_score' })
   const [xMode, setXMode] = useState('consolidated_tags')
@@ -83,6 +85,12 @@ export default function HeatMap() {
   const [chatRequestQuotes, setChatRequestQuotes] = useState(false)
   const [chatHistory, setChatHistory] = useState([])
   const [chatHistoryOpen, setChatHistoryOpen] = useState(false)
+
+  useEffect(() => {
+    if (!MODEL_OPTIONS.length) return
+    if (!MODEL_OPTIONS.includes(insightModel)) setInsightModel(MODEL_OPTIONS[0])
+    if (!MODEL_OPTIONS.includes(chatModel)) setChatModel(MODEL_OPTIONS[0])
+  }, [MODEL_OPTIONS, insightModel, chatModel])
 
   // Thread detail drawer (RIGHT side)
   const [selectedThread, setSelectedThread] = useState(null)
@@ -163,13 +171,19 @@ export default function HeatMap() {
   useEffect(() => {
     if (!drawerOpen || !drawerEntity) return
     setDrawerPostsLoading(true)
-    const fp = { entity: drawerEntity }
-    if (xMode === 'words') fp.word = drawerTopic
-    else if (xMode === 'phrases') fp.phrase = drawerTopic
-    else fp.topic_name = drawerTopic
-    if (drawerSentimentFilter) fp.sentiment = drawerSentimentFilter
-    if (drawerKeyword) fp.keyword = drawerKeyword
-    fp.sort = drawerSort
+    const params = {
+      project_id: projectId,
+      run_id: runId,
+      entity: drawerEntity,
+      topic: drawerTopic,
+      x_mode: xMode,
+      source_level: sourceLevel,
+      page: drawerPage,
+      page_size: drawerPageSize,
+      sort_by: drawerSort,
+    }
+    if (drawerSentimentFilter) params.sentiment = drawerSentimentFilter
+    if (drawerKeyword) params.keyword = drawerKeyword
 
     const gf = {}
     if (filters.dateRange?.length === 2) {
@@ -177,12 +191,10 @@ export default function HeatMap() {
       gf.date_to = filters.dateRange[1].format('YYYY-MM-DD')
     }
 
-    api.get('/analysis/posts-filtered', {
-      params: { project_id: projectId, run_id: runId, page: drawerPage, page_size: drawerPageSize, ...fp, ...gf }
-    }).then(r => setDrawerPosts(r.data || { total: 0, posts: [] }))
+    api.get('/analysis/heatmap-cell-posts', { params: { ...params, ...gf } }).then(r => setDrawerPosts(r.data || { total: 0, posts: [] }))
       .catch(() => setDrawerPosts({ total: 0, posts: [] }))
       .finally(() => setDrawerPostsLoading(false))
-  }, [drawerOpen, drawerEntity, drawerTopic, drawerPage, drawerSort, drawerSentimentFilter, drawerKeyword])
+  }, [drawerOpen, drawerEntity, drawerTopic, drawerPage, drawerSort, drawerSentimentFilter, drawerKeyword, projectId, runId, xMode, sourceLevel, filters.dateRange])
 
   const generateInsight = (force = false) => {
     setInsightLoading(true)
@@ -268,7 +280,7 @@ export default function HeatMap() {
         formatter: p => {
           const v = p.value[2]
           const n = p.value[3] || 0
-          if (v === 0) return ''
+          if (v === 0 && n === 0) return ''
           return `${v}\n(${n})`
         },
         fontSize: 10,
@@ -507,6 +519,53 @@ export default function HeatMap() {
           )}
         </Card>
 
+        {/* AI Chat section */}
+        <Card size="small" style={{ marginBottom: 12, borderLeft: '3px solid #722ed1' }}
+          title={<span><RobotOutlined style={{ color: '#722ed1', marginRight: 6 }} />Ask AI about {drawerEntity} × {drawerTopic}</span>}
+          extra={<Space size={4}>
+            <Checkbox checked={chatRequestQuotes} onChange={e => setChatRequestQuotes(e.target.checked)}>
+              <span style={{ fontSize: 11 }}>Verify quotes</span>
+            </Checkbox>
+            <Select size="small" value={chatModel} onChange={setChatModel}
+              style={{ width: 120, fontSize: 11 }}
+              options={MODEL_OPTIONS.map(m => ({ value: m, label: m }))} />
+            {chatHistory.length > 0 && (
+              <Button size="small" type="text" icon={<HistoryOutlined />}
+                onClick={() => setChatHistoryOpen(true)}>
+                {chatHistory.length}
+              </Button>
+            )}
+          </Space>}
+        >
+          <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
+            <Input.TextArea
+              value={chatQuestion}
+              onChange={e => setChatQuestion(e.target.value)}
+              placeholder={`e.g. "What are common complaints about ${drawerEntity} for ${drawerTopic}?"`}
+              autoSize={{ minRows: 2, maxRows: 4 }}
+              style={{ flex: 1, fontSize: 12 }}
+              onPressEnter={e => { if (!e.shiftKey) { e.preventDefault(); handleChatSubmit() } }}
+            />
+            <Button type="primary" icon={<SendOutlined />}
+              loading={chatLoading} onClick={handleChatSubmit}
+              style={{ alignSelf: 'flex-end' }}>Ask</Button>
+          </div>
+          {chatResult && (
+            <div style={{ padding: 10, background: '#fafafa', borderRadius: 6, fontSize: 12 }}>
+              {chatResult.error ? (
+                <Text type="danger">{chatResult.error}</Text>
+              ) : (
+                <>
+                  {chatResult.excerpt_count != null && (
+                    <Tag style={{ marginBottom: 8, fontSize: 10 }}>{chatResult.excerpt_count} excerpts analyzed</Tag>
+                  )}
+                  <VerifiedQuoteRenderer text={chatResult.answer} />
+                </>
+              )}
+            </div>
+          )}
+        </Card>
+
         <Divider style={{ margin: '8px 0' }} />
 
         {/* Post filters */}
@@ -571,60 +630,6 @@ export default function HeatMap() {
               </Paragraph>
             ),
           }}
-        />
-
-        {/* AI Chat section */}
-        <Collapse size="small" style={{ marginTop: 12 }}
-          items={[{
-            key: 'ai-chat',
-            label: <span><SendOutlined style={{ marginRight: 6 }} />Ask AI about {drawerEntity} × {drawerTopic}</span>,
-            extra: chatHistory.length > 0 ? (
-              <Button size="small" type="text" icon={<HistoryOutlined />}
-                onClick={e => { e.stopPropagation(); setChatHistoryOpen(true) }}>
-                {chatHistory.length}
-              </Button>
-            ) : null,
-            children: (
-              <div>
-                <div style={{ marginBottom: 8 }}>
-                  <Checkbox checked={chatRequestQuotes} onChange={e => setChatRequestQuotes(e.target.checked)}>
-                    <span style={{ fontSize: 11 }}>Verify quotes</span>
-                  </Checkbox>
-                </div>
-                <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
-                  <Input.TextArea
-                    value={chatQuestion}
-                    onChange={e => setChatQuestion(e.target.value)}
-                    placeholder={`e.g. "What are common complaints about ${drawerEntity} for ${drawerTopic}?"`}
-                    autoSize={{ minRows: 2, maxRows: 4 }}
-                    style={{ flex: 1, fontSize: 12 }}
-                    onPressEnter={e => { if (!e.shiftKey) { e.preventDefault(); handleChatSubmit() } }}
-                  />
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                    <Select size="small" value={chatModel} onChange={setChatModel}
-                      style={{ width: 120, fontSize: 11 }}
-                      options={MODEL_OPTIONS.map(m => ({ value: m, label: m }))} />
-                    <Button type="primary" size="small" icon={<SendOutlined />}
-                      loading={chatLoading} onClick={handleChatSubmit}>Ask</Button>
-                  </div>
-                </div>
-                {chatResult && (
-                  <div style={{ padding: 10, background: '#fafafa', borderRadius: 6, fontSize: 12 }}>
-                    {chatResult.error ? (
-                      <Text type="danger">{chatResult.error}</Text>
-                    ) : (
-                      <>
-                        {chatResult.excerpt_count != null && (
-                          <Tag style={{ marginBottom: 8, fontSize: 10 }}>{chatResult.excerpt_count} excerpts analyzed</Tag>
-                        )}
-                        <VerifiedQuoteRenderer text={chatResult.answer} />
-                      </>
-                    )}
-                  </div>
-                )}
-              </div>
-            ),
-          }]}
         />
       </Drawer>
 

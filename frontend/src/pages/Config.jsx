@@ -15,6 +15,7 @@ import {
 import { useOutletContext } from 'react-router-dom'
 import api from '../api/client'
 import { findPreferredDefaultRun, sortCompletedRuns } from '../utils/runs'
+import useAvailableModels from '../utils/useAvailableModels'
 
 const { Text, Paragraph } = Typography
 const { Panel } = Collapse
@@ -3054,13 +3055,10 @@ const OUTPUT_STRUCTURE_HINTS = {
 }`,
 }
 
-const MODEL_OPTIONS = [
-  { value: 'gpt-5-mini', label: 'GPT-5-mini (default)' },
+// MODEL_OPTIONS is populated from the backend at runtime via useAvailableModels hook.
+// This fallback array is used only until the API responds.
+const MODEL_OPTIONS_FALLBACK = [
   { value: 'gpt-5.4-mini', label: 'GPT-5.4-mini' },
-  { value: 'gpt-4.1-mini', label: 'GPT-4.1-mini' },
-  { value: 'gpt-4.1', label: 'GPT-4.1' },
-  { value: 'gpt-4.1-nano', label: 'GPT-4.1-nano (fast)' },
-  { value: 'gpt-5.1', label: 'GPT-5.1 (best)' },
 ]
 
 const SENTIMENT_COLORS = { positive: 'green', negative: 'red', neutral: 'default', mixed: 'gold' }
@@ -3654,6 +3652,7 @@ function TopicTaggingResultView({ result }) {
 }
 
 function AnalysisTab({ selectedProject, projects, loadProjects, jobs = [] }) {
+  const { models: MODEL_OPTIONS } = useAvailableModels('gpt-5.4-mini')
   const [running, setRunning] = useState(false)
   const [steps, setSteps] = useState(['sentiment', 'keywords', 'topics', 'summarize'])
   const [guidance, setGuidance] = useState('')
@@ -4029,7 +4028,7 @@ function AnalysisTab({ selectedProject, projects, loadProjects, jobs = [] }) {
       const cfg = res.data || {}
       setPipelineConfig({
         analyses: cfg.analyses || [],
-        llm_groups: cfg.llm_groups || [{ id: 1, model: 'gpt-5-mini', analyses: [] }],
+        llm_groups: cfg.llm_groups || [{ id: 1, model: MODEL_OPTIONS[0]?.value || '', analyses: [] }],
         prefilters: cfg.prefilters || [],
         prompt_libraries: cfg.prompt_libraries || [],
         pipeline: cfg.pipeline || 'builtin',
@@ -4134,7 +4133,7 @@ function AnalysisTab({ selectedProject, projects, loadProjects, jobs = [] }) {
   const addGroup = () => {
     const maxId = Math.max(0, ...pipelineConfig.llm_groups.map(g => g.id))
     updatePipelineConfig({
-      llm_groups: [...pipelineConfig.llm_groups, { id: maxId + 1, model: 'gpt-5-mini', analyses: [] }],
+      llm_groups: [...pipelineConfig.llm_groups, { id: maxId + 1, model: MODEL_OPTIONS[0]?.value || '', analyses: [] }],
     })
   }
   const removeGroup = (gid) => {
@@ -4610,7 +4609,7 @@ function AnalysisTab({ selectedProject, projects, loadProjects, jobs = [] }) {
         {/* Run Controls */}
         <Divider style={{ margin: '12px 0' }} />
         <Space wrap>
-          <Tooltip title="Number of parallel LLM API calls per model group. Higher = faster analysis but may hit OpenAI rate limits. Each worker processes one thread at a time. For gpt-4.1-nano: 8-16 is safe. For larger models: 4-8. Cost is the same regardless of workers — only speed changes. Default: 8.">
+          <Tooltip title="Number of parallel LLM API calls per model group. Higher = faster analysis but may hit OpenAI rate limits. Each worker processes one thread at a time. For smaller/cheaper models: 8-16 is safe. For larger models: 4-8. Cost is the same regardless of workers — only speed changes. Default: 8.">
             <InputNumber size="small" min={1} max={20} style={{ width: 120 }}
               addonBefore="Workers" value={pipelineConfig.max_workers || 8}
               onChange={v => updatePipelineConfig({ max_workers: v || 8 })} />
@@ -5016,6 +5015,7 @@ function AnalysisTab({ selectedProject, projects, loadProjects, jobs = [] }) {
 // Tags Tab
 // =====================================================
 function TagsTab({ selectedProject, jobs = [] }) {
+  const { models: MODEL_OPTIONS } = useAvailableModels('gpt-5.4-mini')
   const [tags, setTags] = useState([])
   const [loading, setLoading] = useState(false)
   const [creating, setCreating] = useState(false)
@@ -5410,7 +5410,7 @@ function TagsTab({ selectedProject, jobs = [] }) {
         }
       >
         <Form form={form} layout="vertical"
-          initialValues={editTag || { method: 'llm', model: 'gpt-4.1-nano', data_source: 'combined',
+          initialValues={editTag || { method: 'llm', model: MODEL_OPTIONS[0]?.value || '', data_source: 'combined',
             max_body_chars: 3000, max_comments: 30, max_comment_chars: 300, max_total_chars: 9000 }}
           onFinish={editTag ? handleUpdate : handleCreate}
           key={editTag?.id || 'new'}
@@ -5471,7 +5471,7 @@ function TagsTab({ selectedProject, jobs = [] }) {
                         } style={{ fontFamily: 'Consolas, monospace', fontSize: 12 }} />
                       </Form.Item>
                       <Form.Item name="model" label="Model"
-                        tooltip="The OpenAI model used for LLM tagging. 'gpt-4.1-nano' = fastest and cheapest, good for simple classification. 'gpt-4.1-mini' = better reasoning on nuanced prompts. Larger models cost more per thread. All models see the same assembled thread text (limited by the Thread Text Parameters below). Default: gpt-4.1-nano.">
+                        tooltip="The LLM deployment used for tagging. Smaller/cheaper models are faster for simple classification. Larger models offer better reasoning on nuanced prompts. All models see the same assembled thread text (limited by the Thread Text Parameters below). Choose the cheapest model that suits your prompt.">
                         <Select options={MODEL_OPTIONS} />
                       </Form.Item>
                       <Button size="small" icon={<EyeOutlined />} onClick={previewPrompt}
@@ -5717,9 +5717,10 @@ function MetaAnalysisConfigTab({ selectedProject, contextProjectId, contextRunId
   const [kwResult, setKwResult] = useState(null)
 
   // LLM model & workers for meta-analysis
-  const [metaModel, setMetaModel] = useState('gpt-5.4-mini')
+  const { raw: fetchedModels, defaultModel: defaultMetaModel } = useAvailableModels()
+  const [metaModel, setMetaModel] = useState(null)
   const [metaWorkers, setMetaWorkers] = useState(6)
-  const [availableModels, setAvailableModels] = useState(['gpt-4.1', 'gpt-4.1-mini', 'gpt-4.1-nano', 'gpt-5-mini', 'gpt-5.4-mini', 'gpt-5.1'])
+  const availableModels = fetchedModels.length ? fetchedModels : []
 
   // Sentiment clustering
   const [clusterLoading, setClusterLoading] = useState(false)
@@ -5807,10 +5808,10 @@ function MetaAnalysisConfigTab({ selectedProject, contextProjectId, contextRunId
   }, [])
 
   useEffect(() => {
-    api.get('/jobs/meta-analysis/available-models').then(r => {
-      if (r.data?.models?.length) setAvailableModels(r.data.models)
-    }).catch(() => {})
-  }, [])
+    if (defaultMetaModel && (!metaModel || !availableModels.includes(metaModel))) {
+      setMetaModel(defaultMetaModel)
+    }
+  }, [availableModels, defaultMetaModel, metaModel])
 
   useEffect(() => {
     if (!selectedProject) return
@@ -6181,7 +6182,7 @@ function MetaAnalysisConfigTab({ selectedProject, contextProjectId, contextRunId
         }}>Refresh</Button>
       </Space>
       <Space style={{ marginBottom: 16 }}>
-        <Tooltip title="The OpenAI model used for all meta-analysis LLM calls (sentiment clustering, co-mention comparison, dimension analysis, etc.). Larger models produce better narratives but cost more. 'gpt-4.1-nano' is cheapest for initial testing. 'gpt-5.4-mini' or 'gpt-5-mini' are good for production quality. Default: gpt-5.4-mini.">
+        <Tooltip title="The LLM deployment used for all meta-analysis calls (sentiment clustering, co-mention comparison, dimension analysis, etc.). Larger models produce better narratives but cost more. Use the cheapest model for initial testing and a stronger model for production quality.">
           <Text type="secondary">LLM Model ⓘ:</Text>
         </Tooltip>
         <Select size="small" style={{ width: 160 }} value={metaModel} onChange={setMetaModel}

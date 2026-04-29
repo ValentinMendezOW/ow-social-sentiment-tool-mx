@@ -1091,6 +1091,158 @@ def get_heatmap_cell_chat_history(
         session.close()
 
 
+@router.get("/heatmap-cell-posts")
+def heatmap_cell_posts(
+    run_id: int = Query(...),
+    project_id: int = Query(...),
+    entity: str = Query(...),
+    topic: str = Query(...),
+    x_mode: str = Query("consolidated_tags"),
+    source_level: str = Query("all"),
+    sentiment: Optional[str] = Query(None),
+    keyword: Optional[str] = Query(None),
+    date_from: Optional[str] = Query(None),
+    date_to: Optional[str] = Query(None),
+    sort_by: Optional[str] = Query("date"),
+    sort_dir: Optional[str] = Query("desc"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(15, ge=1, le=100),
+):
+    """Return paginated posts for a specific heatmap cell (entity × topic).
+
+    Resolves matching source_urls by intersecting entity_sentiment and
+    topic_tagging ThreadAnalysisResult rows — the same logic used by the
+    heatmap itself — then joins back to RawPost + PostAnalysis.
+    """
+    session = get_session()
+    try:
+        # 1. entity_sentiment → urls with this entity
+        es_rows = session.query(ThreadAnalysisResult).filter_by(
+            analysis_run_id=run_id, analysis_type="entity_sentiment"
+        ).filter(
+            (ThreadAnalysisResult.error.is_(None)) | (ThreadAnalysisResult.error == "")
+        ).all()
+
+        level_filter = "thread" if source_level == "post" else source_level
+        entity_urls: set[str] = set()
+        for row in es_rows:
+            result = _safe_parse_result(row.result_json)
+            if not result:
+                continue
+            for it in result.get("items") or []:
+                st = it.get("source_type", "")
+                if source_level != "all" and st != level_filter:
+                    continue
+                if it.get("entity", "") == entity:
+                    entity_urls.add(row.source_url)
+
+        # 2. topic/keyword → urls with this topic
+        use_consolidated = x_mode == "consolidated_tags"
+        if x_mode in ("consolidated_tags", "topics"):
+            tt_rows = session.query(ThreadAnalysisResult).filter_by(
+                analysis_run_id=run_id, analysis_type="topic_tagging"
+            ).filter(
+                (ThreadAnalysisResult.error.is_(None)) | (ThreadAnalysisResult.error == "")
+            ).all()
+            topic_urls: set[str] = set()
+            for row in tt_rows:
+                res = _safe_parse_result(row.result_json)
+                if not res:
+                    continue
+                for it in res.get("items") or []:
+                    tag = (it.get("consolidated_tag") if use_consolidated else None) or it.get("tag", "")
+                    if tag == topic:
+                        topic_urls.add(row.source_url)
+                for fc in res.get("flagged_comments") or []:
+                    topics_list = (fc.get("consolidated_topics") if use_consolidated else None) or fc.get("topics", [])
+                    if topic in topics_list:
+                        topic_urls.add(row.source_url)
+        else:
+            is_phrase = x_mode == "phrases"
+            topic_urls = set()
+            if entity_urls:
+                rp_rows = session.query(RawPost.id, RawPost.source_url).filter(
+                    RawPost.source_url.in_(list(entity_urls))
+                ).all()
+                pid_to_url = {pid: surl for pid, surl in rp_rows}
+                all_pids = set(pid_to_url.keys())
+                if all_pids:
+                    if is_phrase:
+                        kw_rows = session.query(Keyword.raw_post_id, Keyword.phrase).filter(
+                            Keyword.is_phrase == True, Keyword.phrase == topic,
+                            Keyword.raw_post_id.in_(list(all_pids)),
+                        ).all()
+                    else:
+                        kw_rows = session.query(Keyword.raw_post_id, Keyword.word).filter(
+                            Keyword.is_phrase == False, Keyword.word == topic,
+                            Keyword.raw_post_id.in_(list(all_pids)),
+                        ).all()
+                    for pid, _ in kw_rows:
+                        surl = pid_to_url.get(pid)
+                        if surl:
+                            topic_urls.add(surl)
+
+        # 3. Intersect
+        matching_urls = entity_urls & topic_urls
+        if not matching_urls:
+            return {"total": 0, "page": page, "page_size": page_size, "posts": []}
+
+        # 4. Query RawPost + PostAnalysis for those URLs
+        q = (
+            session.query(RawPost, PostAnalysis)
+            .outerjoin(PostAnalysis, (PostAnalysis.raw_post_id == RawPost.id) & (PostAnalysis.project_id == project_id))
+            .filter(RawPost.source_url.in_(list(matching_urls)))
+        )
+        if run_id:
+            q = q.filter((PostAnalysis.analysis_run_id == run_id) | (PostAnalysis.id.is_(None)))
+        if sentiment:
+            q = q.filter(PostAnalysis.sentiment_label == sentiment)
+        if keyword:
+            q = q.filter(
+                (RawPost.title.ilike(f"%{keyword}%")) | (RawPost.snippet.ilike(f"%{keyword}%"))
+            )
+        if date_from:
+            q = q.filter(RawPost.source_created_date >= date_from)
+        if date_to:
+            q = q.filter(RawPost.source_created_date <= date_to)
+
+        total = q.count()
+        sort_map = {
+            "date": RawPost.source_created_date,
+            "score": RawPost.score,
+            "sentiment": PostAnalysis.sentiment_score,
+            "-sentiment": PostAnalysis.sentiment_score,
+        }
+        sort_col = sort_map.get(sort_by, RawPost.source_created_date)
+        order = sort_col.asc() if sort_by == "-sentiment" or sort_dir == "asc" else sort_col.desc()
+        results = q.order_by(order).offset((page - 1) * page_size).limit(page_size).all()
+
+        posts = []
+        for rp, pa in results:
+            post_data = {
+                "id": rp.id,
+                "title": rp.title,
+                "snippet": rp.snippet,
+                "author": rp.author,
+                "subreddit": rp.subreddit,
+                "source_url": rp.source_url,
+                "score": rp.score,
+                "num_comments": rp.num_comments,
+                "date": str(rp.source_created_date) if rp.source_created_date else "",
+            }
+            if pa:
+                post_data.update({
+                    "sentiment_label": pa.sentiment_label,
+                    "sentiment_score": pa.sentiment_score,
+                    "summary": pa.summary,
+                })
+            posts.append(post_data)
+
+        return {"total": total, "page": page, "page_size": page_size, "posts": posts}
+    finally:
+        session.close()
+
+
 @router.get("/summaries")
 def get_summaries_endpoint(
     project_id: int = Query(...),
@@ -1805,6 +1957,51 @@ def comention_drilldown(
     try:
         resolved_run_id = _resolve_run_id(session, project_id, run_id)
 
+        # --- Helper: build topic→raw_post_ids map from pipeline topic_tagging ---
+        # Shared by both parent filter resolution and current-layer fetch for "topics".
+        _pipeline_topic_map = None  # lazy-loaded
+
+        def _get_pipeline_topic_map():
+            nonlocal _pipeline_topic_map
+            if _pipeline_topic_map is not None:
+                return _pipeline_topic_map
+            _pipeline_topic_map = defaultdict(set)
+            if not resolved_run_id:
+                return _pipeline_topic_map
+            # Check if run has consolidated tags
+            ar = session.query(AnalysisRun).get(resolved_run_id)
+            use_cons = bool(ar and getattr(ar, "has_consolidated_tags", 0))
+            tt_rows = session.query(ThreadAnalysisResult).filter_by(
+                analysis_run_id=resolved_run_id, analysis_type="topic_tagging"
+            ).filter(
+                (ThreadAnalysisResult.error.is_(None)) | (ThreadAnalysisResult.error == "")
+            ).all()
+            # Map source_url → raw_post_id
+            url_to_rpid = {}
+            if tt_rows:
+                urls = list({r.source_url for r in tt_rows if r.source_url})
+                if urls:
+                    rp_rows = session.query(RawPost.id, RawPost.source_url).filter(
+                        RawPost.source_url.in_(urls)
+                    ).all()
+                    url_to_rpid = {u: pid for pid, u in rp_rows}
+            for row in tt_rows:
+                rpid = row.raw_post_id if row.raw_post_id and row.raw_post_id > 0 else url_to_rpid.get(row.source_url)
+                if not rpid:
+                    continue
+                res = _safe_parse_result(row.result_json)
+                if not res:
+                    continue
+                for it in res.get("items") or []:
+                    tag = (it.get("consolidated_tag") if use_cons else None) or it.get("tag", "")
+                    if tag:
+                        _pipeline_topic_map[tag].add(rpid)
+                for fc in res.get("flagged_comments") or []:
+                    fc_topics = (fc.get("consolidated_topics") if use_cons else None) or fc.get("topics", [])
+                    for t in fc_topics:
+                        _pipeline_topic_map[t].add(rpid)
+            return _pipeline_topic_map
+
         # Start with all post IDs, then narrow by parent filters
         base_post_ids = None
 
@@ -1866,8 +2063,13 @@ def comention_drilldown(
                 elif ftype == "phrases":
                     ids = {r[0] for r in session.query(Keyword.raw_post_id).filter(Keyword.phrase == fval).all()}
                 elif ftype == "topics":
-                    topic = session.query(Topic).filter(Topic.project_id == project_id, Topic.name == fval).first()
-                    ids = {r[0] for r in session.query(PostTopic.raw_post_id).filter(PostTopic.topic_id == topic.id).all()} if topic else set()
+                    # Prefer pipeline topic_tagging data; fall back to PostTopic table
+                    topic_map = _get_pipeline_topic_map()
+                    if fval in topic_map:
+                        ids = topic_map[fval]
+                    else:
+                        topic = session.query(Topic).filter(Topic.project_id == project_id, Topic.name == fval).first()
+                        ids = {r[0] for r in session.query(PostTopic.raw_post_id).filter(PostTopic.topic_id == topic.id).all()} if topic else set()
                 else:
                     continue
                 base_post_ids = ids if base_post_ids is None else base_post_ids & ids
@@ -1901,14 +2103,30 @@ def comention_drilldown(
                      for r in q.all() if not _is_useless_phrase(r[0])]
             items = items[:limit]
         else:  # topics
-            q = session.query(Topic.name, Topic.group_name, func.count(PostTopic.id).label("cnt")) \
-                .join(PostTopic, PostTopic.topic_id == Topic.id) \
-                .filter(Topic.project_id == project_id)
-            if base_post_ids is not None:
-                q = q.filter(PostTopic.raw_post_id.in_(base_post_ids))
-            q = q.group_by(Topic.name, Topic.group_name).having(func.count(PostTopic.id) >= min_count) \
-                .order_by(func.count(PostTopic.id).desc()).limit(limit)
-            items = [{"value": r[0], "group": r[1], "count": r[2], "type": "topics"} for r in q.all()]
+            # Prefer pipeline topic_tagging data; fall back to PostTopic table
+            topic_map = _get_pipeline_topic_map()
+            if topic_map:
+                # Count topics intersecting with base_post_ids
+                items = []
+                for tag, rpids in topic_map.items():
+                    if base_post_ids is not None:
+                        overlap = rpids & base_post_ids
+                    else:
+                        overlap = rpids
+                    if len(overlap) >= min_count:
+                        items.append({"value": tag, "count": len(overlap), "type": "topics"})
+                items.sort(key=lambda x: -x["count"])
+                items = items[:limit]
+            else:
+                # Fallback: legacy PostTopic table
+                q = session.query(Topic.name, Topic.group_name, func.count(PostTopic.id).label("cnt")) \
+                    .join(PostTopic, PostTopic.topic_id == Topic.id) \
+                    .filter(Topic.project_id == project_id)
+                if base_post_ids is not None:
+                    q = q.filter(PostTopic.raw_post_id.in_(base_post_ids))
+                q = q.group_by(Topic.name, Topic.group_name).having(func.count(PostTopic.id) >= min_count) \
+                    .order_by(func.count(PostTopic.id).desc()).limit(limit)
+                items = [{"value": r[0], "group": r[1], "count": r[2], "type": "topics"} for r in q.all()]
 
         return items
     finally:
@@ -2006,6 +2224,47 @@ def _resolve_comention_post_ids(session, project_id, run_id, filters, entity_nam
             base_post_ids = set()
 
     # Layer filters (words, phrases, topics)
+    # Build pipeline topic map lazily for "topics" filter resolution
+    _pipeline_topic_map = None
+    def _get_topic_map():
+        nonlocal _pipeline_topic_map
+        if _pipeline_topic_map is not None:
+            return _pipeline_topic_map
+        _pipeline_topic_map = defaultdict(set)
+        if not run_id:
+            return _pipeline_topic_map
+        ar = session.query(AnalysisRun).get(run_id)
+        use_cons = bool(ar and getattr(ar, "has_consolidated_tags", 0))
+        tt_rows = session.query(ThreadAnalysisResult).filter_by(
+            analysis_run_id=run_id, analysis_type="topic_tagging"
+        ).filter(
+            (ThreadAnalysisResult.error.is_(None)) | (ThreadAnalysisResult.error == "")
+        ).all()
+        url_to_rpid = {}
+        if tt_rows:
+            urls = list({r.source_url for r in tt_rows if r.source_url})
+            if urls:
+                rp_rows = session.query(RawPost.id, RawPost.source_url).filter(
+                    RawPost.source_url.in_(urls)
+                ).all()
+                url_to_rpid = {u: pid for pid, u in rp_rows}
+        for row in tt_rows:
+            rpid = row.raw_post_id if row.raw_post_id and row.raw_post_id > 0 else url_to_rpid.get(row.source_url)
+            if not rpid:
+                continue
+            res = _safe_parse_result(row.result_json)
+            if not res:
+                continue
+            for it in res.get("items") or []:
+                tag = (it.get("consolidated_tag") if use_cons else None) or it.get("tag", "")
+                if tag:
+                    _pipeline_topic_map[tag].add(rpid)
+            for fc in res.get("flagged_comments") or []:
+                fc_topics = (fc.get("consolidated_topics") if use_cons else None) or fc.get("topics", [])
+                for t in fc_topics:
+                    _pipeline_topic_map[t].add(rpid)
+        return _pipeline_topic_map
+
     for f in (filters or []):
         ftype = f.get("type", "")
         fval = f.get("value", "")
@@ -2014,8 +2273,13 @@ def _resolve_comention_post_ids(session, project_id, run_id, filters, entity_nam
         elif ftype == "phrases":
             ids = {r[0] for r in session.query(Keyword.raw_post_id).filter(Keyword.phrase == fval).all()}
         elif ftype == "topics":
-            topic = session.query(Topic).filter(Topic.project_id == project_id, Topic.name == fval).first()
-            ids = {r[0] for r in session.query(PostTopic.raw_post_id).filter(PostTopic.topic_id == topic.id).all()} if topic else set()
+            # Prefer pipeline topic_tagging data; fall back to PostTopic table
+            topic_map = _get_topic_map()
+            if fval in topic_map:
+                ids = topic_map[fval]
+            else:
+                topic = session.query(Topic).filter(Topic.project_id == project_id, Topic.name == fval).first()
+                ids = {r[0] for r in session.query(PostTopic.raw_post_id).filter(PostTopic.topic_id == topic.id).all()} if topic else set()
         else:
             continue
         base_post_ids = ids if base_post_ids is None else base_post_ids & ids
@@ -2062,48 +2326,48 @@ class CoMentionSummaryRequest(_BaseModelCM):
     topics: str | None = None
     model: str = "gpt-5.4-mini"
     force: bool = False
+    request_quotes: bool = False
+    question: str | None = None
 
 
 @router.post("/comention-summary")
 def create_comention_summary(req: CoMentionSummaryRequest):
     """Generate and persist an AI summary for a co-mention filter combination."""
     from ...llm.gpt_tools import get_client, run_gpt
-    from ...llm.gpt_config import (
-        azure_api, azure_api_mini, azure_api_nano,
-        azure_api_5_mini, azure_api_5_4_mini, azure_api_5,
-    )
+    from ..routes.jobs import _get_model_map
     from ...db.models import CoMentionSummary
+    import re as _re
 
-    model_map = {
-        "gpt-4.1": azure_api, "gpt-4.1-mini": azure_api_mini,
-        "gpt-4.1-nano": azure_api_nano, "gpt-5-mini": azure_api_5_mini,
-        "gpt-5.4-mini": azure_api_5_4_mini, "gpt-5.1": azure_api_5,
-    }
-    api_cfg = model_map.get(req.model, azure_api_5_4_mini)
+    model_map = _get_model_map()
+    api_cfg = model_map.get(req.model, list(model_map.values())[0] if model_map else {})
     client = get_client(api_cfg)
     model_name = api_cfg["deployment"]
 
+    # When a custom question is provided or quotes are requested,
+    # always force-generate (don't serve cached generic summary).
+    has_custom = bool(req.question and req.question.strip()) or req.request_quotes
     filters_key = _comention_filters_key(req.filters, req.entity)
 
     session = get_session()
     try:
-        # Check if already exists
-        existing = session.query(CoMentionSummary).filter_by(
-            analysis_run_id=req.run_id, filters_key=filters_key,
-        ).first()
-        if existing and not req.force:
-            return {
-                "id": existing.id,
-                "summary": existing.summary,
-                "post_count": existing.post_count,
-                "model_used": existing.model_used,
-                "filters_json": json_module.loads(existing.filters_json) if existing.filters_json else {},
-                "created_at": str(existing.created_at) if existing.created_at else None,
-                "cached": True,
-            }
-        if existing and req.force:
-            session.delete(existing)
-            session.flush()
+        # Check if already exists (skip cache when custom question/quotes)
+        if not has_custom:
+            existing = session.query(CoMentionSummary).filter_by(
+                analysis_run_id=req.run_id, filters_key=filters_key,
+            ).first()
+            if existing and not req.force:
+                return {
+                    "id": existing.id,
+                    "summary": existing.summary,
+                    "post_count": existing.post_count,
+                    "model_used": existing.model_used,
+                    "filters_json": json_module.loads(existing.filters_json) if existing.filters_json else {},
+                    "created_at": str(existing.created_at) if existing.created_at else None,
+                    "cached": True,
+                }
+            if existing and req.force:
+                session.delete(existing)
+                session.flush()
 
         # Resolve matching posts
         post_ids = _resolve_comention_post_ids(
@@ -2115,12 +2379,24 @@ def create_comention_summary(req: CoMentionSummaryRequest):
 
         # Load post content
         posts = session.query(RawPost).filter(RawPost.id.in_(post_ids)).all()
+
+        # Build thread cache + URL mapping for quote verification
+        thread_cache = None
+        url_id_to_url = {}
+        if req.request_quotes:
+            try:
+                thread_cache = _build_thread_index(req.project_id, session)
+            except Exception:
+                pass
+
         blocks = []
         for p in posts[:200]:
             sub = p.subreddit or ""
             title = (p.title or "")[:120]
-            body = (p.body or "")[:300]
-            blocks.append(f"[r/{sub}] {title}\n{body}")
+            body = (p.snippet or "")[:600]
+            url_id = (p.source_url or "").rstrip("/").split("/")[-1] if p.source_url else str(p.id)
+            url_id_to_url[url_id] = p.source_url or ""
+            blocks.append(f"[post:{url_id}] [r/{sub}] {title}\n{body}")
 
         # Build the filter description for the prompt
         desc_parts = []
@@ -2130,15 +2406,22 @@ def create_comention_summary(req: CoMentionSummaryRequest):
             desc_parts.append(f"entity: {req.entity}")
         filter_desc = " + ".join(desc_parts)
 
+        custom_question = (req.question or "").strip()
+        question_text = custom_question if custom_question else (
+            f"What are the main themes, sentiment patterns, and notable insights?"
+        )
+        quote_instructions = QUOTE_INSTRUCTION_BLOCK if req.request_quotes else ""
+
         system = (
             "You are a senior analyst summarizing social media discussions. "
             "Provide a structured, insightful summary of the recurring themes, sentiments, "
-            "and key points from these posts. Be specific with examples."
+            "and key points from these posts. Be specific and cite [post:ID] references."
         )
         user = (
-            f"Summarize the following {len(posts)} posts that co-mention: {filter_desc}\n\n"
-            f"What are the main themes, sentiment patterns, and notable insights?\n\n"
+            f"Analyze the following {len(posts)} posts that co-mention: {filter_desc}\n\n"
+            f"{question_text}\n\n"
             + "\n---\n".join(blocks[:200])
+            + quote_instructions
         )
 
         answer = run_gpt(client, model_name, [
@@ -2149,28 +2432,35 @@ def create_comention_summary(req: CoMentionSummaryRequest):
         if isinstance(answer, dict) and "error" in answer:
             raise HTTPException(status_code=500, detail=answer.get("error", "LLM error"))
 
-        # Persist
-        row = CoMentionSummary(
-            analysis_run_id=req.run_id,
-            project_id=req.project_id,
-            filters_key=filters_key,
-            filters_json=json_module.dumps(
-                {"filters": req.filters, "entity": req.entity}, ensure_ascii=False
-            ),
-            summary=answer or "",
-            post_count=len(posts),
-            model_used=req.model,
-        )
-        session.add(row)
-        session.commit()
+        # Verify quotes if requested
+        if req.request_quotes and answer and not answer.startswith("Error"):
+            def _norm_url(url):
+                return _re.sub(r'^https?://(old|www|new)\.reddit\.com', '', url).rstrip('/').lower()
+            answer = _verify_quotes_in_answer(answer, thread_cache, url_id_to_url, _norm_url)
+
+        # Persist (only generic summaries, not custom questions)
+        if not has_custom:
+            row = CoMentionSummary(
+                analysis_run_id=req.run_id,
+                project_id=req.project_id,
+                filters_key=filters_key,
+                filters_json=json_module.dumps(
+                    {"filters": req.filters, "entity": req.entity}, ensure_ascii=False
+                ),
+                summary=answer or "",
+                post_count=len(posts),
+                model_used=req.model,
+            )
+            session.add(row)
+            session.commit()
 
         return {
-            "id": row.id,
-            "summary": row.summary,
-            "post_count": row.post_count,
-            "model_used": row.model_used,
+            "id": 0,
+            "summary": answer or "",
+            "post_count": len(posts),
+            "model_used": req.model,
             "filters_json": {"filters": req.filters, "entity": req.entity},
-            "created_at": str(row.created_at) if row.created_at else None,
+            "created_at": None,
             "cached": False,
         }
     except HTTPException:
@@ -2178,6 +2468,74 @@ def create_comention_summary(req: CoMentionSummaryRequest):
     except Exception as e:
         session.rollback()
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        session.close()
+
+
+@router.get("/comention-drilldown-posts")
+def comention_drilldown_posts(
+    project_id: int = Query(...),
+    run_id: Optional[int] = Query(None),
+    filters: Optional[str] = Query(None, description="JSON array of {type, value} from selected layers"),
+    entity_name: Optional[str] = Query(None),
+    subreddits: Optional[str] = Query(None),
+    topics_filter: Optional[str] = Query(None, alias="topics"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=100),
+    sort_by: str = Query("date"),
+):
+    """Paginated posts for a co-mention drilldown intersection."""
+    session = get_session()
+    try:
+        parsed_filters = []
+        if filters:
+            try:
+                parsed_filters = json_module.loads(filters)
+            except Exception:
+                pass
+
+        post_ids = _resolve_comention_post_ids(
+            session, project_id, run_id,
+            parsed_filters, entity_name, subreddits, topics_filter,
+        )
+        if not post_ids:
+            return {"total": 0, "page": page, "page_size": page_size, "posts": []}
+
+        q = (
+            session.query(RawPost, PostAnalysis)
+            .outerjoin(PostAnalysis, (PostAnalysis.raw_post_id == RawPost.id) & (PostAnalysis.project_id == project_id))
+            .filter(RawPost.id.in_(post_ids))
+        )
+        if run_id:
+            q = q.filter((PostAnalysis.analysis_run_id == run_id) | (PostAnalysis.id.is_(None)))
+
+        total = q.count()
+        sort_map = {
+            "date": RawPost.source_created_date,
+            "score": RawPost.score,
+            "sentiment": PostAnalysis.sentiment_score,
+        }
+        sort_col = sort_map.get(sort_by, RawPost.source_created_date)
+        results = q.order_by(sort_col.desc()).offset((page - 1) * page_size).limit(page_size).all()
+
+        posts = []
+        for rp, pa in results:
+            d = {
+                "id": rp.id,
+                "title": rp.title,
+                "snippet": (rp.snippet or "")[:200],
+                "subreddit": rp.subreddit,
+                "source_url": rp.source_url,
+                "score": rp.score,
+                "num_comments": rp.num_comments,
+                "date": str(rp.source_created_date) if rp.source_created_date else "",
+            }
+            if pa:
+                d["sentiment_label"] = pa.sentiment_label
+                d["sentiment_score"] = pa.sentiment_score
+            posts.append(d)
+
+        return {"total": total, "page": page, "page_size": page_size, "posts": posts}
     finally:
         session.close()
 

@@ -3,6 +3,7 @@ import { Card, Spin, Tag, Button, Select, Input, Radio, Space, Checkbox, Typogra
 import { ThunderboltOutlined, SearchOutlined, ClearOutlined, EditOutlined, EyeOutlined, DownOutlined, RightOutlined, UnorderedListOutlined } from '@ant-design/icons'
 import { useOutletContext } from 'react-router-dom'
 import api from '../api/client'
+import useAvailableModels from '../utils/useAvailableModels'
 import ExportHtmlButton from '../components/ExportHtmlButton'
 
 const { Text, Paragraph } = Typography
@@ -166,6 +167,7 @@ function RunBox({ run, defaultOpen }) {
 
 export default function Insights() {
   const { filters, projectId, runId, runs } = useOutletContext()
+  const { models: modelOpts, raw: modelNames } = useAvailableModels('gpt-5.4-mini')
   const [filterData, setFilterData] = useState({ subreddits: [], topics: [], entities: [] })
   const [filterLoading, setFilterLoading] = useState(false)
 
@@ -181,6 +183,10 @@ export default function Insights() {
   const [prompt, setPrompt] = useState(DEFAULT_PROMPT)
   const [promptEditing, setPromptEditing] = useState(false)
   const [model, setModel] = useState('gpt-5.4-mini')
+
+  useEffect(() => {
+    if (modelNames.length && !modelNames.includes(model)) setModel(modelNames[0])
+  }, [modelNames, model])
 
   // Runs
   const [pastRuns, setPastRuns] = useState([])
@@ -415,14 +421,7 @@ export default function Insights() {
           extra={
             <Space>
               <Select size="small" value={model} onChange={setModel} style={{ width: 140 }}
-                options={[
-                  { value: 'gpt-4.1-nano', label: 'gpt-4.1-nano' },
-                  { value: 'gpt-4.1-mini', label: 'gpt-4.1-mini' },
-                  { value: 'gpt-4.1', label: 'gpt-4.1' },
-                  { value: 'gpt-5-mini', label: 'gpt-5-mini' },
-                  { value: 'gpt-5.4-mini', label: 'gpt-5.4-mini' },
-                  { value: 'gpt-5.1', label: 'gpt-5.1' },
-                ]} />
+                options={modelOpts} />
               <Button type="primary" icon={<ThunderboltOutlined />}
                 loading={analyzing} disabled={!runId}
                 onClick={runAnalysis}>

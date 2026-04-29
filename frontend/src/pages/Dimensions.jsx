@@ -8,6 +8,7 @@ import ReactMarkdown from 'react-markdown'
 import api from '../api/client'
 import ExportHtmlButton from '../components/ExportHtmlButton'
 import VerifiedQuoteRenderer from '../utils/VerifiedQuoteRenderer'
+import useAvailableModels from '../utils/useAvailableModels'
 
 const { Text, Title } = Typography
 
@@ -37,13 +38,14 @@ function pctColor(pct, type) {
   return '#999'
 }
 
-const MODEL_OPTIONS = ['gpt-4.1', 'gpt-4.1-mini', 'gpt-5-mini', 'gpt-5.4-mini', 'gpt-5.1']
+// MODEL_OPTIONS populated dynamically from backend
 const round1 = v => Math.round(v * 10) / 10
 // Strip [post:...] citation references from AI summary text
 const stripCitations = s => s ? s.replace(/\s*\[post:[^\]]*\]/g, '').trim() : ''
 
 export default function Dimensions() {
   const { projectId, runId, project } = useOutletContext()
+  const { models: MODEL_OPTIONS, defaultModel: defaultAIModel } = useAvailableModels('gpt-5.4-mini')
   const [loading, setLoading] = useState(false)
   const [data, setData] = useState(null)
   const [metric, setMetric] = useState('avg')  // avg | pct_positive | pct_negative
@@ -120,6 +122,15 @@ export default function Dimensions() {
   const [pairModel, setPairModel] = useState('gpt-5.4-mini')
   const [pairLoading, setPairLoading] = useState(false)
   const [pairComparisons, setPairComparisons] = useState([]) // all persisted comparisons
+  const [pairHistoryOpen, setPairHistoryOpen] = useState(false)
+
+  useEffect(() => {
+    const modelValues = MODEL_OPTIONS.map(m => m.value)
+    if (!modelValues.length) return
+    if (!modelValues.includes(chatModel)) setChatModel(modelValues[0])
+    if (!modelValues.includes(cellChatModel)) setCellChatModel(modelValues[0])
+    if (!modelValues.includes(pairModel)) setPairModel(modelValues[0])
+  }, [MODEL_OPTIONS, chatModel, cellChatModel, pairModel])
 
   const targetCompany = project?.target_company || ''
 
@@ -554,10 +565,12 @@ export default function Dimensions() {
             <Card size="small" title="Entity Pair Comparison" style={{ marginBottom: 16 }}
               extra={<Space size={4}>
                 <Select size="small" value={pairModel} onChange={setPairModel} style={{ width: 120 }}
-                  options={MODEL_OPTIONS.map(m => ({ value: m, label: m }))} />
-                <Text type="secondary" style={{ fontSize: 11 }}>
-                  {pairComparisons.length} comparison{pairComparisons.length !== 1 ? 's' : ''} saved
-                </Text>
+                  options={MODEL_OPTIONS} />
+                {pairComparisons.length > 0 && (
+                  <Button size="small" icon={<HistoryOutlined />} onClick={() => setPairHistoryOpen(true)}>
+                    {pairComparisons.length} comparison{pairComparisons.length !== 1 ? 's' : ''}
+                  </Button>
+                )}
               </Space>}>
               {/* Controls row */}
               <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'flex-end' }}>
@@ -599,17 +612,17 @@ export default function Dimensions() {
                   <Collapse size="small"
                     defaultActiveKey={filteredComparisons.length <= 3 ? filteredComparisons.map(c => c.key) : [filteredComparisons[0]?.key]}
                     items={filteredComparisons.map(comp => {
-                      const promptSnippet = comp.custom_prompt ? ` — ${comp.custom_prompt.slice(0, 100)}${comp.custom_prompt.length > 100 ? '…' : ''}` : ''
+                      const promptSnippet = comp.custom_prompt ? ` — ${comp.custom_prompt}` : ''
                       return {
                         key: comp.key,
                         label: (
                           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%' }}>
-                            <span>
+                            <span style={{ flex: 1, minWidth: 0 }}>
                               <Tag color="blue" style={{ fontSize: 11 }}>{comp.dimension}</Tag>
                               <Text strong style={{ fontSize: 12 }}>{comp.entity_a}</Text>
                               <Text type="secondary" style={{ fontSize: 11, margin: '0 4px' }}>vs</Text>
                               <Text strong style={{ fontSize: 12 }}>{comp.entity_b}</Text>
-                              {promptSnippet && <Text type="secondary" style={{ fontSize: 10 }}>{promptSnippet}</Text>}
+                              {promptSnippet && <Text type="secondary" style={{ fontSize: 10, display: 'inline' }}>{promptSnippet}</Text>}
                             </span>
                             <Space size={4}>
                               {comp.cached && <Tag style={{ fontSize: 9 }}>cached</Tag>}
@@ -742,7 +755,7 @@ export default function Dimensions() {
                     options={availableTags.map(t => ({ value: t.id, label: t.name }))} />
                 )}
                 <Select size="small" value={chatModel} onChange={setChatModel} style={{ width: 130 }}
-                  options={MODEL_OPTIONS.map(m => ({ value: m, label: m }))} />
+                  options={MODEL_OPTIONS} />
                 <Checkbox checked={chatRequestQuotes} onChange={e => setChatRequestQuotes(e.target.checked)}>
                   <Text style={{ fontSize: 11 }}>Verify quotes</Text>
                 </Checkbox>
@@ -900,7 +913,7 @@ export default function Dimensions() {
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 4/*, alignSelf: 'flex-end'*/ }}>
                           <Select size="small" value={cellChatModel} onChange={setCellChatModel}
                             style={{ width: 120, fontSize: 11 }}
-                            options={MODEL_OPTIONS.map(m => ({ value: m, label: m }))} />
+                            options={MODEL_OPTIONS} />
                           <Button type="primary" size="small" icon={<SendOutlined />}
                             loading={cellChatLoading} onClick={handleCellChatSubmit}>Ask</Button>
                         </div>
@@ -1157,6 +1170,55 @@ export default function Dimensions() {
           </Card>
         ))}
         {cellChatHistory.length === 0 && <Empty description="No questions asked yet for this cell" />}
+      </Drawer>
+
+      {/* Pair Comparison History Drawer */}
+      <Drawer
+        title="All Entity Pair Comparisons"
+        open={pairHistoryOpen}
+        onClose={() => setPairHistoryOpen(false)}
+        placement="right"
+        width={600}
+      >
+        {pairComparisons.map(comp => (
+          <Card key={comp.key} size="small" style={{ marginBottom: 8 }}
+            title={
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <Tag color="blue" style={{ fontSize: 11 }}>{comp.dimension}</Tag>
+                <Text strong style={{ fontSize: 12 }}>{comp.entity_a}</Text>
+                <Text type="secondary" style={{ fontSize: 11 }}>vs</Text>
+                <Text strong style={{ fontSize: 12 }}>{comp.entity_b}</Text>
+              </div>
+            }
+            extra={<Space size={4}>
+              <Tag color="blue" style={{ fontSize: 9 }}>{comp.model}</Tag>
+              <Text type="secondary" style={{ fontSize: 10 }}>{comp.created_at?.slice(0, 10)}</Text>
+              <Tooltip title="Load into comparison panel">
+                <Button type="text" size="small" icon={<SendOutlined />} onClick={() => {
+                  setPairDim(comp.dimension)
+                  setPairA(comp.entity_a)
+                  setPairB(comp.entity_b)
+                  setPairPrompt(comp.custom_prompt || '')
+                  setPairHistoryOpen(false)
+                }} />
+              </Tooltip>
+            </Space>}
+          >
+            {comp.custom_prompt && (
+              <div style={{ marginBottom: 8, fontSize: 12, color: '#666', fontStyle: 'italic' }}>
+                {comp.custom_prompt}
+              </div>
+            )}
+            <Space style={{ marginBottom: 8 }} wrap>
+              <Tag>{comp.entity_a}: {comp.evidence_count_a} excerpts</Tag>
+              <Tag>{comp.entity_b}: {comp.evidence_count_b} excerpts</Tag>
+            </Space>
+            <div className="md-content" style={{ fontSize: 13, lineHeight: '1.6', maxHeight: 300, overflow: 'auto' }}>
+              <ReactMarkdown>{comp.answer || ''}</ReactMarkdown>
+            </div>
+          </Card>
+        ))}
+        {pairComparisons.length === 0 && <Empty description="No comparisons yet" />}
       </Drawer>
 
       {/* Expanded Q&A Modal */}

@@ -3,15 +3,18 @@
  * Each layer's data is loaded lazily based on parent selections and sidebar filters.
  */
 import { useEffect, useState, useCallback, useRef, useMemo } from 'react'
-import { Card, Spin, Select, Space, Tag, Empty, Checkbox, Row, Col, Typography, Button, Collapse } from 'antd'
-import { ApartmentOutlined, BulbOutlined, ReloadOutlined } from '@ant-design/icons'
+import { Card, Spin, Select, Space, Tag, Empty, Checkbox, Row, Col, Typography, Button, Collapse,
+  Input, Table, Divider, Tooltip } from 'antd'
+import { ApartmentOutlined, BulbOutlined, ReloadOutlined, LinkOutlined, SearchOutlined } from '@ant-design/icons'
 import { useOutletContext } from 'react-router-dom'
 import api from '../api/client'
 import PostsDrawer from '../components/PostsDrawer'
+import VerifiedQuoteRenderer from '../utils/VerifiedQuoteRenderer'
+import useAvailableModels from '../utils/useAvailableModels'
 
 const { Text } = Typography
 
-const AI_MODELS = ['gpt-4.1', 'gpt-4.1-mini', 'gpt-5-mini', 'gpt-5.4-mini', 'gpt-5.1']
+// AI_MODELS populated dynamically from backend
 
 const LAYER_OPTIONS = [
   { value: 'words', label: 'Organic Words' },
@@ -52,6 +55,7 @@ function LayerColumn({ items, loading, color, selected, onSelect }) {
 
 export default function CoMentionDrilldown() {
   const { filters, projectId, runId } = useOutletContext()
+  const { raw: AI_MODELS, defaultModel: defaultAIModel } = useAvailableModels('gpt-5.4-mini')
 
   // ── Sidebar filter data ──
   const [entities, setEntities] = useState([])
@@ -76,6 +80,20 @@ export default function CoMentionDrilldown() {
   const [summaryData, setSummaryData] = useState(null)
   const [summaryLoading, setSummaryLoading] = useState(false)
   const [summaryModel, setSummaryModel] = useState('gpt-5.4-mini')
+  const [summaryQuestion, setSummaryQuestion] = useState('')
+  const [requestQuotes, setRequestQuotes] = useState(false)
+
+  // Intersection posts viewer
+  const [postsData, setPostsData] = useState({ total: 0, posts: [] })
+  const [postsLoading, setPostsLoading] = useState(false)
+  const [postsPage, setPostsPage] = useState(1)
+  const postsPageSize = 50
+
+  useEffect(() => {
+    if (AI_MODELS.length && !AI_MODELS.includes(summaryModel)) {
+      setSummaryModel(AI_MODELS[0])
+    }
+  }, [AI_MODELS, summaryModel])
 
   // Ref to avoid stale closure when loading layers after selection
   const selectedRef = useRef(selected)
@@ -110,10 +128,31 @@ export default function CoMentionDrilldown() {
     return Math.abs(h).toString(36)
   }, [activeFilters, selEntity])
 
-  // ── Reset summary when selection changes ──
+  // ── Reset summary & posts when selection changes ──
   useEffect(() => {
     setSummaryData(null)
+    setPostsData({ total: 0, posts: [] })
+    setPostsPage(1)
   }, [filtersKey, runId])
+
+  // ── Load intersection posts ──
+  useEffect(() => {
+    if (!activeFilters.length || !runId) { setPostsData({ total: 0, posts: [] }); return }
+    setPostsLoading(true)
+    const sp = sidebarParams()
+    api.get('/analysis/comention-drilldown-posts', {
+      params: {
+        project_id: projectId, run_id: runId,
+        filters: JSON.stringify(activeFilters),
+        entity_name: selEntity || undefined,
+        subreddits: sp.subreddits || undefined,
+        topics: sp.topics || undefined,
+        page: postsPage, page_size: postsPageSize,
+      }
+    }).then(r => setPostsData(r.data || { total: 0, posts: [] }))
+      .catch(() => setPostsData({ total: 0, posts: [] }))
+      .finally(() => setPostsLoading(false))
+  }, [filtersKey, runId, postsPage])
 
   const handleSummarize = async (forceRerun = false) => {
     if (!activeFilters.length || !runId) return
@@ -123,6 +162,8 @@ export default function CoMentionDrilldown() {
         project_id: projectId, run_id: runId,
         filters: activeFilters, entity: selEntity || null,
         model: summaryModel, force: forceRerun,
+        request_quotes: requestQuotes,
+        question: summaryQuestion || null,
       }
       const sp = sidebarParams()
       if (sp.subreddits) payload.subreddits = sp.subreddits
@@ -350,6 +391,9 @@ export default function CoMentionDrilldown() {
             <Card size="small" style={{ marginTop: 12 }}
               title={<span><BulbOutlined style={{ color: '#d4a843', marginRight: 6 }} />AI Summary</span>}
               extra={<Space size={4}>
+                <Checkbox checked={requestQuotes} onChange={e => setRequestQuotes(e.target.checked)}>
+                  <span style={{ fontSize: 11 }}>Verify quotes</span>
+                </Checkbox>
                 <Select size="small" value={summaryModel} onChange={setSummaryModel}
                   style={{ width: 120 }}
                   options={AI_MODELS.map(m => ({ value: m, label: m }))} />
@@ -370,11 +414,20 @@ export default function CoMentionDrilldown() {
                   {selEntity && <Tag color="purple">entity: {selEntity}</Tag>}
                 </Space>
               </div>
-              {!summaryData && !summaryLoading && (
-                <Button type="primary" onClick={() => handleSummarize(false)} size="small">
-                  Generate Summary
+              <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
+                <Input.TextArea
+                  value={summaryQuestion}
+                  onChange={e => setSummaryQuestion(e.target.value)}
+                  placeholder="(Optional) Ask a specific question about these posts, e.g. &quot;What are common frustrations with deposit features?&quot;"
+                  autoSize={{ minRows: 1, maxRows: 3 }}
+                  style={{ flex: 1, fontSize: 12 }}
+                  onPressEnter={e => { if (!e.shiftKey) { e.preventDefault(); handleSummarize(summaryData ? true : false) } }}
+                />
+                <Button type="primary" onClick={() => handleSummarize(summaryData ? true : false)}
+                  loading={summaryLoading} size="small" style={{ alignSelf: 'flex-end' }}>
+                  {summaryData ? 'Re-run' : 'Generate'}
                 </Button>
-              )}
+              </div>
               {summaryLoading && <Spin size="small" style={{ display: 'block', margin: '16px auto' }} />}
               {summaryData && !summaryData.error && (
                 <div>
@@ -383,20 +436,70 @@ export default function CoMentionDrilldown() {
                       <Text type="secondary" style={{ fontSize: 11 }}>
                         {summaryData.post_count} posts · {summaryData.model_used}
                       </Text>
-                      <Text type="secondary" style={{ fontSize: 11 }}>
-                        {summaryData.created_at?.slice(0, 16)}
-                      </Text>
+                      {summaryData.created_at && (
+                        <Text type="secondary" style={{ fontSize: 11 }}>
+                          {summaryData.created_at?.slice(0, 16)}
+                        </Text>
+                      )}
                       {summaryData.cached && <Tag color="default" style={{ fontSize: 10 }}>cached</Tag>}
                     </Space>
                   </div>
-                  <div style={{ whiteSpace: 'pre-wrap', fontSize: 13, lineHeight: '1.6' }}>
-                    {summaryData.summary}
+                  <div style={{ fontSize: 13, lineHeight: '1.6' }}>
+                    <VerifiedQuoteRenderer text={summaryData.summary} />
                   </div>
                 </div>
               )}
               {summaryData?.error && (
                 <Text type="danger" style={{ fontSize: 12 }}>{summaryData.error}</Text>
               )}
+            </Card>
+          )}
+
+          {/* Posts in intersection */}
+          {activeFilters.length > 0 && (
+            <Card size="small" style={{ marginTop: 12 }}
+              title={<span><SearchOutlined style={{ marginRight: 6 }} />Posts ({postsData.total})</span>}>
+              <Table
+                dataSource={postsData.posts} rowKey="id" size="small"
+                loading={postsLoading}
+                pagination={{
+                  current: postsPage, pageSize: postsPageSize, total: postsData.total,
+                  showSizeChanger: false, onChange: p => setPostsPage(p), size: 'small',
+                  showTotal: t => `${t} posts`,
+                }}
+                columns={[
+                  {
+                    title: 'Title', dataIndex: 'title', ellipsis: true,
+                    render: (t, r) => (
+                      <a href={r.source_url} target="_blank" rel="noreferrer" style={{ fontSize: 12 }}>
+                        {t || r.snippet?.slice(0, 60) || '(no title)'}
+                      </a>
+                    ),
+                  },
+                  { title: 'Sub', dataIndex: 'subreddit', width: 110,
+                    render: v => v ? <Tag style={{ fontSize: 10 }}>r/{v}</Tag> : '—' },
+                  {
+                    title: 'Sent.', dataIndex: 'sentiment_label', width: 80,
+                    render: s => s ? <Tag color={
+                      s === 'positive' ? 'green' : s === 'negative' ? 'red' : 'default'
+                    } style={{ fontSize: 10 }}>{s}</Tag> : '—',
+                  },
+                  { title: 'Score', dataIndex: 'score', width: 55, align: 'right' },
+                  { title: 'Date', dataIndex: 'date', width: 90, render: v => v?.split('T')[0] || '—' },
+                  {
+                    title: '', key: 'link', width: 30,
+                    render: (_, r) => r.source_url
+                      ? <a href={r.source_url} target="_blank" rel="noreferrer"><LinkOutlined /></a> : null,
+                  },
+                ]}
+                expandable={{
+                  expandedRowRender: r => (
+                    <Typography.Paragraph style={{ fontSize: 12, maxHeight: 200, overflow: 'auto', margin: 0 }}>
+                      {r.snippet || 'No content'}
+                    </Typography.Paragraph>
+                  ),
+                }}
+              />
             </Card>
           )}
         </Col>

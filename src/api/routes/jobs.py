@@ -4951,20 +4951,25 @@ _MODEL_MAP = None
 
 
 def _get_model_map():
+    """Build model map dynamically from whatever deployments are configured.
+
+    Each config dict is keyed by its ``deployment`` value so the tool never
+    requires a specific model name — users just populate their gpt_config.py
+    with whichever Azure OpenAI deployments they have access to.
+    """
     global _MODEL_MAP
     if _MODEL_MAP is None:
-        from ...llm.gpt_config import (
-            azure_api, azure_api_mini, azure_api_nano,
-            azure_api_5_mini, azure_api_5_4_mini, azure_api_5,
-        )
-        _MODEL_MAP = {
-            "gpt-4.1": azure_api,
-            "gpt-4.1-mini": azure_api_mini,
-            "gpt-4.1-nano": azure_api_nano,
-            "gpt-5-mini": azure_api_5_mini,
-            "gpt-5.4-mini": azure_api_5_4_mini,
-            "gpt-5.1": azure_api_5,
-        }
+        from ...llm import gpt_config
+
+        _configs = [
+            getattr(gpt_config, name, None)
+            for name in dir(gpt_config)
+            if name.startswith("azure_api") and name != "azure_word_embedding"
+        ]
+        _MODEL_MAP = {}
+        for cfg in _configs:
+            if isinstance(cfg, dict) and "deployment" in cfg:
+                _MODEL_MAP[cfg["deployment"]] = cfg
     return _MODEL_MAP
 
 

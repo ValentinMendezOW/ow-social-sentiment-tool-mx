@@ -310,19 +310,23 @@ azure_api = {
     "api_base": "https://your-resource.openai.azure.com/",
     "api_version": "2025-01-01-preview",
     "api_key": "YOUR_API_KEY_HERE",
-    "deployment": "gpt-4.1",
-    "url": "https://your-resource.openai.azure.com/openai/deployments/gpt-4.1/chat/completions?api-version=2025-01-01-preview"
+    "deployment": "your-deployment-name",
+    "url": "https://your-resource.openai.azure.com/openai/deployments/your-deployment-name/chat/completions?api-version=2025-01-01-preview"
 }
 ```
 
-**Required deployments:**
+**Config variables (not tied to specific models):**
 
-| Config Variable | Model | Used For |
-|----------------|-------|----------|
-| `azure_api` | GPT-4.1 | Topic discovery, category synthesis, overall summary |
-| `azure_api_mini` | GPT-4.1-mini | Sentiment analysis, topic classification, thread summaries |
-| `azure_api_nano` | GPT-4.1-nano | Relevance filtering (cheapest, used in bulk) |
-| `azure_word_embedding` | text-embedding-ada-002 | Text embeddings for semantic map |
+The tool does **not** require specific GPT model versions. You can use any Azure OpenAI chat deployment (e.g., GPT-4.1-nano, GPT-5.4-mini, or future models). The config variable names (`azure_api`, `azure_api_mini`, etc.) are just labels — fill each with whichever deployment you have access to.
+
+| Config Variable | Purpose | Suggested Tier |
+|----------------|---------|----------------|
+| `azure_api` | Heavier analysis tasks (topic discovery, summarization) | Any chat model |
+| `azure_api_mini` | Sentiment analysis, topic classification, thread summaries | Any chat model |
+| `azure_api_nano` | Relevance filtering (cheapest tier, used in bulk) | Any chat model (cheapest recommended) |
+| `azure_word_embedding` | Text embeddings for semantic map | `text-embedding-ada-002` or equivalent |
+
+> **Tip:** You can point all three chat variables at the same deployment if you only have one. The dashboard's model dropdowns are populated automatically from your config.
 
 ### Project Configuration
 

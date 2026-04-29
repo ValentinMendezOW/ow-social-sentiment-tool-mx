@@ -360,7 +360,7 @@ class TagDefinition(Base):
     # For LLM: prompt text.  For keyword: JSON list of keywords/phrases.
     config = Column(Text, default="")
     keyword_config = Column(Text, default="")  # For hybrid modes: keywords/regex list (JSON or comma-separated)
-    model = Column(String(50), default="gpt-4.1-nano")  # LLM model to use
+    model = Column(String(50), default="")  # LLM deployment name (populated from gpt_config at runtime)
     data_source = Column(String(20), default="combined")  # "combined" (RawPost DB) or "fetched" (staging JSONL)
     # Thread text parameters
     max_body_chars = Column(Integer, default=3000)
