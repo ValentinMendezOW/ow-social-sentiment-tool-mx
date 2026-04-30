@@ -10,13 +10,13 @@ import {
 import { Outlet, useNavigate, useLocation } from 'react-router-dom'
 import TopicFilterSidebar from './TopicFilterSidebar'
 import HelpButton from './HelpButton'
-import api, { onConnectionChange, isConnected } from '../api/client'
+import api, { onConnectionChange, isConnected, isStaticApiMode } from '../api/client'
 import { pickDefaultRun, sortCompletedRuns } from '../utils/runs'
 
 const { Header, Sider, Content } = Layout
 const { RangePicker } = DatePicker
 
-const menuItems = [
+const baseMenuItems = [
   { key: '/overview', icon: <DashboardOutlined />, label: 'Data Overview' },
   { key: '/analysis/trends', icon: <LineChartOutlined />, label: 'Trends' },
   { key: '/analysis/sentiment', icon: <SmileOutlined />, label: 'Sentiment & Rating' },
@@ -61,6 +61,9 @@ export default function AppLayout() {
     else localStorage.removeItem('selectedRunId')
   }, [])
   const [runs, setRuns] = useState([])
+  const menuItems = isStaticApiMode()
+    ? baseMenuItems.filter(item => item.key !== '/config')
+    : baseMenuItems
 
   const refreshProjects = useCallback(() => {
     api.get('/projects').then(r => {

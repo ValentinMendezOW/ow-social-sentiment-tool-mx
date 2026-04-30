@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Button, Tooltip, message } from 'antd'
 import { DownloadOutlined } from '@ant-design/icons'
-import api from '../api/client'
+import api, { isStaticApiMode } from '../api/client'
 
 /**
  * Reusable HTML export button. Calls /api/export/{page} which writes an HTML file to disk
@@ -14,6 +14,7 @@ import api from '../api/client'
  */
 export default function ExportHtmlButton({ page, params, label = 'Export HTML', size = 'small', ...rest }) {
   const [loading, setLoading] = useState(false)
+  if (isStaticApiMode()) return null
 
   const handleClick = async () => {
     setLoading(true)

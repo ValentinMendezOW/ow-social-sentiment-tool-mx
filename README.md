@@ -270,29 +270,31 @@ git pull
 docker compose up --build -d  # Rebuilds and restarts, data volume is preserved
 ```
 
-### Option D: Vercel Frontend Deployment
+### Option D: Vercel Static Snapshot Deployment
 
-Use this option when Vercel hosts the React dashboard and the FastAPI backend runs separately with persistent storage, for example on a VM, Render, Railway, Fly.io, or Docker host.
+Use this option when Vercel hosts a read-only dashboard from the latest local analysis run. The FastAPI backend stays local for scraping, filtering, and LLM refreshes.
 
-1. Push this repo to GitHub.
-2. In Vercel, import the GitHub repo.
-3. Vercel will read `vercel.json` from the repo root:
+1. Export the current local run into static frontend JSON:
+
+   ```powershell
+   .\.venv\Scripts\python.exe scripts\export_static_snapshot.py --project-id 1 --run-id 5
+   ```
+
+2. Commit the generated `frontend/public/static-api` files.
+3. Push this repo to GitHub.
+4. In Vercel, import the GitHub repo from the repo root. Vercel will read `vercel.json`:
    - install: `npm --prefix frontend ci`
    - build: `npm --prefix frontend run build`
    - output: `frontend/dist`
-4. Set this Vercel environment variable:
+5. Set this Vercel environment variable:
 
    ```bash
-   VITE_API_BASE_URL=https://your-backend-domain.com/api
+   VITE_STATIC_API_MODE=true
    ```
 
-5. Make sure the backend `CORS_ORIGINS` includes the Vercel domain:
+To publish newer data later, run the local backend workflow, export a new static snapshot with the new `run_id`, commit it, and push again.
 
-   ```bash
-   CORS_ORIGINS=https://your-vercel-app.vercel.app
-   ```
-
-For local development, `VITE_API_BASE_URL` defaults to `/api`, so the Vite proxy in `frontend/vite.config.js` continues to use the local FastAPI server at `http://127.0.0.1:8000`.
+If you later want Vercel to call a live backend instead of static JSON, deploy FastAPI to Render or another persistent runtime and set `VITE_API_BASE_URL=https://your-backend-domain.com/api` with `VITE_STATIC_API_MODE=false`.
 
 ---
 
@@ -357,7 +359,7 @@ python scripts/apply_mx_banking_profile.py --create-job
 
 Then run the created job through Discover -> Fetch -> Filter -> Scrape -> Combine, and run analysis on that clean dataset.
 
-`data/` and SQLite DB files are intentionally gitignored. Push code/config to GitHub, but deploy persistent datasets through your backend/database environment rather than committing local scrape output.
+`data/` and SQLite DB files are intentionally gitignored. Push code/config to GitHub, but deploy persistent datasets through your backend/database environment rather than committing local scrape output. The exception is the Vercel static snapshot under `frontend/public/static-api`, which is generated specifically for static hosting.
 
 ---
 

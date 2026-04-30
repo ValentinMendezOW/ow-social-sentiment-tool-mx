@@ -1,10 +1,13 @@
 import axios from 'axios'
+import { isStaticApiMode, staticApiAdapter } from './staticAdapter'
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '/api').replace(/\/+$/, '')
+const STATIC_API_MODE = isStaticApiMode()
 
 const api = axios.create({
   baseURL: API_BASE_URL,
   timeout: 60000,
+  ...(STATIC_API_MODE ? { adapter: staticApiAdapter } : {}),
 })
 
 // ── Retry interceptor — auto-retries on network errors and 5xx ──
@@ -79,6 +82,7 @@ function _startHealthPing() {
     }
   }, 15000)
 }
-_startHealthPing()
+if (!STATIC_API_MODE) _startHealthPing()
 
+export { isStaticApiMode }
 export default api

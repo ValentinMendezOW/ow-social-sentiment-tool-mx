@@ -2495,6 +2495,8 @@ def _extract_meta(analysis_type: str, result,
         items = result.get("items") or []
         if items:
             for it in items:
+                if not isinstance(it, dict):
+                    continue
                 if it.get("source_type") == "thread" and it.get("label"):
                     sentiments.append((it["label"], it.get("score", 0)))
         else:
@@ -2506,18 +2508,25 @@ def _extract_meta(analysis_type: str, result,
         items = result.get("items") or []
         if items:
             for it in items:
+                if not isinstance(it, dict):
+                    continue
                 for e in (it.get("entities") or []):
+                    if not isinstance(e, dict):
+                        continue
                     name = e.get("name", "")
                     if name:
                         d = entities_seen.setdefault(name, {"count": 0, "total_score": 0})
                         d["count"] += e.get("mentions", 1)
                 for t in (it.get("topics") or []):
-                    if t:
-                        topics_seen[t] = topics_seen.get(t, 0) + 1
+                    tag = t.get("tag") if isinstance(t, dict) else t
+                    if tag:
+                        topics_seen[tag] = topics_seen.get(tag, 0) + 1
         else:
             # Backward compat: old schema
             for elist_key in ("thread_entities", "post_entities"):
                 for e in (result.get(elist_key) or []):
+                    if not isinstance(e, dict):
+                        continue
                     name = e.get("name", "")
                     if name:
                         d = entities_seen.setdefault(name, {"count": 0, "total_score": 0})
@@ -2526,6 +2535,8 @@ def _extract_meta(analysis_type: str, result,
         items = result.get("items") or []
         if items:
             for it in items:
+                if not isinstance(it, dict):
+                    continue
                 name = it.get("entity", "")
                 if name:
                     d = entities_seen.setdefault(name, {"count": 0, "total_score": 0})
@@ -2535,6 +2546,8 @@ def _extract_meta(analysis_type: str, result,
             # Backward compat: old schema
             for elist_key in ("thread_entity_sentiments", "post_entity_sentiments"):
                 for e in (result.get(elist_key) or []):
+                    if not isinstance(e, dict):
+                        continue
                     name = e.get("entity", "")
                     if name:
                         d = entities_seen.setdefault(name, {"count": 0, "total_score": 0})
@@ -2544,23 +2557,30 @@ def _extract_meta(analysis_type: str, result,
         items = result.get("items") or []
         if items:
             for it in items:
+                if not isinstance(it, dict):
+                    continue
                 tag = it.get("tag", "")
                 if tag:
                     topics_seen[tag] = topics_seen.get(tag, 0) + 1
             # Also count topics referenced by flagged comments
             for fc in (result.get("flagged_comments") or []):
+                if not isinstance(fc, dict):
+                    continue
                 for tag in (fc.get("topics") or []):
-                    if tag:
-                        topics_seen[tag] = topics_seen.get(tag, 0) + 1
+                    topic = tag.get("tag") if isinstance(tag, dict) else tag
+                    if topic:
+                        topics_seen[topic] = topics_seen.get(topic, 0) + 1
         else:
             # Backward compat: old schema
             for tlist_key in ("thread_topics", "post_topics"):
                 for t in (result.get(tlist_key) or []):
-                    tag = t.get("tag", "")
+                    tag = t.get("tag", "") if isinstance(t, dict) else t
                     if tag:
                         topics_seen[tag] = topics_seen.get(tag, 0) + 1
     elif analysis_type == "dimension":
         for dim in (result.get("dimensions") or []):
+            if not isinstance(dim, dict):
+                continue
             name = dim.get("name", "")
             if name and dim.get("score") is not None:
                 dimension_agg.setdefault(name, []).append(dim["score"])
