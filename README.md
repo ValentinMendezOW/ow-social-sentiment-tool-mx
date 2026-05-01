@@ -2,6 +2,8 @@
 
 An end-to-end tool for scraping social media, analyzing sentiment with LLMs, and visualizing results in an interactive dashboard.
 
+Originally derived from [owg-digital/ow-social-sentiment-tool](https://github.com/owg-digital/ow-social-sentiment-tool), created by Daniel Want at Oliver Wyman.
+
 ## Table of Contents
 
 1. [Overview](#overview)
